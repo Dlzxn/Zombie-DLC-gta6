@@ -2139,15 +2139,16 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
             return;
         }
 
-        // Apply active hero coords, heading, visibility, and health (ground-snap when collision loaded)
-        apply_character_state(active_ped, primary_target, true);
+        // Apply active hero coords, heading, visibility, and health
+        // IMPORTANT: NEVER ground-snap interior coordinates (tz+5m hits the house roof at z=10.34m instead of floor z=7.10m!)
+        apply_character_state(active_ped, primary_target, !primary_target.in_interior);
 
         // Place partner hero (Lucia or Jason) at saved/house position and restore partner health
         const HeroId partner_hero = (target_hero == HeroId::Jason) ? HeroId::Lucia : HeroId::Jason;
         const CharacterSnapshot& partner_target = (partner_hero == HeroId::Jason) ? jason_target : lucia_target;
         const EntityGuid partner_ped = resolve_or_spawn_protagonist_ped(partner_hero, true);
         if (native_does_entity_exist(partner_ped) && !(partner_ped == active_ped)) {
-            apply_character_state(partner_ped, partner_target, true);
+            apply_character_state(partner_ped, partner_target, !partner_target.in_interior);
         }
 
         // Apply saved game clock (4-cell ABI: hour, min, sec, skipTime=true)
@@ -2160,8 +2161,21 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         clk.args[3] = 1; // skipTime
         invoke_native_checked(vise_natives_1021::SET_CLOCK_TIME, clk);
 
-        // Release streaming/freeze, dismiss loading screen, restore gameplay camera & player control
-        cleanup_active_load_resources();
+        // Keep ped frozen through VerifyingReadiness until collisions at target are confirmed loaded!
+        frozen_ped_ = active_ped;
+        {
+            vise_native_ctx_v1 fr{};
+            fr.arg_count = 3;
+            fr.args[0] = active_ped.lo;
+            fr.args[1] = active_ped.hi;
+            fr.args[2] = 1;
+            invoke_native_checked(vise_natives_1021::FREEZE_ENTITY_POSITION, fr);
+            ped_frozen_during_load_ = true;
+        }
+        {
+            vise_native_ctx_v1 cf{};
+            invoke_native_checked(vise_natives_1021::CLEAR_FOCUS, cf);
+        }
 
         if (dedicated_zombie_launch_) {
             vise_native_ctx_v1 sls{};
@@ -2180,7 +2194,15 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
     if (active_load_stage_ == LoadStage::VerifyingReadiness) {
         suppress_campaign_tick();
         load_settle_sec_ += dt_seconds;
-        if (load_settle_sec_ < 0.25) {
+
+        // Continuously request collision at target until HAS_COLLISION_LOADED_AROUND_ENTITY == 1
+        vise_native_ctx_v1 col_req{};
+        col_req.arg_count = 2;
+        col_req.args[0] = pack_f32_pair(tx, ty);
+        col_req.args[1] = pack_f32_pair(tz, 0.0f);
+        invoke_native_checked(vise_natives_1021::REQUEST_COLLISION, col_req);
+
+        if (load_settle_sec_ < 0.35) {
             return;
         }
 
@@ -2199,7 +2221,9 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         const bool has_col = invoke_native_checked(vise_natives_1021::HAS_COLLISION_LOADED_AROUND_ENTITY, col_ok) &&
                              col_ok.return_count >= 1 && col_ok.returns[0] != 0;
 
-        if (alive_ok && near_target && (has_col || load_settle_sec_ >= 2.0)) {
+        if (alive_ok && near_target && (has_col || load_settle_sec_ >= 6.0)) {
+            // Unfreeze ped & restore camera/controls ONLY once collision is confirmed loaded!
+            cleanup_active_load_resources();
             if (dedicated_zombie_launch_) {
                 clear_all_screen_fades("world_ready");
             }
@@ -2212,7 +2236,8 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
                 "World verified READY at (" + std::to_string(lx) + ", " + std::to_string(ly) + ", " +
                 std::to_string(lz) + ") col=" + (has_col ? "1" : "0"));
             log_visual_diagnostics("ready");
-        } else if (load_settle_sec_ >= 5.0) {
+        } else if (load_settle_sec_ >= 8.0) {
+            cleanup_active_load_resources();
             active_load_stage_ = LoadStage::Failed;
             active_load_detail_ = "Не подтверждено размещение героя или коллизии после загрузки";
             write_adapter_log("VerifyingReadiness FAILED: alive=" + std::to_string(alive_ok ? 1 : 0) +
@@ -2243,6 +2268,26 @@ void ViseGameAdapter::monitor_in_world_events() {
                 vise_native_ctx_v1 sls{};
                 invoke_native_checked(vise_natives_1021::SHUTDOWN_LOADING_SCREEN, sls);
             }
+            // Restore player control if intro cutscene left control locked after ending
+            if (!overlay_open_) {
+                vise_native_ctx_v1 cs{};
+                const bool in_cutscene = invoke_native_checked(vise_natives_1021::IS_CUTSCENE_PLAYING, cs) &&
+                                         cs.return_count >= 1 && cs.returns[0] != 0;
+                vise_native_ctx_v1 pc{};
+                pc.arg_count = 1;
+                pc.args[0] = 0;
+                const bool ctrl_on = invoke_native_checked(vise_natives_1021::IS_PLAYER_CONTROL_ON, pc) &&
+                                     pc.return_count >= 1 && pc.returns[0] != 0;
+                if (!in_cutscene && !ctrl_on) {
+                    vise_native_ctx_v1 sc{};
+                    sc.arg_count = 3;
+                    sc.args[0] = 0;
+                    sc.args[1] = 1;
+                    sc.args[2] = 0;
+                    invoke_native_checked(vise_natives_1021::SET_PLAYER_CONTROL, sc);
+                }
+            }
+            last_fade_clear_ms_ = now_ms;
         }
     }
 

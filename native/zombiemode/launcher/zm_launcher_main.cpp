@@ -141,10 +141,64 @@ struct VodkaEnvironment {
     std::filesystem::path game_exe;
     std::filesystem::path cache_dir;
     std::filesystem::path campaign_data_dir;
+    std::filesystem::path bindings_path;
     std::string game_language = "ru-RU";
+    std::string console_model = "series-x";
+    std::string resolution = "default";
+    std::string rt_mode = "hardware";
+    std::string dlss_preset = "default";
+    std::string dlss_int8 = "off";
+    int stream_budget_mb = 0;
+    int card_budget_mb = 0;
+    bool allow_tearing = true;
+    bool vsync = false;
+    bool async_compute = true;
+    bool rain_fix = true;
+    bool ultrawide = false;
+    bool hide_pipeline_banner = false;
+    bool owned_dlc = true;
     bool vise_installed = false;
     bool plugin_installed = false;
 };
+
+bool extract_json_bool(const std::string& json, const std::string& key, bool fallback) {
+    const std::string needle = "\"" + key + "\"";
+    const size_t pos = json.find(needle);
+    if (pos == std::string::npos) return fallback;
+    const size_t colon = json.find(':', pos + needle.size());
+    if (colon == std::string::npos) return fallback;
+    size_t i = colon + 1;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
+    if (json.compare(i, 4, "true") == 0) return true;
+    if (json.compare(i, 5, "false") == 0) return false;
+    return fallback;
+}
+
+int extract_json_int(const std::string& json, const std::string& key, int fallback) {
+    const std::string needle = "\"" + key + "\"";
+    const size_t pos = json.find(needle);
+    if (pos == std::string::npos) return fallback;
+    const size_t colon = json.find(':', pos + needle.size());
+    if (colon == std::string::npos) return fallback;
+    size_t i = colon + 1;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
+    if (i >= json.size() || (json[i] != '-' && (json[i] < '0' || json[i] > '9'))) return fallback;
+    return std::atoi(json.c_str() + i);
+}
+
+std::string detect_physical_monitor_resolution() {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+        return std::to_string(dm.dmPelsWidth) + "x" + std::to_string(dm.dmPelsHeight);
+    }
+    const int w = GetSystemMetrics(SM_CXSCREEN);
+    const int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w >= 640 && h >= 480) {
+        return std::to_string(w) + "x" + std::to_string(h);
+    }
+    return "1920x1080";
+}
 
 std::wstring read_reg_string(const wchar_t* subkey, const wchar_t* value_name) {
     HKEY hk = nullptr;
@@ -215,6 +269,32 @@ VodkaEnvironment detect_vodka_env() {
                                 : std::filesystem::path(utf8_to_wide(ddir));
     const std::string lang = extract_json_string(cfg_text, "gameLanguage");
     if (!lang.empty()) env.game_language = lang;
+    const std::string cons = extract_json_string(cfg_text, "console");
+    if (!cons.empty()) env.console_model = cons;
+    const std::string res = extract_json_string(cfg_text, "resolution");
+    if (!res.empty()) env.resolution = res;
+    const std::string rt = extract_json_string(cfg_text, "rt");
+    if (!rt.empty()) env.rt_mode = rt;
+    const std::string dp = extract_json_string(cfg_text, "dlssPreset");
+    if (!dp.empty()) env.dlss_preset = dp;
+    const std::string di8 = extract_json_string(cfg_text, "dlssInt8");
+    if (!di8.empty()) env.dlss_int8 = di8;
+    const std::string bind = extract_json_string(cfg_text, "bindings");
+    if (!bind.empty()) {
+        env.bindings_path = std::filesystem::path(utf8_to_wide(bind));
+    } else if (!env.vodka_dir.empty() && std::filesystem::is_regular_file(env.vodka_dir / L"bindings.ini")) {
+        env.bindings_path = env.vodka_dir / L"bindings.ini";
+    }
+    env.stream_budget_mb = extract_json_int(cfg_text, "streamBudget", 0);
+    env.card_budget_mb = extract_json_int(cfg_text, "cardBudget", 0);
+    env.allow_tearing = extract_json_bool(cfg_text, "allowTearing", true);
+    env.vsync = extract_json_bool(cfg_text, "vsync", false);
+    env.async_compute = extract_json_bool(cfg_text, "asyncCompute", true);
+    env.rain_fix = extract_json_bool(cfg_text, "rainFix", true);
+    env.ultrawide = extract_json_bool(cfg_text, "ultrawide", false);
+    env.hide_pipeline_banner = extract_json_bool(cfg_text, "hidePipelineBanner", false);
+    env.owned_dlc = extract_json_bool(cfg_text, "ultimateEdition", true) ||
+                    extract_json_bool(cfg_text, "viceCityPack", true);
     return env;
 }
 
@@ -399,19 +479,44 @@ struct LauncherApp {
         std::error_code ec;
         std::filesystem::create_directories(iso_title, ec);
 
-        // Copy ONLY graphics/language settings.ini if missing (NEVER copy campaign saves!)
+        // Copy ONLY graphics/language settings.ini + settings.xml (NEVER copy campaign saves!)
         const auto src_settings = env.campaign_data_dir / L"7952987A" / L"settings.ini";
         const auto dst_settings = iso_title / L"settings.ini";
-        if (std::filesystem::is_regular_file(src_settings, ec) && !std::filesystem::exists(dst_settings, ec)) {
-            std::filesystem::copy_file(src_settings, dst_settings, ec);
+        if (std::filesystem::is_regular_file(src_settings, ec)) {
+            std::filesystem::copy_file(src_settings, dst_settings, std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        const auto src_xml = env.campaign_data_dir / L"7952987A" / L"storage" / L"settings" / L"settings.xml";
+        const auto dst_xml_dir = iso_title / L"storage" / L"settings";
+        const auto dst_xml = dst_xml_dir / L"settings.xml";
+        if (std::filesystem::is_regular_file(src_xml, ec) && !std::filesystem::exists(dst_xml, ec)) {
+            std::filesystem::create_directories(dst_xml_dir, ec);
+            std::filesystem::copy_file(src_xml, dst_xml, ec);
         }
 
-        // 2. Pass full VODKA runtime paths + isolated LARP_DATA_DIR + Zombie DLC boot vars
+        // 2. Pass 1:1 VODKA launcher runtime env (matching vodka-launcher.exe resolution/DLSS/RT/tearing!) + isolated LARP_DATA_DIR
+        const std::string resolved_res =
+            (env.resolution.empty() || env.resolution == "default" || env.resolution == "auto")
+                ? detect_physical_monitor_resolution()
+                : env.resolution;
+
         SetEnvironmentVariableW(L"LARP_GAME_DIR", env.game_dir.c_str());
         SetEnvironmentVariableW(L"LARP_CACHE_DIR", env.cache_dir.c_str());
         SetEnvironmentVariableW(L"LARP_DATA_DIR", iso_data.c_str());
         SetEnvironmentVariableW(L"LARP_GAME_LANGUAGE", utf8_to_wide(env.game_language).c_str());
-        SetEnvironmentVariableW(L"LARP_ASYNC_COMPUTE", L"1");
+        SetEnvironmentVariableW(L"LARP_RESOLUTION", utf8_to_wide(resolved_res).c_str());
+        SetEnvironmentVariableW(L"LARP_ASYNC_COMPUTE", env.async_compute ? L"1" : L"0");
+        SetEnvironmentVariableW(L"LARP_VSYNC", env.vsync ? L"1" : L"0");
+        SetEnvironmentVariableW(L"LARP_NO_TEARING", env.allow_tearing ? L"0" : L"1");
+        SetEnvironmentVariableW(L"LARP_RAIN_FIX", env.rain_fix ? L"1" : L"0");
+        SetEnvironmentVariableW(L"LARP_RT", utf8_to_wide(env.rt_mode).c_str());
+        SetEnvironmentVariableW(L"LARP_DLSS_PRESET", utf8_to_wide(env.dlss_preset).c_str());
+        SetEnvironmentVariableW(L"LARP_DLSS_INT8", utf8_to_wide(env.dlss_int8).c_str());
+        if (env.ultrawide) SetEnvironmentVariableW(L"LARP_ULTRAWIDE", L"1");
+        if (env.hide_pipeline_banner) SetEnvironmentVariableW(L"LARP_HIDE_PIPELINE_BANNER", L"1");
+        if (env.owned_dlc) SetEnvironmentVariableW(L"LARP_OWNED", L"1");
+        if (!env.bindings_path.empty() && std::filesystem::is_regular_file(env.bindings_path, ec)) {
+            SetEnvironmentVariableW(L"LARP_MNK_BINDINGS", env.bindings_path.c_str());
+        }
 
         const auto dlss_dir = env.vodka_dir / L"dlss";
         const auto fsr_dir = env.vodka_dir / L"fsr";
@@ -429,7 +534,15 @@ struct LauncherApp {
         SetEnvironmentVariableW(L"ZM_BOOT_REPLACE", replace_existing ? L"1" : L"0");
         SetEnvironmentVariableW(L"ZM_BOOT_RECOVER_BAK", recover_bak ? L"1" : L"0");
 
-        std::wstring cmd = L"\"" + env.vodka_exe.wstring() + L"\" run --execute \"" + env.game_exe.wstring() + L"\"";
+        std::wstring cmd = L"\"" + env.vodka_exe.wstring() + L"\" run --execute --console " +
+                           utf8_to_wide(env.console_model.empty() ? "series-x" : env.console_model);
+        if (env.stream_budget_mb > 0) {
+            cmd += L" --stream-budget " + std::to_wstring(env.stream_budget_mb);
+        }
+        if (env.card_budget_mb > 0) {
+            cmd += L" --card-budget " + std::to_wstring(env.card_budget_mb);
+        }
+        cmd += L" \"" + env.game_exe.wstring() + L"\"";
         std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
         cmd_buf.push_back(L'\0');
 
