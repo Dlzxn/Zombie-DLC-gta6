@@ -226,6 +226,10 @@ private:
     int test_panel_cursor_ = 0;
     bool show_world_markers_ = true;
     bool show_infection_hud_ = true;
+    std::atomic<int> deferred_pause_action_{0}; // 0=none, 1=Save, 2=SaveAndExit (runs on next unpaused script tick)
+    bool damage_packs_dumped_ = false;
+    std::vector<uint32_t> discovered_damage_packs_;
+    std::unordered_set<uint64_t> script_spawned_ped_keys_;
     struct PendingWeaponRestore {
         HeroId hero = HeroId::Jason;
         std::vector<SavedWeapon> weapons;
@@ -313,7 +317,9 @@ private:
     void collect_zombie_screen_markers(std::vector<HudRenderSnapshot::WorldMarker>& out_markers) const;
     void configure_ped_as_zombie(EntityGuid ped, ZombieTier tier);
     void disarm_zombie_ped(EntityGuid ped, bool full_drop);
-    void configure_ped_as_armed_survivor(EntityGuid ped, int32_t weapon_roll);
+    void configure_ped_as_armed_survivor(EntityGuid ped, int32_t weapon_roll, bool allow_give_item);
+    void dump_loaded_damage_packs_once();
+    void handle_pause_menu_key_immediate(UiInput ev);
     void order_zombie_feast(EntityGuid zombie_ped, const Vec3f& corpse_pos, float move_blend_ratio);
     void apply_sparse_apocalypse_traffic() const;
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);

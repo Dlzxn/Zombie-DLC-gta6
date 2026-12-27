@@ -2611,8 +2611,87 @@ void ViseGameAdapter::poll_xinput_gamepad() {
     if (pressed & XINPUT_GAMEPAD_B) pending_inputs_.push_back(UiInput::Back);
 }
 
+void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev) {
+    // Runs directly on the key/UI callback thread so GTA VI's native Pause Menu works at 60 FPS
+    // even while game script ticks (`on_tick`) are suspended by the engine!
+    if (!fsm_ || !overlay_open_ || fsm_->state() != MenuState::PauseMenu) return;
+
+    constexpr int kMaxIdx = 5;
+    std::string instant_notice;
+    if (ev == UiInput::Up) {
+        cursor_index_ = (cursor_index_ > 0) ? (cursor_index_ - 1) : kMaxIdx;
+    } else if (ev == UiInput::Down) {
+        cursor_index_ = (cursor_index_ < kMaxIdx) ? (cursor_index_ + 1) : 0;
+    } else if (ev == UiInput::Back) {
+        fsm_->press_back();
+        overlay_open_ = false;
+        if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
+            if (host_->set_pause_page_active) host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+            if (host_->return_to_pause_entry) host_->return_to_pause_entry(host_->ctx, pause_handle_);
+            pause_page_owned_ = false;
+        }
+    } else if (ev == UiInput::Accept) {
+        if (cursor_index_ == 0) {
+            deferred_pause_action_.store(1, std::memory_order_release);
+            instant_notice = "Сохранение поставлено в очередь (закроется пауза — сразу сохранится)";
+        } else if (cursor_index_ == 1) {
+            deferred_pause_action_.store(2, std::memory_order_release);
+            instant_notice = "Сохранение и выход поставлены в очередь (нажмите Esc для возврата из паузы)";
+        } else if (cursor_index_ == 2) {
+            show_world_markers_ = !show_world_markers_;
+            instant_notice = show_world_markers_ ? "Надписи над людьми: ВКЛ" : "Надписи над людьми: ВЫКЛ";
+        } else if (cursor_index_ == 3) {
+            show_infection_hud_ = !show_infection_hud_;
+            instant_notice = show_infection_hud_ ? "HUD заражения и аптечек: ВКЛ" : "HUD заражения и аптечек: ВЫКЛ";
+        } else if (cursor_index_ == 4) {
+            test_panel_open_ = !test_panel_open_;
+            fsm_->press_back();
+            overlay_open_ = false;
+            if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
+                if (host_->set_pause_page_active) host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+                if (host_->return_to_pause_entry) host_->return_to_pause_entry(host_->ctx, pause_handle_);
+                pause_page_owned_ = false;
+            }
+        } else {
+            fsm_->press_back();
+            overlay_open_ = false;
+            if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
+                if (host_->set_pause_page_active) host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+                if (host_->return_to_pause_entry) host_->return_to_pause_entry(host_->ctx, pause_handle_);
+                pause_page_owned_ = false;
+            }
+        }
+    }
+
+    // Immediately mirror UI state into hud_snap_ (ZERO native calls — 100% thread-safe while paused!)
+    {
+        std::lock_guard<std::mutex> lk(hud_mu_);
+        hud_snap_.state = fsm_->state();
+        hud_snap_.overlay_visible = overlay_open_;
+        hud_snap_.cursor_index = cursor_index_;
+        hud_snap_.show_world_markers = show_world_markers_;
+        hud_snap_.show_infection_hud = show_infection_hud_;
+        hud_snap_.test_panel_open = test_panel_open_ && !overlay_open_ && (hud_snap_.state == MenuState::InWorld);
+        if (!show_world_markers_) {
+            hud_snap_.zombie_markers.clear();
+        }
+        if (!instant_notice.empty()) {
+            hud_snap_.notice = instant_notice;
+        }
+    }
+}
+
 void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers) {
     if (!down || (modifiers & VISE_KEY_MOD_REPEAT)) return;
+
+    // Immediate Pause Menu navigation even when GTA VI script ticks are paused!
+    if (overlay_open_ && fsm_ && fsm_->state() == MenuState::PauseMenu) {
+        if (vk_code == VK_UP || vk_code == 'W') { handle_pause_menu_key_immediate(UiInput::Up); return; }
+        if (vk_code == VK_DOWN || vk_code == 'S') { handle_pause_menu_key_immediate(UiInput::Down); return; }
+        if (vk_code == VK_RETURN || vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept); return; }
+        if (vk_code == VK_ESCAPE || vk_code == VK_BACK || vk_code == VK_F6) { handle_pause_menu_key_immediate(UiInput::Back); return; }
+    }
+
     std::lock_guard<std::mutex> lk(input_mu_);
 
     // F8 is STRICTLY diagnostic-only (never required to enter Zombie Mode!)
@@ -2688,12 +2767,14 @@ int32_t ViseGameAdapter::on_pause_command(vise_handle_t /*entry*/, const vise_pa
     if (!overlay_open_) return 0;
     // Consume pause commands while ZombieMode settings page is active so game campaign actions never fire underneath!
     if (command && command->kind == 1) {
-        std::lock_guard<std::mutex> lk(input_mu_);
-        pending_inputs_.push_back(UiInput::Accept);
+        if (fsm_ && fsm_->state() == MenuState::PauseMenu) {
+            handle_pause_menu_key_immediate(UiInput::Accept);
+        } else {
+            std::lock_guard<std::mutex> lk(input_mu_);
+            pending_inputs_.push_back(UiInput::Accept);
+        }
         return 1;
     }
-    // Keyboard/gamepad navigation (Up/Down/Esc/Back) is handled cleanly by process_ui_inputs();
-    // NEVER kick the user out of the page on unknown pause router events!
     return 1;
 }
 
@@ -2720,6 +2801,24 @@ void ViseGameAdapter::process_ui_inputs() {
             default: return 0;
         }
     };
+
+    // Drain any Pause Menu save/exit action queued while GTA VI's script thread was paused!
+    const int dpa = deferred_pause_action_.exchange(0, std::memory_order_acq_rel);
+    if (dpa == 1) {
+        if (fsm_->state() == MenuState::InWorld) fsm_->open_pause();
+        if (fsm_->state() == MenuState::PauseMenu) {
+            fsm_->pause_save();
+            if (!overlay_open_) fsm_->press_back();
+            show_zombie_subtitle("Мир, оружие, заражение и аптечки сохранены!", 3200);
+        }
+    } else if (dpa == 2) {
+        if (fsm_->state() == MenuState::InWorld) fsm_->open_pause();
+        if (fsm_->state() == MenuState::PauseMenu) {
+            overlay_open_ = true;
+            fsm_->pause_save_and_exit();
+            cursor_index_ = 0;
+        }
+    }
 
     for (UiInput ev : batch) {
         if (ev == UiInput::ToggleDiagnostic) {

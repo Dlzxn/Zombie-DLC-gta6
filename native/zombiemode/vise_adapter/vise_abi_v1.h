@@ -359,6 +359,14 @@ inline constexpr uint64_t PLAYER_REMOVE_ALL_BLOCKING_SPHERES = 0xC450180DA3DD9F1
 inline constexpr uint64_t PLAYER_SET_GAMEPLAY_RESTRICTED     = 0x8157FC4FAB4EF884ULL; // (i32 playerIdx, b restricted) -> void
 inline constexpr uint64_t PED_SET_MAX_MOVE_BLEND_RATIO       = 0xBD882D146BFE0D2DULL; // (Ped(2), f32 ratio) -> void (Sprint Indoors!)
 
+// Verified GTA VI 1.0.2.1 Zombie Visual natives & damagePack runtime table (RE Report #A)
+inline constexpr uint64_t PED_SET_OUTFIT_DIRT_LEVEL          = 0x93CA7214A2F6FBF2ULL; // (Ped(2), f32 0..1) -> void (NULL-safe!)
+inline constexpr uint64_t PED_SET_OUTFIT_WETNESS_LEVEL       = 0xF035151831499B64ULL; // (Ped(2), f32 0..1) -> void (NULL-safe!)
+inline constexpr uint64_t PED_SET_PED_SWEAT                  = 0xA69C82E0D84FBFA0ULL; // (Ped(2), f32 0..1) -> void (NULL-safe!)
+inline constexpr uint64_t PED_APPLY_DAMAGE_PACK              = 0x7734F6C0B9206E78ULL; // (Ped(2), u32 packHash, f32 dmg, f32 mult) -> void
+inline constexpr uint64_t RVA_DAMAGE_PACK_BUCKETS            = 0x0AAF41A0ULL;         // u64 buckets*
+inline constexpr uint64_t RVA_DAMAGE_PACK_BUCKET_COUNT       = 0x0AAF41A8ULL;         // u32 bucket_count
+
 // Binary-verified GTA VI 1.0.2.1 Zombie / Ped / Combat / Ragdoll / Audio / Damage natives
 inline constexpr uint64_t AUDIO_PLAY_PAIN                    = 0xFC75A31343651E99ULL; // (Ped(2), i32 painId, f32 p2, b p3) -> void
 inline constexpr uint64_t AUDIO_STOP_PED_SPEAKING            = 0xAADF1C2C629B28BFULL; // (Ped(2), b mute) -> void
