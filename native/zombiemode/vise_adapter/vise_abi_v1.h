@@ -340,6 +340,17 @@ inline constexpr uint64_t RVA_FADE_MGR_PTR                   = 0x0A9EC928ULL;
 inline constexpr uint64_t RVA_FADE_MGR_CLEAR_CATEGORY        = 0x02B1D110ULL;
 inline constexpr uint64_t RVA_SCREEN_FADE_DIRECT_FLAG        = 0x098C13C4ULL;
 
+// Verified GTA VI 1.0.2.1 Boot Gate, WarningScreen & Script Spawn RVAs (RE passes #1 & #2)
+inline constexpr uint64_t RVA_WARNING_SCREEN_MGR_PTR         = 0x09E24DF8ULL;
+inline constexpr uint64_t RVA_WARNING_SCREEN_MGR_GETTER      = 0x053D54B0ULL;
+inline constexpr uint64_t RVA_WARNING_SCREEN_PUSH            = 0x023598B0ULL;
+inline constexpr uint64_t RVA_WARNING_SCREEN_REMOVE          = 0x02358900ULL;
+inline constexpr uint64_t RVA_SAVE_DATA_WRITER_D1EA0         = 0x028D1EA0ULL;
+inline constexpr uint64_t RVA_AUTOLOAD_SM_E250               = 0x0289E250ULL;
+inline constexpr uint64_t RVA_SLOT_SELECT_CE60               = 0x0289CE60ULL;
+inline constexpr uint64_t RVA_CREATE_SCR_THREAD_F4F0         = 0x03DDF4F0ULL;
+inline constexpr uint32_t WARNING_BG_DARK_PRESET6            = 0x750CBA04u;
+
 // Verified Chapter 1 Starting House: Jason's Keys House (world_poi_catalog.hpp 0x4FDF20E8)
 inline constexpr float kChapter1HouseJasonX      = -2350.00f;
 inline constexpr float kChapter1HouseJasonY      = -5536.60f;

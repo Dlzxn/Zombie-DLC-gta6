@@ -79,8 +79,12 @@ private:
     vise_handle_t pause_handle_{};
     vise_handle_t hook_plm_save_{};
     vise_handle_t hook_script_save_{};
+    vise_handle_t hook_lowlevel_save_writer_{};
     vise_handle_t hook_script_fade_out_{};
     vise_handle_t hook_engine_fade_toggle_{};
+    vise_handle_t hook_boot_autoload_e250_{};
+    vise_handle_t hook_boot_slot_select_ce60_{};
+    vise_handle_t hook_boot_scr_thread_f4f0_{};
 
     // Independent capability flags (NEVER coupled to a single test env var!)
     bool dormant_campaign_mode_ = false; // true when ZM_LAUNCH_MODE=campaign -> 100% vanilla GTA VI
@@ -157,6 +161,8 @@ private:
     void write_adapter_log(const std::string& msg) const;
     void install_save_guard_hooks();
     void install_fade_guard_hooks();
+    void install_boot_gate_hooks();
+    void sync_boot_gate_selection();
     bool clear_all_screen_fades(const char* reason);
     int32_t read_fade_mgr_category3_count() const;
     void log_visual_diagnostics(const char* tag) const;

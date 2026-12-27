@@ -108,10 +108,13 @@ bool is_known_mission_script_hash(uint32_t h) {
 // When false (normal campaign), detours pass straight through to original() untouched.
 std::atomic<bool> g_save_guard_armed{false};
 std::atomic<bool> g_fade_guard_armed{false};
+std::atomic<bool> g_block_story_threads{false};
 std::atomic<uint64_t> g_blocked_plm_saves{0};
 std::atomic<uint64_t> g_blocked_script_saves{0};
+std::atomic<uint64_t> g_blocked_lowlevel_saves{0};
 std::atomic<uint64_t> g_blocked_script_fades{0};
 std::atomic<uint64_t> g_blocked_engine_fades{0};
+std::atomic<uint64_t> g_blocked_story_threads{0};
 std::atomic<uint64_t> g_early_image_base{0};
 std::atomic<uint64_t> g_early_timestamp_ms{0};
 
@@ -124,14 +127,253 @@ struct Gta6NativeCallCtx {
     int32_t pad1;
 };
 
+struct AlertButtonConfig1021 {
+    uint32_t labels[5]{};
+    uint8_t hold_flags = 0u;
+    uint8_t pad[3]{};
+};
+static_assert(sizeof(AlertButtonConfig1021) == 0x18u, "AlertButtonConfig1021 must be 0x18 bytes");
+
 using NativeHandlerFn = void (*)(Gta6NativeCallCtx*);
+using LowLevelSaveWriterFn = uint8_t (*)(void* obj);
 using EngineFadeToggleFn = void (*)(void* mgr, uint8_t enable);
 using FadeMgrClearCategoryFn = void (*)(void* mgr, int32_t category);
+using StateMachineTickFn = uint64_t (*)(void* state);
+using SlotSelectFn = int32_t (*)(int32_t* out, int32_t count);
+using CreateScrThreadFn = uint64_t (*)(uint32_t script_hash, void* arg_obj, uint32_t entry_or_flags);
+using AlertPushFn = uint64_t (*)(void* mgr, uint32_t heading, const char* body, const void* buttons, uint8_t priority, uint32_t bg);
+using AlertRemoveFn = void (*)(void* mgr, uint64_t handle);
 
 NativeHandlerFn g_orig_plm_save = nullptr;
 NativeHandlerFn g_orig_script_save = nullptr;
+LowLevelSaveWriterFn g_orig_lowlevel_save_writer = nullptr;
 NativeHandlerFn g_orig_initiate_fade_out = nullptr;
 EngineFadeToggleFn g_orig_engine_fade_toggle = nullptr;
+StateMachineTickFn g_orig_boot_autoload_e250 = nullptr;
+SlotSelectFn g_orig_boot_slot_select_ce60 = nullptr;
+CreateScrThreadFn g_orig_boot_scr_thread_f4f0 = nullptr;
+
+// Native In-Game Boot Mode Selector state (active when launched from normal vodka-launcher.exe)
+enum class BootGateState : int32_t {
+    Disabled = 0,          // Launched from ZombieMode-Launcher.exe (mode already chosen externally)
+    WaitingForAutoload = 1,// Armed, waiting for AutoloadTask::Update (0x0289E250)
+    PromptVisible = 2,     // Native WarningScreenMgr mode selector is on screen; autoload paused
+    ChosenCampaign = 3,    // User picked Ordinary GTA VI Campaign -> 100% vanilla pass-through
+    ChosenZombie = 4,      // User picked Zombie Mode -> SaveGuard + FadeGuard + skip campaign autoload
+};
+
+std::atomic<int32_t> g_boot_gate_state{static_cast<int32_t>(BootGateState::Disabled)};
+std::atomic<uint64_t> g_boot_image_base{0};
+std::atomic<bool> g_boot_warn_verified{false};
+std::atomic<uint64_t> g_boot_alert_handle{0};
+std::atomic<uint64_t> g_boot_prompt_opened_ms{0};
+std::atomic<bool> g_boot_choice_logged{false};
+std::atomic<int32_t> g_boot_text_override_status{-1};
+uint16_t g_boot_prev_pad_buttons = 0;
+bool g_boot_prev_key_campaign = false;
+bool g_boot_prev_key_zombie = false;
+
+constexpr uint32_t kBootHashHeading     = 0x5A4D0001u;
+constexpr uint32_t kBootHashBtnCampaign = 0x5A4D0002u;
+constexpr uint32_t kBootHashBtnZombie   = 0x5A4D0003u;
+
+void register_boot_selector_texts_via_vise() {
+    using GetGameUiFn = int (VISE_CALL*)(void* out_api, uint32_t api_size);
+    using TextOverrideFn = vise_status_t (VISE_CALL*)(void* ctx, uint32_t hash, const char* text);
+    HMODULE core = GetModuleHandleW(L"vise_core.dll");
+    if (!core) return;
+    auto get_fn = reinterpret_cast<GetGameUiFn>(GetProcAddress(core, "vise_core_get_gameui_api"));
+    if (!get_fn) return;
+    alignas(8) uint8_t api_buf[0x320]{};
+    if (!get_fn(api_buf, sizeof(api_buf))) return;
+    uint32_t sz = 0, avail = 0;
+    void* ctx = nullptr;
+    TextOverrideFn text_override = nullptr;
+    std::memcpy(&sz, api_buf + 0x000, 4);
+    std::memcpy(&avail, api_buf + 0x008, 4);
+    std::memcpy(&ctx, api_buf + 0x010, 8);
+    if (sz < 0x2D8u || avail == 0 || !ctx) return;
+    std::memcpy(&text_override, api_buf + 0x2D0, 8);
+    if (!text_override) return;
+    const auto s1 = text_override(ctx, kBootHashHeading, "GTA VI — ВЫБОР РЕЖИМА");
+    const auto s2 = text_override(ctx, kBootHashBtnCampaign, "Обычная кампания");
+    const auto s3 = text_override(ctx, kBootHashBtnZombie, "Зомби-режим");
+    g_boot_text_override_status.store(
+        (s1 == VISE_OK && s2 == VISE_OK && s3 == VISE_OK) ? 0 : static_cast<int32_t>(s1),
+        std::memory_order_release);
+}
+
+void* read_warn_mgr_ptr_safe(uint64_t base) {
+    if (base == 0) return nullptr;
+    __try {
+        return *reinterpret_cast<void* const volatile*>(base + vise_natives_1021::RVA_WARNING_SCREEN_MGR_PTR);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+uint64_t call_alert_push_safe(uint64_t fn_addr, void* mgr, uint32_t heading, const char* body,
+                              const AlertButtonConfig1021* cfg, uint8_t prio, uint32_t bg) {
+    __try {
+        return reinterpret_cast<AlertPushFn>(fn_addr)(mgr, heading, body, cfg, prio, bg);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+void call_alert_remove_safe(uint64_t fn_addr, void* mgr, uint64_t handle) {
+    if (handle == 0 || !mgr) return;
+    __try {
+        reinterpret_cast<AlertRemoveFn>(fn_addr)(mgr, handle);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool is_our_game_window_foreground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+uint64_t detour_boot_autoload_e250(void* state) {
+    const auto gs = static_cast<BootGateState>(g_boot_gate_state.load(std::memory_order_acquire));
+
+    if (gs == BootGateState::WaitingForAutoload) {
+        const uint64_t base = g_boot_image_base.load(std::memory_order_acquire);
+        void* warn_mgr = g_boot_warn_verified.load(std::memory_order_acquire) ? read_warn_mgr_ptr_safe(base) : nullptr;
+        if (!warn_mgr) {
+            // Fail-safe: never deadlock if WarningScreenMgr isn't ready
+            g_boot_gate_state.store(static_cast<int32_t>(BootGateState::ChosenCampaign), std::memory_order_release);
+            return g_orig_boot_autoload_e250 ? g_orig_boot_autoload_e250(state) : 1;
+        }
+
+        register_boot_selector_texts_via_vise();
+        AlertButtonConfig1021 cfg{};
+        const bool custom_labels_ok = (g_boot_text_override_status.load(std::memory_order_acquire) == 0);
+        if (custom_labels_ok) {
+            cfg.labels[0] = kBootHashBtnCampaign; // A
+            cfg.labels[2] = kBootHashBtnZombie;   // X
+        }
+        static const char* const kBodyText =
+            "Выберите режим запуска GTA VI:\n\n"
+            "[A / Enter / 1]   Обычная кампания GTA VI (оригинальные сохранения)\n"
+            "[X / Z / 2]       Зомби-режим (автономный мир, сюжет отключён, сейвы кампании защищены)";
+
+        const uint64_t handle = call_alert_push_safe(
+            base + vise_natives_1021::RVA_WARNING_SCREEN_PUSH,
+            warn_mgr,
+            custom_labels_ok ? kBootHashHeading : 0u,
+            kBodyText,
+            &cfg,
+            200u,
+            vise_natives_1021::WARNING_BG_DARK_PRESET6);
+
+        if (handle == 0) {
+            g_boot_gate_state.store(static_cast<int32_t>(BootGateState::ChosenCampaign), std::memory_order_release);
+            return g_orig_boot_autoload_e250 ? g_orig_boot_autoload_e250(state) : 1;
+        }
+
+        g_boot_alert_handle.store(handle, std::memory_order_release);
+        g_boot_prompt_opened_ms.store(GetTickCount64(), std::memory_order_release);
+        g_boot_prev_pad_buttons = 0xFFFFu; // require fresh press after grace period
+        g_boot_prev_key_campaign = true;
+        g_boot_prev_key_zombie = true;
+        g_boot_gate_state.store(static_cast<int32_t>(BootGateState::PromptVisible), std::memory_order_release);
+        return 0; // hold autoload pending!
+    }
+
+    if (gs == BootGateState::PromptVisible) {
+        const uint64_t now = GetTickCount64();
+        const uint64_t opened = g_boot_prompt_opened_ms.load(std::memory_order_acquire);
+        if (now - opened < 450u) {
+            return 0; // grace period so title-skip A/Enter never misfires
+        }
+
+        bool pick_campaign = false;
+        bool pick_zombie = false;
+
+        if (is_our_game_window_foreground()) {
+            const bool k_camp = ((GetAsyncKeyState(VK_RETURN) & 0x8000) != 0) ||
+                                ((GetAsyncKeyState('1') & 0x8000) != 0);
+            const bool k_zomb = ((GetAsyncKeyState('Z') & 0x8000) != 0) ||
+                                ((GetAsyncKeyState('2') & 0x8000) != 0) ||
+                                ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
+            if (k_camp && !g_boot_prev_key_campaign) pick_campaign = true;
+            if (k_zomb && !g_boot_prev_key_zombie) pick_zombie = true;
+            g_boot_prev_key_campaign = k_camp;
+            g_boot_prev_key_zombie = k_zomb;
+        }
+
+        XINPUT_STATE xst{};
+        if (XInputGetState(0, &xst) == ERROR_SUCCESS) {
+            const uint16_t cur = xst.Gamepad.wButtons;
+            const uint16_t pressed = static_cast<uint16_t>(cur & ~g_boot_prev_pad_buttons);
+            g_boot_prev_pad_buttons = cur;
+            if (pressed & XINPUT_GAMEPAD_A) pick_campaign = true;
+            if (pressed & XINPUT_GAMEPAD_X) pick_zombie = true;
+        } else {
+            g_boot_prev_pad_buttons = 0;
+        }
+
+        if (!pick_campaign && !pick_zombie) {
+            return 0; // still waiting for user choice
+        }
+
+        const uint64_t base = g_boot_image_base.load(std::memory_order_acquire);
+        const uint64_t h = g_boot_alert_handle.exchange(0, std::memory_order_acq_rel);
+        if (h != 0) {
+            call_alert_remove_safe(base + vise_natives_1021::RVA_WARNING_SCREEN_REMOVE,
+                                   read_warn_mgr_ptr_safe(base), h);
+        }
+
+        if (pick_zombie) {
+            // Arm ALL 3 protections BEFORE letting autoload run!
+            g_save_guard_armed.store(true, std::memory_order_release);
+            g_fade_guard_armed.store(true, std::memory_order_release);
+            g_block_story_threads.store(true, std::memory_order_release);
+            g_boot_gate_state.store(static_cast<int32_t>(BootGateState::ChosenZombie), std::memory_order_release);
+        } else {
+            g_save_guard_armed.store(false, std::memory_order_release);
+            g_fade_guard_armed.store(false, std::memory_order_release);
+            g_block_story_threads.store(false, std::memory_order_release);
+            g_boot_gate_state.store(static_cast<int32_t>(BootGateState::ChosenCampaign), std::memory_order_release);
+        }
+        return 0; // let next tick proceed cleanly into chosen mode
+    }
+
+    return g_orig_boot_autoload_e250 ? g_orig_boot_autoload_e250(state) : 1;
+}
+
+int32_t detour_boot_slot_select_ce60(int32_t* out, int32_t count) {
+    if (static_cast<BootGateState>(g_boot_gate_state.load(std::memory_order_acquire)) == BootGateState::ChosenZombie) {
+        // Tell AutoloadTask (0x0289E250) there is NO campaign save to load!
+        if (out && count > 0) {
+            out[0] = -1;
+        }
+        return 0;
+    }
+    return g_orig_boot_slot_select_ce60 ? g_orig_boot_slot_select_ce60(out, count) : 0;
+}
+
+uint64_t detour_boot_scr_thread_f4f0(uint32_t script_hash, void* arg_obj, uint32_t entry_or_flags) {
+    if (g_block_story_threads.load(std::memory_order_acquire)) {
+        if (script_hash == vise_natives_1021::HASH_STORY_PROGRAM || is_known_mission_script_hash(script_hash)) {
+            g_blocked_story_threads.fetch_add(1, std::memory_order_relaxed);
+            return 0; // block story_program & prologue/mission scripts before opcode 0!
+        }
+    }
+    return g_orig_boot_scr_thread_f4f0 ? g_orig_boot_scr_thread_f4f0(script_hash, arg_obj, entry_or_flags) : 0;
+}
+
+uint8_t detour_lowlevel_save_writer(void* obj) {
+    if (g_save_guard_armed.load(std::memory_order_acquire)) {
+        g_blocked_lowlevel_saves.fetch_add(1, std::memory_order_relaxed);
+        return 0; // refuse low-level Save Game Data blob write while SaveGuard is armed
+    }
+    return g_orig_lowlevel_save_writer ? g_orig_lowlevel_save_writer(obj) : 0;
+}
 
 void detour_plm_queue_savegame_op(Gta6NativeCallCtx* ctx) {
     if (g_save_guard_armed.load(std::memory_order_acquire)) {
@@ -1110,15 +1352,27 @@ void ViseGameAdapter::install_save_guard_hooks() {
     auto_desc.original = reinterpret_cast<void**>(&g_orig_script_save);
     const vise_status_t s2 = host_->register_hook(host_->ctx, &auto_desc, &hook_script_save_);
 
+    static constexpr std::array<uint8_t, 16> kLowLevelWriterPrologue{
+        0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x50, 0x01, 0x00, 0x00, 0x48, 0x8D, 0x5C, 0x24, 0x28, 0x48};
+    vise_hook_desc_v1 low_desc{};
+    low_desc.size = sizeof(low_desc);
+    low_desc.target_rva = vise_natives_1021::RVA_SAVE_DATA_WRITER_D1EA0;
+    low_desc.detour = reinterpret_cast<void*>(&detour_lowlevel_save_writer);
+    low_desc.original = reinterpret_cast<void**>(&g_orig_lowlevel_save_writer);
+    low_desc.expected = kLowLevelWriterPrologue.data();
+    low_desc.expected_len = static_cast<uint32_t>(kLowLevelWriterPrologue.size());
+    const vise_status_t s3 = host_->register_hook(host_->ctx, &low_desc, &hook_lowlevel_save_writer_);
+
     save_hooks_installed_ = (s1 == VISE_OK && s2 == VISE_OK);
     write_adapter_log(
         "SaveGuardExtension: plm_hook=" + std::to_string(static_cast<int>(s1)) +
         " script_save_hook=" + std::to_string(static_cast<int>(s2)) +
+        " lowlevel_writer_hook=" + std::to_string(static_cast<int>(s3)) +
         " active=" + (save_hooks_installed_ ? "YES" : "NO"));
 }
 
 void ViseGameAdapter::install_fade_guard_hooks() {
-    if (!host_ || !build_1021_matched_ || image_base_ == 0 || !dedicated_zombie_launch_) {
+    if (!host_ || !build_1021_matched_ || image_base_ == 0) {
         return;
     }
 
@@ -1164,11 +1418,106 @@ void ViseGameAdapter::install_fade_guard_hooks() {
         ef_status = host_->register_hook(host_->ctx, &ef_desc, &hook_engine_fade_toggle_);
     }
 
-    g_fade_guard_armed.store(true, std::memory_order_release);
+    // Arm immediately ONLY on dedicated external zombie launch; in normal VODKA launch, BootGate arms it only if user picks Zombie Mode!
+    g_fade_guard_armed.store(dedicated_zombie_launch_, std::memory_order_release);
     write_adapter_log(
         "FadeGuardExtension: clear_verified=" + std::string(fade_clear_bytes_verified_ ? "YES" : "NO") +
         " script_fade_hook=" + std::to_string(static_cast<int>(sf_status)) +
-        " engine_fade_hook=" + std::to_string(static_cast<int>(ef_status)));
+        " engine_fade_hook=" + std::to_string(static_cast<int>(ef_status)) +
+        " armed=" + (dedicated_zombie_launch_ ? "YES" : "STANDBY"));
+}
+
+void ViseGameAdapter::install_boot_gate_hooks() {
+    if (!host_ || !host_->register_hook || !build_1021_matched_ || image_base_ == 0) {
+        return;
+    }
+    g_boot_image_base.store(image_base_, std::memory_order_release);
+    g_boot_alert_handle.store(0, std::memory_order_release);
+    g_boot_choice_logged.store(false, std::memory_order_release);
+
+    // Always install scrThread filter (armed only when g_block_story_threads == true)
+    static constexpr std::array<uint8_t, 16> kScrThread{
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40, 0xC5, 0xF8};
+    vise_hook_desc_v1 st_desc{};
+    st_desc.size = sizeof(st_desc);
+    st_desc.target_rva = vise_natives_1021::RVA_CREATE_SCR_THREAD_F4F0;
+    st_desc.detour = reinterpret_cast<void*>(&detour_boot_scr_thread_f4f0);
+    st_desc.original = reinterpret_cast<void**>(&g_orig_boot_scr_thread_f4f0);
+    st_desc.expected = kScrThread.data();
+    st_desc.expected_len = static_cast<uint32_t>(kScrThread.size());
+    const auto s_st = host_->register_hook(host_->ctx, &st_desc, &hook_boot_scr_thread_f4f0_);
+
+    if (dedicated_zombie_launch_) {
+        // Launched via ZombieMode-Launcher.exe -> mode already chosen externally
+        g_block_story_threads.store(true, std::memory_order_release);
+        g_boot_gate_state.store(static_cast<int32_t>(BootGateState::Disabled), std::memory_order_release);
+        write_adapter_log("BootGate: external launcher mode; scrThread_hook=" + std::to_string(static_cast<int>(s_st)));
+        return;
+    }
+
+    // Launched via ordinary vodka-launcher.exe -> enable native WarningScreenMgr mode selector BEFORE autoload!
+    static constexpr std::array<uint8_t, 16> kWarnPushPrologue{
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x40, 0x8A};
+    static constexpr std::array<uint8_t, 16> kWarnRemovePrologue{
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0xB1, 0x08, 0x02};
+    const bool warn_ok =
+        bytes_equal_safe(image_base_ + vise_natives_1021::RVA_WARNING_SCREEN_PUSH, kWarnPushPrologue.data(), 16) &&
+        bytes_equal_safe(image_base_ + vise_natives_1021::RVA_WARNING_SCREEN_REMOVE, kWarnRemovePrologue.data(), 16);
+    g_boot_warn_verified.store(warn_ok, std::memory_order_release);
+
+    static constexpr std::array<uint8_t, 15> kE250{
+        0x56, 0x48, 0x83, 0xEC, 0x40, 0x8B, 0x41, 0x10, 0x48, 0x89, 0xCE, 0x48, 0x83, 0xF8, 0x04};
+    vise_hook_desc_v1 e2_desc{};
+    e2_desc.size = sizeof(e2_desc);
+    e2_desc.target_rva = vise_natives_1021::RVA_AUTOLOAD_SM_E250;
+    e2_desc.detour = reinterpret_cast<void*>(&detour_boot_autoload_e250);
+    e2_desc.original = reinterpret_cast<void**>(&g_orig_boot_autoload_e250);
+    e2_desc.expected = kE250.data();
+    e2_desc.expected_len = static_cast<uint32_t>(kE250.size());
+    const auto s_e2 = host_->register_hook(host_->ctx, &e2_desc, &hook_boot_autoload_e250_);
+
+    static constexpr std::array<uint8_t, 16> kCE60{
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xC8};
+    vise_hook_desc_v1 ce_desc{};
+    ce_desc.size = sizeof(ce_desc);
+    ce_desc.target_rva = vise_natives_1021::RVA_SLOT_SELECT_CE60;
+    ce_desc.detour = reinterpret_cast<void*>(&detour_boot_slot_select_ce60);
+    ce_desc.original = reinterpret_cast<void**>(&g_orig_boot_slot_select_ce60);
+    ce_desc.expected = kCE60.data();
+    ce_desc.expected_len = static_cast<uint32_t>(kCE60.size());
+    const auto s_ce = host_->register_hook(host_->ctx, &ce_desc, &hook_boot_slot_select_ce60_);
+
+    const bool gate_ready = (warn_ok && s_e2 == VISE_OK && s_ce == VISE_OK && save_hooks_installed_);
+    g_block_story_threads.store(false, std::memory_order_release);
+    g_boot_gate_state.store(
+        static_cast<int32_t>(gate_ready ? BootGateState::WaitingForAutoload : BootGateState::Disabled),
+        std::memory_order_release);
+    write_adapter_log(
+        "BootGate(native in-game selector): ready=" + std::string(gate_ready ? "YES" : "NO") +
+        " warn_verified=" + (warn_ok ? "YES" : "NO") +
+        " e250=" + std::to_string(static_cast<int>(s_e2)) +
+        " ce60=" + std::to_string(static_cast<int>(s_ce)) +
+        " scrThread=" + std::to_string(static_cast<int>(s_st)));
+}
+
+void ViseGameAdapter::sync_boot_gate_selection() {
+    if (g_boot_choice_logged.load(std::memory_order_acquire)) return;
+    const auto gs = static_cast<BootGateState>(g_boot_gate_state.load(std::memory_order_acquire));
+    if (gs == BootGateState::ChosenCampaign) {
+        g_boot_choice_logged.store(true, std::memory_order_release);
+        write_adapter_log(
+            "BootGate selection: ORDINARY CAMPAIGN chosen (text_override=" +
+            std::to_string(g_boot_text_override_status.load()) + "). Passing through 100% vanilla.");
+    } else if (gs == BootGateState::ChosenZombie) {
+        g_boot_choice_logged.store(true, std::memory_order_release);
+        dedicated_zombie_launch_ = true;
+        boot_action_.clear(); // Open ZombieMode slot submenu so user picks Continue / New Game Slot 1-2 / Load!
+        write_adapter_log(
+            "BootGate selection: ZOMBIE MODE chosen (text_override=" +
+            std::to_string(g_boot_text_override_status.load()) +
+            ", blocked_story_threads=" + std::to_string(g_blocked_story_threads.load()) +
+            ", SaveGuard+FadeGuard ARMED, campaign autoload skipped).");
+    }
 }
 
 int32_t ViseGameAdapter::read_fade_mgr_category3_count() const {
@@ -1360,6 +1709,7 @@ bool ViseGameAdapter::initialize() {
 
     install_save_guard_hooks();
     install_fade_guard_hooks();
+    install_boot_gate_hooks();
 
     fsm_ = std::make_unique<ZombieMenuFsm>(*saves_, *this);
     if (dedicated_zombie_launch_ && save_hooks_installed_) {
@@ -1403,17 +1753,23 @@ void ViseGameAdapter::shutdown() {
     }
     restore_paused_story_threads();
     cleanup_active_load_resources();
+    g_boot_gate_state.store(static_cast<int32_t>(BootGateState::Disabled), std::memory_order_release);
+    g_block_story_threads.store(false, std::memory_order_release);
     g_fade_guard_armed.store(false, std::memory_order_release);
     g_save_guard_armed.store(false, std::memory_order_release);
     if (!host_) return;
-    if (hook_engine_fade_toggle_.id && host_->unregister_hook) {
-        host_->unregister_hook(host_->ctx, hook_engine_fade_toggle_);
-        hook_engine_fade_toggle_ = {};
-    }
-    if (hook_script_fade_out_.id && host_->unregister_hook) {
-        host_->unregister_hook(host_->ctx, hook_script_fade_out_);
-        hook_script_fade_out_ = {};
-    }
+    auto unreg = [&](vise_handle_t& h) {
+        if (h.id && host_->unregister_hook) {
+            host_->unregister_hook(host_->ctx, h);
+            h = {};
+        }
+    };
+    unreg(hook_boot_scr_thread_f4f0_);
+    unreg(hook_boot_slot_select_ce60_);
+    unreg(hook_boot_autoload_e250_);
+    unreg(hook_engine_fade_toggle_);
+    unreg(hook_script_fade_out_);
+    unreg(hook_lowlevel_save_writer_);
     if (pause_handle_.id && host_->unregister_pause_entry) {
         host_->unregister_pause_entry(host_->ctx, pause_handle_);
         pause_handle_ = {};
@@ -1441,7 +1797,9 @@ void ViseGameAdapter::shutdown() {
     write_adapter_log(
         "Shutdown complete. ticks=" + std::to_string(tick_count_) +
         " blocked_plm_saves=" + std::to_string(g_blocked_plm_saves.load()) +
-        " blocked_script_saves=" + std::to_string(g_blocked_script_saves.load()));
+        " blocked_script_saves=" + std::to_string(g_blocked_script_saves.load()) +
+        " blocked_lowlevel_saves=" + std::to_string(g_blocked_lowlevel_saves.load()) +
+        " blocked_story_threads=" + std::to_string(g_blocked_story_threads.load()));
     host_ = nullptr;
 }
 
@@ -2317,6 +2675,7 @@ void ViseGameAdapter::monitor_in_world_events() {
 
 void ViseGameAdapter::on_tick(double dt_seconds) {
     ++tick_count_;
+    sync_boot_gate_selection();
     if (tick_count_ == 1) {
         write_adapter_log(
             "First VISE script tick received (mission_active=" +
