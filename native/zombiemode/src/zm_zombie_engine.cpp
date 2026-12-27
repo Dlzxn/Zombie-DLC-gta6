@@ -165,6 +165,14 @@ void ZombieOutbreakEngine::emit_noise(const NoiseEvent& noise) {
 }
 
 bool ZombieOutbreakEngine::infect_npc(uint64_t entity_id, const Vec3f& pos, std::vector<ZombieCommand>& out_cmds) {
+    return infect_npc_with_duration(entity_id, pos, rand_uniform(cfg_.min_turn_sec, cfg_.max_turn_sec), out_cmds);
+}
+
+bool ZombieOutbreakEngine::infect_npc_with_duration(
+    uint64_t entity_id,
+    const Vec3f& pos,
+    double duration_sec,
+    std::vector<ZombieCommand>& out_cmds) {
     if (entity_id == 0) return false;
     auto it = records_.find(entity_id);
     if (it != records_.end() && it->second.stage != PedInfectionStage::Healthy) {
@@ -180,7 +188,7 @@ bool ZombieOutbreakEngine::infect_npc(uint64_t entity_id, const Vec3f& pos, std:
     rec.tier = roll_zombie_tier();
     rec.last_pos = pos;
     rec.turn_elapsed_sec = 0.0;
-    rec.turn_duration_sec = rand_uniform(cfg_.min_turn_sec, cfg_.max_turn_sec);
+    rec.turn_duration_sec = std::clamp(duration_sec, cfg_.min_turn_sec, cfg_.max_turn_sec);
     rec.bluing_progress = 0.05f;
     rec.next_groan_sec = 0.15;
     rec.next_ragdoll_refresh_sec = 3.5;
@@ -274,6 +282,21 @@ void ZombieOutbreakEngine::apply_bite_to_hero(HeroId hero, ZombieTier tier, std:
         die.hero_id = hero;
         die.tier = tier;
         out_cmds.push_back(die);
+    }
+}
+
+void ZombieOutbreakEngine::simulate_hero_bite(HeroId hero, ZombieTier tier, std::vector<ZombieCommand>& out_cmds) {
+    heroes_[hero_index(hero)].bite_grace_sec = 0.0;
+    apply_bite_to_hero(hero, tier, out_cmds);
+}
+
+void ZombieOutbreakEngine::clear_outbreak_and_infection() {
+    records_.clear();
+    pending_noises_.clear();
+    for (auto& h : heroes_) {
+        h.bite_meter_pct = 0.0f;
+        h.bite_grace_sec = 0.0;
+        h.succumbed = false;
     }
 }
 

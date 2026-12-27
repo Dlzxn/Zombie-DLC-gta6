@@ -45,6 +45,13 @@ struct HudRenderSnapshot {
     float bite_flash_alpha = 0.0f;
     std::string zombie_alert_text;
     float zombie_alert_alpha = 0.0f;
+
+    // F5 Interactive Zombie Test Panel snapshot
+    bool test_panel_open = false;
+    int test_panel_cursor = 0;
+    int pool_ped_count = 0;
+    int nearby_living_npcs = 0;
+    int pending_spawns = 0;
 };
 
 class ViseGameAdapter final : public IGameAdapter {
@@ -163,17 +170,28 @@ private:
     bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, OpenEntry, ToggleDiagnostic, Up, Down, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak };
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
     uint16_t prev_pad_buttons_ = 0;
     int prev_stick_y_ = 0;
 
     // v0.1.0 Zombie Outbreak runtime state (ADR-001 core engine + 1.0.2.1 entity bridge)
+    struct PendingZombieSpawn {
+        uint32_t request_id = 0;
+        ZombieTier tier = ZombieTier::Walker;
+        bool infect_instead_of_instant_turn = false;
+        double infect_duration_sec = 12.0;
+        double elapsed_sec = 0.0;
+        EntityGuid spawned_ped{};
+        int ready_settle_ticks = 0;
+    };
     ZombieOutbreakEngine zombie_engine_{};
     std::unordered_map<uint64_t, EntityGuid> zombie_guid_map_;
     std::unordered_map<uint64_t, uint64_t> last_task_order_ms_;
     std::unordered_set<uint32_t> hostile_rel_groups_;
+    std::vector<PendingZombieSpawn> pending_zombie_spawns_;
+    uint32_t spawn_model_cursor_ = 0;
     uint32_t zombie_rel_group_hash_ = 0;
     bool zombie_rel_group_ready_ = false;
     double zombie_scan_accum_sec_ = 0.0;
@@ -182,6 +200,10 @@ private:
     float bite_flash_alpha_ = 0.0f;
     std::string zombie_alert_text_;
     float zombie_alert_timer_sec_ = 0.0f;
+    bool test_panel_open_ = false;
+    int test_panel_cursor_ = 0;
+    int last_pool_ped_count_ = 0;
+    int last_nearby_living_npcs_ = 0;
 
     std::mutex hud_mu_;
     HudRenderSnapshot hud_snap_;
@@ -242,6 +264,9 @@ private:
     void execute_zombie_commands(const std::vector<ZombieCommand>& cmds, const EntityGuid& active_ped, HeroId active_hero);
     void handle_use_medkit_input();
     void handle_test_outbreak_input();
+    void execute_test_panel_action(int index);
+    bool queue_spawn_test_zombie(ZombieTier tier, float dist_m, bool infect_demo, double infect_dur_sec);
+    void poll_pending_zombie_spawns(double dt_seconds, const EntityGuid& active_ped, HeroId active_hero);
     void configure_ped_as_zombie(EntityGuid ped, ZombieTier tier);
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);
     void trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms);

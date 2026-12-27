@@ -170,8 +170,18 @@ public:
     // Register a noise burst (gunshot, explosion, sprint, vehicle horn)
     void emit_noise(const NoiseEvent& noise);
 
+    // Directly apply a custom-duration NPC infection (e.g. fast 12s demo in F5 test panel)
+    bool infect_npc_with_duration(uint64_t entity_id, const Vec3f& pos, double duration_sec,
+                                  std::vector<ZombieCommand>& out_cmds);
+
     // Directly infect a living NPC (from zombie bite or outbreak seed) -> starts 5..120s fall/groan/blue chain
     bool infect_npc(uint64_t entity_id, const Vec3f& pos, std::vector<ZombieCommand>& out_cmds);
+
+    // Directly apply a simulated test bite to a hero (for F5 test panel)
+    void simulate_hero_bite(HeroId hero, ZombieTier tier, std::vector<ZombieCommand>& out_cmds);
+
+    // Clear all tracked zombies & reset hero infection to 0% (for F5 test panel reset)
+    void clear_outbreak_and_infection();
 
     // Directly spawn/promote a ped into an active zombie (e.g. Patient Zero ambient seed or F9 test wave)
     bool promote_to_zombie_now(uint64_t entity_id, const Vec3f& pos, ZombieTier tier,

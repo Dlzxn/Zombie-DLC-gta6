@@ -2592,11 +2592,11 @@ void ViseGameAdapter::poll_xinput_gamepad() {
         pending_inputs_.push_back(UiInput::OpenEntry);
         return;
     }
-    if (lb_x_combo && !overlay_open_) {
+    if (lb_x_combo && !overlay_open_ && !test_panel_open_) {
         pending_inputs_.push_back(UiInput::UseMedkit);
         return;
     }
-    if (!overlay_open_) return;
+    if (!overlay_open_ && !test_panel_open_) return;
 
     if ((pressed & XINPUT_GAMEPAD_DPAD_UP) || stick_up) pending_inputs_.push_back(UiInput::Up);
     if ((pressed & XINPUT_GAMEPAD_DPAD_DOWN) || stick_down) pending_inputs_.push_back(UiInput::Down);
@@ -2614,28 +2614,34 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
         return;
     }
 
+    // F5 toggles the interactive Zombie Test Panel in-world
+    if (!overlay_open_ && vk_code == VK_F5) {
+        pending_inputs_.push_back(UiInput::ToggleTestPanel);
+        return;
+    }
+
     // Z opens the visible "Зомби-режим" entry directly when menu overlay is closed
-    if (!overlay_open_ && vk_code == 'Z') {
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'Z') {
         pending_inputs_.push_back(UiInput::OpenEntry);
         return;
     }
 
     // H uses 1 medkit in-world (completely zeroes green bite meter + heals HP)
-    if (!overlay_open_ && vk_code == 'H') {
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'H') {
         pending_inputs_.push_back(UiInput::UseMedkit);
         return;
     }
 
     // F9 triggers an on-demand nearby outbreak wave for live playtesting
-    if (!overlay_open_ && vk_code == VK_F9) {
+    if (!overlay_open_ && !test_panel_open_ && vk_code == VK_F9) {
         pending_inputs_.push_back(UiInput::TriggerTestOutbreak);
         return;
     }
 
-    if (overlay_open_) {
-        if (vk_code == VK_UP || vk_code == 'W') pending_inputs_.push_back(UiInput::Up);
-        else if (vk_code == VK_DOWN || vk_code == 'S') pending_inputs_.push_back(UiInput::Down);
-        else if (vk_code == VK_RETURN || vk_code == VK_SPACE) pending_inputs_.push_back(UiInput::Accept);
+    if (overlay_open_ || test_panel_open_) {
+        if (vk_code == VK_UP || (overlay_open_ && vk_code == 'W')) pending_inputs_.push_back(UiInput::Up);
+        else if (vk_code == VK_DOWN || (overlay_open_ && vk_code == 'S')) pending_inputs_.push_back(UiInput::Down);
+        else if (vk_code == VK_RETURN || (overlay_open_ && vk_code == VK_SPACE)) pending_inputs_.push_back(UiInput::Accept);
         else if (vk_code == VK_ESCAPE || vk_code == VK_BACK) pending_inputs_.push_back(UiInput::Back);
     }
 }
@@ -2715,6 +2721,12 @@ void ViseGameAdapter::process_ui_inputs() {
             diagnostic_open_ = !diagnostic_open_;
             continue;
         }
+        if (ev == UiInput::ToggleTestPanel) {
+            if (fsm_->state() == MenuState::InWorld && !overlay_open_) {
+                test_panel_open_ = !test_panel_open_;
+            }
+            continue;
+        }
         if (ev == UiInput::UseMedkit) {
             handle_use_medkit_input();
             continue;
@@ -2724,6 +2736,7 @@ void ViseGameAdapter::process_ui_inputs() {
             continue;
         }
         if (ev == UiInput::OpenEntry) {
+            test_panel_open_ = false;
             overlay_open_ = true;
             pending_clean_exit_confirm_ = false;
             if (fsm_->state() == MenuState::MainMenu) {
@@ -2734,6 +2747,20 @@ void ViseGameAdapter::process_ui_inputs() {
                 cursor_index_ = 0;
             }
             write_adapter_log("Zombie Mode menu opened (state=" + std::to_string(static_cast<int>(fsm_->state())) + ")");
+            continue;
+        }
+        // Interactive F5 Zombie Test Panel navigation (when main menu overlay is closed)
+        if (!overlay_open_ && test_panel_open_) {
+            constexpr int kTestPanelCount = 10;
+            if (ev == UiInput::Up) {
+                test_panel_cursor_ = (test_panel_cursor_ > 0) ? (test_panel_cursor_ - 1) : (kTestPanelCount - 1);
+            } else if (ev == UiInput::Down) {
+                test_panel_cursor_ = (test_panel_cursor_ + 1) % kTestPanelCount;
+            } else if (ev == UiInput::Accept) {
+                execute_test_panel_action(test_panel_cursor_);
+            } else if (ev == UiInput::Back) {
+                test_panel_open_ = false;
+            }
             continue;
         }
         if (!overlay_open_ || fsm_->is_input_locked()) {
@@ -3332,6 +3359,11 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.bite_flash_alpha = bite_flash_alpha_;
     s.zombie_alert_text = zombie_alert_text_;
     s.zombie_alert_alpha = std::clamp(zombie_alert_timer_sec_, 0.0f, 1.0f);
+    s.test_panel_open = test_panel_open_ && !overlay_open_ && (s.state == MenuState::InWorld);
+    s.test_panel_cursor = test_panel_cursor_;
+    s.pool_ped_count = last_pool_ped_count_;
+    s.nearby_living_npcs = last_nearby_living_npcs_;
+    s.pending_spawns = static_cast<int>(pending_zombie_spawns_.size());
 
     if (diagnostic_open_ && natives_capable_) {
         const EntityGuid ped = native_player_ped();
@@ -3480,8 +3512,66 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             const float nl = std::clamp(snap.zombie_stats.player_noise_level, 0.05f, 1.0f);
             draw->draw_rect(draw->ctx, nx, ny, nw * nl, nh,
                             nl > 0.7f ? 0.95f : 0.85f, nl > 0.7f ? 0.35f : 0.78f, 0.30f, 0.92f, 2.0f * sc);
-            draw_str(nx + nw + 10.0f * sc, py + 29.0f * sc, "Шум • [F9] Вспышка",
+            draw_str(nx + nw + 10.0f * sc, py + 29.0f * sc, "Шум • [F5] Тесты",
                      13.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.72f, 0.80f, 0.88f);
+        }
+
+        // Interactive [F5] Zombie Test Panel (right side — keeps street view completely clear!)
+        if (snap.test_panel_open) {
+            static constexpr const char* kTestItems[10] = {
+                "1. Заспавнить зомби — Обычный (Tier 1)",
+                "2. Заспавнить зомби — Бегун (Tier 2)",
+                "3. Заспавнить зомби — Тяжёлый (Tier 3)",
+                "4. Заразить NPC (падение -> стоны -> 12 с -> зомби)",
+                "5. Превратить 3 ближайших прохожих в зомби",
+                "6. Тест укуса по герою (+28% шкалы и -18 HP)",
+                "7. Использовать аптечку (обнулить шкалу до 0%)",
+                "8. Выдать +3 аптечки",
+                "9. Тест шума (выстрел 85 м — привлечь зомби)",
+                "10. Сбросить заражение и очистить тестовых зомби",
+            };
+            const float tw = 470.0f * sc;
+            const float th = 515.0f * sc;
+            const float tx = vw - tw - 28.0f * sc;
+            const float ty = 110.0f * sc;
+            draw->draw_rect(draw->ctx, tx, ty, tw, th, 0.07f, 0.08f, 0.11f, 0.92f, 8.0f * sc);
+            if (draw->draw_rect_outline) {
+                draw->draw_rect_outline(draw->ctx, tx, ty, tw, th, 0.28f, 0.84f, 0.42f, 0.85f, 8.0f * sc, 1.5f * sc);
+            }
+
+            float ry = ty + 14.0f * sc;
+            draw_str(tx + 16.0f * sc, ry, "ПАНЕЛЬ ТЕСТОВ ЗОМБИ [F5]", 20.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                     0.42f, 0.96f, 0.52f, 1.0f);
+            ry += 28.0f * sc;
+
+            char stats_line[160]{};
+            std::snprintf(stats_line, sizeof(stats_line),
+                          "Пул NPC: %d • Живых рядом: %d • Зомби: %d • Превращ.: %d • Зараж.: %.0f%%",
+                          snap.pool_ped_count, snap.nearby_living_npcs,
+                          snap.zombie_stats.active_zombies, snap.zombie_stats.turning_npcs,
+                          snap.zombie_stats.active_hero_bite_pct);
+            draw_str(tx + 16.0f * sc, ry, stats_line, 13.5f * sc, VISE_TEXT_WEIGHT_REGULAR,
+                     0.78f, 0.84f, 0.90f, 0.96f);
+            ry += 24.0f * sc;
+            draw->draw_rect(draw->ctx, tx + 16.0f * sc, ry, tw - 32.0f * sc, 1.2f * sc, 1.0f, 1.0f, 1.0f, 0.20f, 0.0f);
+            ry += 10.0f * sc;
+
+            const float item_h = 37.0f * sc;
+            for (int i = 0; i < 10; ++i) {
+                const bool sel = (snap.test_panel_cursor == i);
+                if (sel) {
+                    draw->draw_rect(draw->ctx, tx + 12.0f * sc, ry, tw - 24.0f * sc, item_h - 3.0f * sc,
+                                    0.94f, 0.97f, 0.95f, 0.95f, 4.0f * sc);
+                }
+                draw_str(tx + 22.0f * sc, ry + 8.0f * sc, kTestItems[i], 15.5f * sc,
+                         sel ? VISE_TEXT_WEIGHT_SEMIBOLD : VISE_TEXT_WEIGHT_REGULAR,
+                         sel ? 0.06f : 0.90f, sel ? 0.10f : 0.92f, sel ? 0.08f : 0.95f, 1.0f);
+                ry += item_h;
+            }
+
+            ry += 8.0f * sc;
+            draw_str(tx + 16.0f * sc, ry, "↑/↓ выбор • Enter/A запуск • Esc/F5 закрыть (можно ходить с WASD!)",
+                     13.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.64f, 0.70f, 0.78f, 0.92f);
         }
 
         // Top-center subtle alert banner (mirrors VISE subtitle for guaranteed visibility)

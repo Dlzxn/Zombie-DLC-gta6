@@ -321,6 +321,9 @@ inline constexpr uint64_t VISE_SHOW_SUBTITLE                 = 0x564953455355423
 inline constexpr uint64_t VISE_CLEAR_SUBTITLE                = 0x5649534553554230ULL; // (u32 handle) -> b
 inline constexpr uint64_t VISE_POOL_SNAPSHOT                 = 0x56495345504C534EULL; // (i32 kind: 0=ped) -> i32 count
 inline constexpr uint64_t VISE_POOL_SNAPSHOT_AT              = 0x56495345504C5341ULL; // (i32 kind, i32 idx) -> Entity(2)
+inline constexpr uint64_t VISE_CREATE_PED_TRACKED            = 0x5649534554525031ULL; // (u64 model64, Vec3(2), f32 hdgRad) -> u32 reqId
+inline constexpr uint64_t VISE_CREATE_RESULT                 = 0x5649534554525231ULL; // (u32 reqId) -> (i32 state, Entity(2))
+inline constexpr uint64_t VISE_CREATE_RELEASE                = 0x5649534554525831ULL; // (u32 reqId) -> b
 
 // Binary-verified GTA VI 1.0.2.1 Zombie / Ped / Combat / Ragdoll / Audio / Damage natives
 inline constexpr uint64_t AUDIO_PLAY_PAIN                    = 0xFC75A31343651E99ULL; // (Ped(2), i32 painId, f32 p2, b p3) -> void
