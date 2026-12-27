@@ -42,11 +42,17 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "vise_helper.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\build\v0.0.2-candidate\ZombieMode.asi"; DestDir: "{code:GetPluginsDir}"; Flags: ignoreversion
 Source: "ZombieMode-README.txt"; DestDir: "{code:GetPluginsDir}"; Flags: ignoreversion
+Source: "..\build\v0.0.2-candidate\ZombieMode-Launcher.exe"; DestDir: "{localappdata}\ZombieMode\Launcher"; Flags: ignoreversion
+
+[Icons]
+Name: "{userdesktop}\GTA VI — Зомби-режим"; Filename: "{localappdata}\ZombieMode\Launcher\ZombieMode-Launcher.exe"; WorkingDir: "{localappdata}\ZombieMode\Launcher"
+Name: "{userprograms}\GTA VI — Зомби-режим\GTA VI — Зомби-режим"; Filename: "{localappdata}\ZombieMode\Launcher\ZombieMode-Launcher.exe"; WorkingDir: "{localappdata}\ZombieMode\Launcher"
 
 [UninstallDelete]
-; Remove ONLY ZombieMode plugin files; NEVER delete VISE, other plugins, or %LOCALAPPDATA%\ZombieMode\Saves!
+; Remove ONLY ZombieMode plugin & launcher files; NEVER delete VISE, other plugins, or %LOCALAPPDATA%\ZombieMode\Saves!
 Type: files; Name: "{code:GetPluginsDir}\ZombieMode.asi"
 Type: files; Name: "{code:GetPluginsDir}\ZombieMode-README.txt"
+Type: files; Name: "{localappdata}\ZombieMode\Launcher\ZombieMode-Launcher.exe"
 
 [Code]
 var
@@ -103,7 +109,7 @@ begin
   begin
     RunningList := '';
     if IsProcessRunning('vodka.exe') then RunningList := RunningList + 'vodka.exe ';
-    if IsProcessRunning('vodka-launcher.exe') then RunningList := RunningList + 'vodka-launcher.exe ';
+    if (not WizardSilent()) and IsProcessRunning('vodka-launcher.exe') then RunningList := RunningList + 'vodka-launcher.exe ';
     if IsProcessRunning('game_scarlett_master.exe') then RunningList := RunningList + 'game_scarlett_master.exe ';
     RunningList := Trim(RunningList);
     if RunningList = '' then
@@ -487,7 +493,7 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   Result := True;
-  if IsProcessRunning('vodka.exe') or IsProcessRunning('vodka-launcher.exe') or IsProcessRunning('game_scarlett_master.exe') then
+  if IsProcessRunning('vodka.exe') or ((not UninstallSilent()) and IsProcessRunning('vodka-launcher.exe')) or IsProcessRunning('game_scarlett_master.exe') then
   begin
     if not UninstallSilent() then
       MsgBox('Закройте VODKA и GTA VI перед удалением ZombieMode.', mbError, MB_OK);
@@ -601,12 +607,11 @@ begin
   else if CurPageID = wpFinished then
   begin
     WizardForm.FinishedLabel.Caption :=
-      'Статус: Файлы установлены (' + ResolvedPluginsDir + '\ZombieMode.asi).' + #13#10 + #13#10 +
+      'Статус: Файлы установлены (' + ResolvedPluginsDir + '\ZombieMode.asi и ярлык «GTA VI — Зомби-режим» на рабочем столе).' + #13#10 + #13#10 +
       'VODKA: ' + DetectedVodkaVersion + ' | VISE: ' + DetectedViseVersion + ' (target_build ' + DetectedTargetBuild + ')' + #13#10 + #13#10 +
-      'Дальнейшие статусы проверяются после запуска игры:' + #13#10 +
-      '  • «Плагин загружен игрой» — %LOCALAPPDATA%\ZombieMode\Logs\vise_adapter.log' + #13#10 +
-      '  • «Вход проверен» — кнопка «Зомби-режим» в меню игры.' + #13#10 +
-      'Слоты сохранений (%LOCALAPPDATA%\ZombieMode\Saves), VISE и другие моды не затрагиваются при обновлении/удалении.';
+      'Как запускать:' + #13#10 +
+      '  • Запускайте игру через ярлык «GTA VI — Зомби-режим» — в нём выбирается профиль, слот (1/2) и режим (Зомби-DLC или Обычная кампания).' + #13#10 +
+      '  • Зомби-режим запускается в физически отдельной папке данных VODKA — сюжетные сохранения кампании не подключаются и не затрагиваются.';
   end;
 end;
 

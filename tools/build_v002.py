@@ -97,6 +97,24 @@ def main() -> int:
     )
     run_with_vcvars(vcvars, cl_asi, REPO_ROOT)
 
+    # 1b. Build native isolated mode/profile launcher (ZombieMode-Launcher.exe)
+    src_launcher = [
+        NATIVE_DIR / "src" / "zm_save_engine.cpp",
+        NATIVE_DIR / "launcher" / "zm_launcher_main.cpp",
+    ]
+    launcher_out = OUT_DIR / "ZombieMode-Launcher.exe"
+    print("1b) Compiling ZombieMode-Launcher.exe (isolated profile/mode GUI launcher, x64, /MT, UTF-8)...")
+    cl_launcher = (
+        f'cl.exe /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W4 '
+        f'/I"{inc}" '
+        + " ".join(f'"{s}"' for s in src_launcher)
+        + f' /Fo"{obj_dir}\\\\" /Fe"{launcher_out}" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib'
+    )
+    run_with_vcvars(vcvars, cl_launcher, REPO_ROOT)
+    lproc = subprocess.run([str(launcher_out), "--self-test"], capture_output=True, text=True, timeout=15)
+    if lproc.returncode != 0:
+        raise RuntimeError(f"ZombieMode-Launcher.exe --self-test failed ({lproc.returncode})")
+
     # 2. Build & run decoupled C++ core unit tests (zm_tests.exe)
     src_tests = [
         NATIVE_DIR / "src" / "zm_save_engine.cpp",
@@ -146,6 +164,7 @@ def main() -> int:
         "required_framework": "VISE v1.1.0+ (ABI 1.6+)",
         "artifacts": {
             "ZombieMode.asi": {"bytes": asi_out.stat().st_size, "sha256": sha256_file(asi_out)},
+            "ZombieMode-Launcher.exe": {"bytes": launcher_out.stat().st_size, "sha256": sha256_file(launcher_out)},
             "ZombieMode-README.txt": {
                 "bytes": (OUT_DIR / "ZombieMode-README.txt").stat().st_size,
                 "sha256": sha256_file(OUT_DIR / "ZombieMode-README.txt"),

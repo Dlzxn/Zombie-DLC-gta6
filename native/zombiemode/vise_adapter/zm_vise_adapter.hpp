@@ -81,6 +81,16 @@ private:
     vise_handle_t hook_script_save_{};
 
     // Independent capability flags (NEVER coupled to a single test env var!)
+    bool dormant_campaign_mode_ = false; // true when ZM_LAUNCH_MODE=campaign -> 100% vanilla GTA VI
+    bool dedicated_zombie_launch_ = false; // true when ZM_LAUNCH_MODE=zombie (isolated launcher)
+    std::string boot_action_; // "new_game" | "continue" | "load_slot"
+    int boot_slot_ = 1;
+    bool boot_replace_ = false;
+    bool boot_recover_bak_ = false;
+    bool boot_action_dispatched_ = false;
+    std::vector<int32_t> paused_story_threads_;
+    bool story_threads_logged_ = false;
+
     bool build_1021_matched_ = false;
     bool natives_capable_ = false;
     bool pause_menu_capable_ = false;
@@ -166,6 +176,9 @@ private:
     bool swap_to_protagonist_sync(HeroId target_hero) const;
     void apply_character_state(EntityGuid ped, const CharacterSnapshot& snap, bool snap_ground_if_outdoor) const;
     void suppress_campaign_tick() const;
+    void suppress_story_threads();
+    void restore_paused_story_threads();
+    void try_dispatch_launcher_boot_action();
     void cleanup_active_load_resources();
     void request_clean_process_exit() const;
 

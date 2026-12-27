@@ -57,6 +57,7 @@ class V002Adr001Tests(unittest.TestCase):
             "native/zombiemode/vise_adapter/zm_vise_adapter.hpp",
             "native/zombiemode/vise_adapter/zm_vise_adapter.cpp",
             "native/zombiemode/vise_adapter/vise_plugin_main.cpp",
+            "native/zombiemode/launcher/zm_launcher_main.cpp",
             "installer/ZombieMode.iss",
             "installer/vise_helper.ps1",
             "tools/build_v002.py",
@@ -236,6 +237,7 @@ class V002Adr001Tests(unittest.TestCase):
                 )
                 self.assertEqual(r_ok1.returncode, 0, r_ok1.stdout + r_ok1.stderr)
                 self.assertTrue((plugins_dir / "ZombieMode.asi").is_file())
+                self.assertTrue((local_app / "ZombieMode" / "Launcher" / "ZombieMode-Launcher.exe").is_file())
                 self.assertFalse(legacy_probe.exists(), "Legacy mods\\ZombieMode.dll must be disabled to prevent double loading")
                 self.assertTrue((mods_dir / "ZombieMode.dll.probe-disabled").is_file())
                 self.assertEqual(other_native.read_bytes(), b"OTHER_NATIVE")

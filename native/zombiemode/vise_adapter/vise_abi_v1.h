@@ -309,6 +309,15 @@ inline constexpr uint64_t VISE_STORY_SAVE_WRITES             = 0x5649534553544F0
 inline constexpr uint64_t VISE_FLOW_IS_RUNNING               = 0x5649534553544F05ULL;
 inline constexpr uint64_t VISE_FLOW_ACTIVE_COUNT             = 0x5649534553544F06ULL;
 
+// Verified GTA VI 1.0.2.1 SCRIPT thread management natives (vise_game.hpp)
+inline constexpr uint64_t GET_ID_OF_THIS_THREAD              = 0x9410969FAAADA3CBULL; // () -> i32
+inline constexpr uint64_t SCRIPT_THREAD_ITERATOR_RESET       = 0x232797B2C6C7D147ULL; // () -> void
+inline constexpr uint64_t SCRIPT_THREAD_ITERATOR_NEXT        = 0x817C8283C31C04E9ULL; // () -> i32
+inline constexpr uint64_t GET_NAME_OF_SCRIPT_WITH_THIS_ID    = 0xCA4D7C2F8DB34762ULL; // (i32) -> u32 JOAAT32
+inline constexpr uint64_t SETUP_SCRIPT_THREAD_PAUSED         = 0x16D61BD21189FA24ULL; // (i32, b) -> void
+inline constexpr uint64_t REQUEST_THREAD_EXIT                = 0xA8529B93821B9BCEULL; // (i32) -> void
+inline constexpr uint32_t HASH_STORY_PROGRAM                 = 0x17CA1D94u;           // story_flow.cpp story_program
+
 // Verified GTA VI 1.0.2.1 RVAs (VISE v1.1.0 core_dll.cpp & player-swap-and-mods-1.0.2.1.md)
 inline constexpr uint64_t RVA_PLM_QUEUE_SAVEGAME_OP          = 0x03E8EB30ULL;
 inline constexpr uint64_t RVA_REQUEST_SCRIPT_SAVE            = 0x04461180ULL;

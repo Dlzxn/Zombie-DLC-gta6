@@ -26,6 +26,84 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr float kRadToDeg = 180.0f / kPi;
 constexpr float kDegToRad = kPi / 180.0f;
 
+constexpr uint32_t joaat32_lit(const char* s) {
+    uint32_t h = 0u;
+    while (*s) {
+        char c = *s++;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        h += static_cast<uint32_t>(static_cast<unsigned char>(c));
+        h += (h << 10u);
+        h ^= (h >> 6u);
+    }
+    h += (h << 3u);
+    h ^= (h >> 11u);
+    h += (h << 15u);
+    return h;
+}
+
+// Verified GTA VI 1.0.2.1 mission & prologue script hashes (docs/re-deep/stage-tables-1.0.2.1.md)
+constexpr std::array<uint32_t, 52> kStoryMissionScriptHashes = {{
+    joaat32_lit("introprologue"),
+    joaat32_lit("introcredits"),
+    joaat32_lit("gone_fishing"),
+    joaat32_lit("introbankaccount"),
+    joaat32_lit("introairboat"),
+    joaat32_lit("introplaneshepherd"),
+    joaat32_lit("introprison"),
+    joaat32_lit("gunshoptutorial"),
+    joaat32_lit("keysmodshoptutorial"),
+    joaat32_lit("keysbossshoprent"),
+    joaat32_lit("keysbosscarcollateral"),
+    joaat32_lit("keysbossradarstation"),
+    joaat32_lit("keysbosscleanup"),
+    joaat32_lit("keysbossneighborrent"),
+    joaat32_lit("keysbossplanedinnerdate"),
+    joaat32_lit("safehousemovefurniture"),
+    joaat32_lit("safehouseflatpackfurniture"),
+    joaat32_lit("safehousetaxiflashback"),
+    joaat32_lit("billionairefun"),
+    joaat32_lit("billionairepickup"),
+    joaat32_lit("billionairehouseattack"),
+    joaat32_lit("billionairewheelchairescape"),
+    joaat32_lit("billionairemotel"),
+    joaat32_lit("billionairered"),
+    joaat32_lit("billionairevisitlawyer"),
+    joaat32_lit("billionairemeetboss"),
+    joaat32_lit("billionaireconfront"),
+    joaat32_lit("billionaireprecinctassault"),
+    joaat32_lit("billionairepregnant"),
+    joaat32_lit("billionairefinale"),
+    joaat32_lit("billionairepenthouse"),
+    joaat32_lit("motelwakeup"),
+    joaat32_lit("motelcheck"),
+    joaat32_lit("motelmontage"),
+    joaat32_lit("moteldrivetotown"),
+    joaat32_lit("motelshoppinglist"),
+    joaat32_lit("motelspeaktomanager"),
+    joaat32_lit("motelmanagercops"),
+    joaat32_lit("motelmudclub"),
+    joaat32_lit("hangoutpartnerkeyscookout"),
+    joaat32_lit("hangoutpartnerfreeroamintro"),
+    joaat32_lit("mny_car_live"),
+    joaat32_lit("slam_dunk"),
+    joaat32_lit("credit_check"),
+    joaat32_lit("dirtdiggerdatatheft"),
+    joaat32_lit("clubmeet"),
+    joaat32_lit("clubdeal"),
+    joaat32_lit("clubscuffle"),
+    joaat32_lit("clubstealcar"),
+    joaat32_lit("robbergetvehicle"),
+    joaat32_lit("robbergetawaydriver"),
+    joaat32_lit("bankheistfinale"),
+}};
+
+bool is_known_mission_script_hash(uint32_t h) {
+    for (uint32_t m : kStoryMissionScriptHashes) {
+        if (m == h) return true;
+    }
+    return false;
+}
+
 // Global armed flag checked by ABI 1.6 detour hooks on GTA VI 1.0.2.1 save routines.
 // When false (normal campaign), detours pass straight through to original() untouched.
 std::atomic<bool> g_save_guard_armed{false};
@@ -717,6 +795,132 @@ void ViseGameAdapter::suppress_campaign_tick() const {
     }
 }
 
+void ViseGameAdapter::suppress_story_threads() {
+    if (!natives_capable_) return;
+
+    int32_t this_tid = 0;
+    {
+        vise_native_ctx_v1 cur{};
+        if (invoke_native_checked(vise_natives_1021::GET_ID_OF_THIS_THREAD, cur) && cur.return_count >= 1) {
+            this_tid = static_cast<int32_t>(cur.returns[0] & 0xFFFFFFFFULL);
+        }
+    }
+
+    vise_native_ctx_v1 rst{};
+    if (!invoke_native_checked(vise_natives_1021::SCRIPT_THREAD_ITERATOR_RESET, rst)) {
+        return;
+    }
+
+    int suppressed_story = 0;
+    int exited_missions = 0;
+    for (int guard = 0; guard < 256; ++guard) {
+        vise_native_ctx_v1 nxt{};
+        if (!invoke_native_checked(vise_natives_1021::SCRIPT_THREAD_ITERATOR_NEXT, nxt) || nxt.return_count < 1) {
+            break;
+        }
+        const int32_t tid = static_cast<int32_t>(nxt.returns[0] & 0xFFFFFFFFULL);
+        if (tid <= 0) break;
+        if (tid == this_tid) continue; // NEVER pause/exit VISE's own script bridge thread!
+
+        vise_native_ctx_v1 nh{};
+        nh.arg_count = 1;
+        nh.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(tid));
+        if (!invoke_native_checked(vise_natives_1021::GET_NAME_OF_SCRIPT_WITH_THIS_ID, nh) || nh.return_count < 1) {
+            continue;
+        }
+        const uint32_t shash = static_cast<uint32_t>(nh.returns[0] & 0xFFFFFFFFULL);
+
+        if (shash == vise_natives_1021::HASH_STORY_PROGRAM) {
+            if (std::find(paused_story_threads_.begin(), paused_story_threads_.end(), tid) == paused_story_threads_.end()) {
+                vise_native_ctx_v1 p{};
+                p.arg_count = 2;
+                p.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(tid));
+                p.args[1] = 1; // pause story_program controller
+                invoke_native_checked(vise_natives_1021::SETUP_SCRIPT_THREAD_PAUSED, p);
+                paused_story_threads_.push_back(tid);
+                ++suppressed_story;
+            }
+        } else if (is_known_mission_script_hash(shash)) {
+            vise_native_ctx_v1 p{};
+            p.arg_count = 2;
+            p.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(tid));
+            p.args[1] = 1;
+            invoke_native_checked(vise_natives_1021::SETUP_SCRIPT_THREAD_PAUSED, p);
+
+            vise_native_ctx_v1 ex{};
+            ex.arg_count = 1;
+            ex.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(tid));
+            invoke_native_checked(vise_natives_1021::REQUEST_THREAD_EXIT, ex);
+            ++exited_missions;
+        }
+    }
+
+    if ((suppressed_story > 0 || exited_missions > 0) && !story_threads_logged_) {
+        story_threads_logged_ = true;
+        write_adapter_log(
+            "StorySuppression: paused_story_controller=" + std::to_string(suppressed_story) +
+            " exited_mission_threads=" + std::to_string(exited_missions));
+    }
+}
+
+void ViseGameAdapter::restore_paused_story_threads() {
+    if (!natives_capable_) {
+        paused_story_threads_.clear();
+        return;
+    }
+    for (int32_t tid : paused_story_threads_) {
+        vise_native_ctx_v1 p{};
+        p.arg_count = 2;
+        p.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(tid));
+        p.args[1] = 0; // resume
+        invoke_native_checked(vise_natives_1021::SETUP_SCRIPT_THREAD_PAUSED, p);
+    }
+    paused_story_threads_.clear();
+    story_threads_logged_ = false;
+}
+
+void ViseGameAdapter::try_dispatch_launcher_boot_action() {
+    if (!dedicated_zombie_launch_ || boot_action_dispatched_ || !fsm_) {
+        return;
+    }
+    suppress_story_threads();
+    suppress_campaign_tick();
+
+    const EntityGuid ped = native_player_ped();
+    if (!native_does_entity_exist(ped) || native_is_loading_screen_active()) {
+        return;
+    }
+
+    boot_action_dispatched_ = true;
+    fsm_->sync_runtime_state();
+    fsm_->select_zombie_mode_from_main();
+    write_adapter_log(
+        "Launcher auto-boot dispatch: action=" + boot_action_ +
+        " slot=" + std::to_string(boot_slot_) +
+        " replace=" + (boot_replace_ ? "1" : "0") +
+        " recover_bak=" + (boot_recover_bak_ ? "1" : "0"));
+
+    if (boot_action_ == "continue") {
+        fsm_->press_continue(boot_recover_bak_);
+    } else if (boot_action_ == "load_slot") {
+        fsm_->open_load_menu();
+        const auto res = fsm_->pick_load_slot(boot_slot_);
+        if (res.state == MenuState::BackupRecoveryConfirm && boot_recover_bak_) {
+            fsm_->confirm_backup_recovery(true);
+        }
+    } else if (boot_action_ == "new_game") {
+        fsm_->open_new_game();
+        const auto res = fsm_->pick_new_game_slot(boot_slot_);
+        if (res.state == MenuState::OverwriteConfirm && boot_replace_) {
+            fsm_->confirm_overwrite(true);
+        }
+    } else {
+        // Open Zombie Mode submenu visibly if no specific slot action was passed
+        overlay_open_ = true;
+        cursor_index_ = fsm_->default_submenu_index();
+    }
+}
+
 void ViseGameAdapter::cleanup_active_load_resources() {
     if (load_scene_started_) {
         vise_native_ctx_v1 stop{};
@@ -905,6 +1109,25 @@ std::string ViseGameAdapter::discover_active_profile_id(std::vector<std::string>
 bool ViseGameAdapter::initialize() {
     if (!host_) return false;
 
+    const std::string launch_mode = get_env_utf8(L"ZM_LAUNCH_MODE");
+    if (launch_mode == "campaign") {
+        dormant_campaign_mode_ = true;
+        write_adapter_log("Campaign launch mode (ZM_LAUNCH_MODE=campaign): ZombieMode staying 100% dormant.");
+        return true;
+    }
+    if (launch_mode == "zombie") {
+        dedicated_zombie_launch_ = true;
+        boot_action_ = get_env_utf8(L"ZM_BOOT_ACTION");
+        const std::string slot_str = get_env_utf8(L"ZM_BOOT_SLOT");
+        boot_slot_ = (slot_str == "2") ? 2 : 1;
+        boot_replace_ = (get_env_utf8(L"ZM_BOOT_REPLACE") == "1");
+        boot_recover_bak_ = (get_env_utf8(L"ZM_BOOT_RECOVER_BAK") == "1");
+        write_adapter_log(
+            "Dedicated isolated Zombie DLC launch detected: action=" + boot_action_ +
+            " slot=" + std::to_string(boot_slot_) +
+            " profile_env=" + get_env_utf8(L"ZM_PROFILE_ID"));
+    }
+
     int32_t has_natives = 0;
     int32_t has_pause = 0;
     if (host_->query_capability) {
@@ -933,6 +1156,10 @@ bool ViseGameAdapter::initialize() {
     }
 
     install_save_guard_hooks();
+    if (dedicated_zombie_launch_ && save_hooks_installed_) {
+        // Immediately arm SaveGuard in isolated Zombie DLC launch before any gameplay frame
+        set_campaign_save_guard(true);
+    }
 
     fsm_ = std::make_unique<ZombieMenuFsm>(*saves_, *this);
 
@@ -966,6 +1193,11 @@ bool ViseGameAdapter::initialize() {
 }
 
 void ViseGameAdapter::shutdown() {
+    if (dormant_campaign_mode_) {
+        host_ = nullptr;
+        return;
+    }
+    restore_paused_story_threads();
     cleanup_active_load_resources();
     g_save_guard_armed.store(false, std::memory_order_release);
     if (!host_) return;
@@ -1225,6 +1457,7 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
 }
 
 ExitResult ViseGameAdapter::exit_zombie_world() {
+    restore_paused_story_threads();
     cleanup_active_load_resources();
 
     // Restore normal campaign runtime settings before leaving ZombieMode session
@@ -1550,6 +1783,7 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
     const float tz = static_cast<float>(primary_target.z);
 
     if (active_load_stage_ == LoadStage::SuppressingCampaign) {
+        suppress_story_threads();
         suppress_campaign_tick();
 
         // Wait until title has an active player ped & loading screen is not blocking
@@ -1756,6 +1990,7 @@ void ViseGameAdapter::monitor_in_world_events() {
         return;
     }
 
+    suppress_story_threads();
     suppress_campaign_tick();
 
     const EntityGuid ped = native_player_ped();
@@ -1806,6 +2041,7 @@ void ViseGameAdapter::on_tick(double dt_seconds) {
         std::lock_guard<std::mutex> lk(input_mu_);
         return !pending_inputs_.empty();
     }();
+    try_dispatch_launcher_boot_action();
     process_ui_inputs();
     advance_world_load(dt_seconds);
     monitor_in_world_events();
