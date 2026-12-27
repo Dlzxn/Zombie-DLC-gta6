@@ -1,7 +1,8 @@
-"""Automated verification for v0.0.2 tracker schema, native DLL probe, and Test 08 installer flow."""
+"""Automated verification for v0.0.2 ADR-001 VISE plugin, C++ tests, Test 08, and Test 13."""
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import shutil
@@ -20,12 +21,12 @@ from mod_infra.github_backend import MockTrackerBackend  # noqa: E402
 from mod_infra.tracker_sync import sync_tracker  # noqa: E402
 
 BUNDLE_DIR = REPO_ROOT / "build" / "v0.0.2-candidate"
-DLL_PATH = BUNDLE_DIR / "ZombieMode.dll"
+ASI_PATH = BUNDLE_DIR / "ZombieMode.asi"
 SETUP_EXE = BUNDLE_DIR / "ZombieMode-Setup.exe"
 CPP_TESTS_EXE = BUNDLE_DIR / "zm_tests.exe"
 
 
-class V002FoundationTests(unittest.TestCase):
+class V002Adr001Tests(unittest.TestCase):
     def test_v002_tracker_schema_and_idempotent_sync(self) -> None:
         with tempfile.TemporaryDirectory(prefix="zm_v002_schema_") as td:
             backend = MockTrackerBackend(Path(td) / "mock.json")
@@ -36,146 +37,176 @@ class V002FoundationTests(unittest.TestCase):
             self.assertEqual(s2["seed_created"], [])
             milestones = {m["title"] for m in backend.list_milestones()}
             self.assertIn("v0.0.2", milestones)
-
             v002_titles = [
                 i["title"] for i in backend.list_issues(state="all") if i.get("milestone") == "v0.0.2"
             ]
             for tid in ("ZM-01", "ZM-02", "ZM-03", "ZM-04", "ZM-05", "ZM-06"):
-                self.assertTrue(any(tid in t for t in v002_titles), f"Missing {tid} in v0.0.2 milestone")
+                self.assertTrue(any(tid in t for t in v002_titles), f"Missing {tid}")
             self.assertGreaterEqual(len(s1["seed_created"]), 12)
 
-    def test_v002_sources_and_installer_script_present(self) -> None:
+    def test_v002_adr001_sources_and_decoupling(self) -> None:
         for rel in (
+            "AGENTS.md",
+            "docs/Zombie-Mode-v0.0.2.md",
             "native/zombiemode/include/zm_save_engine.hpp",
-            "native/zombiemode/src/zm_save_engine.cpp",
+            "native/zombiemode/include/zm_game_adapter.hpp",
             "native/zombiemode/include/zm_menu_fsm.hpp",
+            "native/zombiemode/src/zm_save_engine.cpp",
             "native/zombiemode/src/zm_menu_fsm.cpp",
-            "native/zombiemode/include/zm_runtime_probe.hpp",
-            "native/zombiemode/src/zm_runtime_probe.cpp",
-            "native/zombiemode/src/dllmain.cpp",
-            "native/zombiemode/tests/zm_tests.cpp",
+            "native/zombiemode/vise_adapter/vise_abi_v1.h",
+            "native/zombiemode/vise_adapter/zm_vise_adapter.hpp",
+            "native/zombiemode/vise_adapter/zm_vise_adapter.cpp",
+            "native/zombiemode/vise_adapter/vise_plugin_main.cpp",
             "installer/ZombieMode.iss",
-            "installer/ZombieMode-README.txt",
             "tools/build_v002.py",
         ):
-            self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing expected v0.0.2 file: {rel}")
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing file: {rel}")
 
-        iss = (REPO_ROOT / "installer" / "ZombieMode.iss").read_text(encoding="utf-8")
-        self.assertIn("vodka-launcher.exe", iss)
-        self.assertIn("CreateInputFilePage", iss)
-        self.assertNotIn("Saves", iss.split("[UninstallDelete]")[1].split("[Code]")[0].replace("; Remove ONLY our own files; NEVER delete %LOCALAPPDATA%\\ZombieMode\\Saves or other mods!", ""))
+        # ADR-001 invariant: core headers/sources MUST NOT include VISE ABI headers!
+        for core_rel in (
+            "native/zombiemode/include/zm_save_engine.hpp",
+            "native/zombiemode/include/zm_game_adapter.hpp",
+            "native/zombiemode/include/zm_menu_fsm.hpp",
+            "native/zombiemode/src/zm_save_engine.cpp",
+            "native/zombiemode/src/zm_menu_fsm.cpp",
+        ):
+            txt = (REPO_ROOT / core_rel).read_text(encoding="utf-8")
+            self.assertNotIn("vise_abi_v1.h", txt, f"Core file {core_rel} violates ADR-001 coupling rule")
+            self.assertNotIn("vise.h", txt, f"Core file {core_rel} violates ADR-001 coupling rule")
 
     @unittest.skipUnless(platform.system() == "Windows" and CPP_TESTS_EXE.is_file(), "Windows built C++ tests not present")
-    def test_v002_cpp_save_engine_and_fsm_suite(self) -> None:
+    def test_v002_cpp_scenarios_04_05_07_09_10_11_12_14_15(self) -> None:
         proc = subprocess.run([str(CPP_TESTS_EXE)], capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("ALL C++ ZM-02/FSM TESTS PASSED", proc.stdout)
+        self.assertIn("ALL C++ ADR-001 / SAVEENGINE / FSM TESTS PASSED", proc.stdout)
 
-    @unittest.skipUnless(platform.system() == "Windows" and DLL_PATH.is_file(), "Windows built ZombieMode.dll not present")
-    def test_v002_dll_loads_and_reports_fail_closed(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="zm_dll_probe_") as td:
-            env = os.environ.copy()
-            env["LOCALAPPDATA"] = td
-            code = (
-                "import ctypes, sys\n"
-                "dll = ctypes.CDLL(sys.argv[1])\n"
-                "dll.ZM_GetBuildInfo.restype = ctypes.c_char_p\n"
-                "dll.ZM_GetFailClosedStatus.restype = ctypes.c_int\n"
-                "print(dll.ZM_GetBuildInfo().decode('utf-8'))\n"
-                "print('FAIL_CLOSED=' + str(dll.ZM_GetFailClosedStatus()))\n"
-            )
-            proc = subprocess.run([sys.executable, "-c", code, str(DLL_PATH)], env=env, capture_output=True, text=True, timeout=20)
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertIn("v0.0.2-probe", proc.stdout)
-            self.assertIn("FAIL_CLOSED=1", proc.stdout)
+    @unittest.skipUnless(platform.system() == "Windows" and ASI_PATH.is_file(), "Windows built ZombieMode.asi not present")
+    def test_v002_asi_loads_and_exposes_vise_plugin_exports(self) -> None:
+        code = (
+            "import ctypes, sys\n"
+            "asi = ctypes.CDLL(sys.argv[1])\n"
+            "asi.ZM_GetBuildInfo.restype = ctypes.c_char_p\n"
+            "asi.ZM_GetViseAdapterAbi.restype = ctypes.c_int\n"
+            "assert hasattr(asi, 'vise_plugin_init')\n"
+            "assert hasattr(asi, 'vise_plugin_shutdown')\n"
+            "assert hasattr(asi, 'vise_plugin_start_early')\n"
+            "print(asi.ZM_GetBuildInfo().decode('utf-8'))\n"
+            "print('ABI=' + str(asi.ZM_GetViseAdapterAbi()))\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code, str(ASI_PATH)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("v0.0.2-vise", proc.stdout)
+        self.assertIn("ABI=106", proc.stdout)
 
     @unittest.skipUnless(platform.system() == "Windows" and SETUP_EXE.is_file(), "Windows built ZombieMode-Setup.exe not present")
-    def test_08_installer_invalid_install_upgrade_uninstall_preserve_saves(self) -> None:
+    def test_08_and_13_installer_vise_checks_probe_migration_and_uninstall(self) -> None:
         local_app = Path(os.environ["LOCALAPPDATA"])
         unins_exe = local_app / "ZombieMode" / "Uninstall" / "unins000.exe"
-        test_save_dir = local_app / "ZombieMode" / "Saves" / "_test_installer_08" / "slot1"
+        test_save_dir = local_app / "ZombieMode" / "Saves" / "_test_inst08_13" / "slot1"
         test_save_file = test_save_dir / "world.zmsave"
 
-        with tempfile.TemporaryDirectory(prefix="zm_inst08_") as td:
-            # Test path with BOTH spaces and Cyrillic characters!
+        with tempfile.TemporaryDirectory(prefix="zm_inst08_13_") as td:
+            # Cyrillic + spaces path
             dummy_vodka = Path(td) / "Тест VODKA 0.9.1"
             dummy_vodka.mkdir(parents=True)
             vodka_exe = dummy_vodka / "vodka.exe"
             launcher_exe = dummy_vodka / "vodka-launcher.exe"
             wrong_exe = dummy_vodka / "random.exe"
-            vodka_exe.write_bytes(b"DUMMY_VODKA_BINARY")
-            launcher_exe.write_bytes(b"DUMMY_LAUNCHER_BINARY")
-            wrong_exe.write_bytes(b"NOT_VODKA")
+            vodka_exe.write_bytes(b"DUMMY_VODKA")
+            launcher_exe.write_bytes(b"DUMMY_LAUNCHER")
+            wrong_exe.write_bytes(b"WRONG")
 
-            # Existing third-party mod must NEVER be touched or deleted
             mods_dir = dummy_vodka / "mods"
+            plugins_dir = dummy_vodka / "plugins"
             mods_dir.mkdir()
-            other_mod = mods_dir / "OtherMod.dll"
-            other_mod.write_bytes(b"OTHER_MOD_CONTENT")
+            plugins_dir.mkdir()
+            legacy_probe = mods_dir / "ZombieMode.dll"
+            legacy_probe.write_bytes(b"OLD_PROBE_DLL")
+            other_native = mods_dir / "OtherMod.dll"
+            other_native.write_bytes(b"OTHER_NATIVE")
+            other_asi = plugins_dir / "vise-menu.asi"
+            other_asi.write_bytes(b"OTHER_VISE_PLUGIN")
 
             try:
-                # 1. Invalid file selection must fail cleanly and change NOTHING
-                bad = subprocess.run(
+                # Test 08a: Wrong file rejected
+                r_wrong = subprocess.run(
                     [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={wrong_exe}"],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
+                    capture_output=True, text=True, timeout=30,
                 )
-                self.assertNotEqual(bad.returncode, 0, "Installer must reject non-vodka executable")
-                self.assertFalse((mods_dir / "ZombieMode.dll").exists())
+                self.assertNotEqual(r_wrong.returncode, 0)
 
-                # 2. Valid install via vodka-launcher.exe (resolves adjacent vodka.exe)
-                ok1 = subprocess.run(
+                # Test 13a: Missing VISE MUST block install cleanly
+                r_novise = subprocess.run(
+                    [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={vodka_exe}"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(r_novise.returncode, 0, "Installer must refuse when VISE is absent")
+                self.assertFalse((plugins_dir / "ZombieMode.asi").exists())
+
+                # Test 13b: Incompatible VISE target_build MUST block install cleanly
+                (dummy_vodka / "vise_core.dll").write_bytes(b"VISE_CORE")
+                (dummy_vodka / "xinput1_4.dll").write_bytes(b"VISE_PROXY")
+                (dummy_vodka / "vise-bundle.json").write_text(
+                    json.dumps({"schema": "vise.bundle_manifest.v1", "version": "0.1.0", "target_build": "0.9.9.9"}),
+                    encoding="utf-8",
+                )
+                r_badvise = subprocess.run(
+                    [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={vodka_exe}"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(r_badvise.returncode, 0, "Installer must reject incompatible VISE target_build")
+
+                # Compatible VISE v1.1.0 (target_build 1.0.2.1)
+                (dummy_vodka / "vise-bundle.json").write_text(
+                    json.dumps({"schema": "vise.bundle_manifest.v1", "version": "1.1.0", "target_build": "1.0.2.1"}),
+                    encoding="utf-8",
+                )
+
+                # Test 08b & 13c: Install via vodka-launcher.exe over legacy probe DLL ->
+                # plugins\ZombieMode.asi installed, mods\ZombieMode.dll safely disabled (no double load!), other mods untouched!
+                r_ok1 = subprocess.run(
                     [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={launcher_exe}"],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
+                    capture_output=True, text=True, timeout=60,
                 )
-                self.assertEqual(ok1.returncode, 0, ok1.stdout + ok1.stderr)
-                self.assertTrue((mods_dir / "ZombieMode.dll").is_file())
-                self.assertTrue((mods_dir / "ZombieMode-README.txt").is_file())
-                self.assertFalse((mods_dir / "mods").exists(), "Must never create mods\\mods")
-                self.assertEqual(vodka_exe.read_bytes(), b"DUMMY_VODKA_BINARY")
-                self.assertEqual(other_mod.read_bytes(), b"OTHER_MOD_CONTENT")
+                self.assertEqual(r_ok1.returncode, 0, r_ok1.stdout + r_ok1.stderr)
+                self.assertTrue((plugins_dir / "ZombieMode.asi").is_file())
+                self.assertFalse(legacy_probe.exists(), "Legacy mods\\ZombieMode.dll must be disabled to prevent double loading")
+                self.assertTrue((mods_dir / "ZombieMode.dll.probe-disabled").is_file())
+                self.assertEqual(other_native.read_bytes(), b"OTHER_NATIVE")
+                self.assertEqual(other_asi.read_bytes(), b"OTHER_VISE_PLUGIN")
+                self.assertEqual(vodka_exe.read_bytes(), b"DUMMY_VODKA")
 
-                # 3. Re-install / upgrade over existing installation
-                ok2 = subprocess.run(
+                # Upgrade / re-install on existing VISE
+                r_ok2 = subprocess.run(
                     [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={vodka_exe}"],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
+                    capture_output=True, text=True, timeout=60,
                 )
-                self.assertEqual(ok2.returncode, 0, ok2.stdout + ok2.stderr)
-                self.assertTrue((mods_dir / "ZombieMode.dll").is_file())
+                self.assertEqual(r_ok2.returncode, 0)
+                self.assertTrue((plugins_dir / "ZombieMode.asi").is_file())
 
-                # 4. Create synthetic mod save, then uninstall -> DLL gone, other mod + saves PRESERVED
+                # Uninstall -> ZombieMode.asi removed, VISE + other plugins + ZombieMode saves PRESERVED!
                 test_save_dir.mkdir(parents=True, exist_ok=True)
-                test_save_file.write_text("KEEP_MY_PROGRESS", encoding="utf-8")
-                self.assertTrue(unins_exe.is_file(), f"Expected uninstaller at {unins_exe}")
+                test_save_file.write_text("KEEP_SAVES_OK", encoding="utf-8")
+                self.assertTrue(unins_exe.is_file())
+                r_un = subprocess.run([str(unins_exe), "/VERYSILENT", "/NORESTART"], capture_output=True, text=True, timeout=60)
+                self.assertEqual(r_un.returncode, 0)
+                self.assertFalse((plugins_dir / "ZombieMode.asi").exists())
+                self.assertTrue((dummy_vodka / "vise_core.dll").is_file(), "Uninstall MUST keep VISE working for other mods")
+                self.assertEqual(other_asi.read_bytes(), b"OTHER_VISE_PLUGIN")
+                self.assertTrue(test_save_file.is_file(), "Uninstall MUST preserve ZombieMode saves")
 
-                un = subprocess.run([str(unins_exe), "/VERYSILENT", "/NORESTART"], capture_output=True, text=True, timeout=60)
-                self.assertEqual(un.returncode, 0, un.stdout + un.stderr)
-                self.assertFalse((mods_dir / "ZombieMode.dll").exists())
-                self.assertEqual(other_mod.read_bytes(), b"OTHER_MOD_CONTENT")
-                self.assertEqual(vodka_exe.read_bytes(), b"DUMMY_VODKA_BINARY")
-                self.assertTrue(test_save_file.is_file(), "Uninstall MUST preserve ZombieMode saves!")
-                self.assertEqual(test_save_file.read_text(encoding="utf-8"), "KEEP_MY_PROGRESS")
-
-                # 5. Re-install -> DLL restored and previous saves still intact
-                ok3 = subprocess.run(
+                # Re-install -> plugin back, saves still intact
+                r_ok3 = subprocess.run(
                     [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={vodka_exe}"],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
+                    capture_output=True, text=True, timeout=60,
                 )
-                self.assertEqual(ok3.returncode, 0, ok3.stdout + ok3.stderr)
-                self.assertTrue((mods_dir / "ZombieMode.dll").is_file())
-                self.assertEqual(test_save_file.read_text(encoding="utf-8"), "KEEP_MY_PROGRESS")
+                self.assertEqual(r_ok3.returncode, 0)
+                self.assertEqual(test_save_file.read_text(encoding="utf-8"), "KEEP_SAVES_OK")
             finally:
                 if unins_exe.is_file():
                     subprocess.run([str(unins_exe), "/VERYSILENT", "/NORESTART"], capture_output=True, timeout=60)
-                if (local_app / "ZombieMode" / "Saves" / "_test_installer_08").exists():
-                    shutil.rmtree(local_app / "ZombieMode" / "Saves" / "_test_installer_08", ignore_errors=True)
+                if (local_app / "ZombieMode" / "Saves" / "_test_inst08_13").exists():
+                    shutil.rmtree(local_app / "ZombieMode" / "Saves" / "_test_inst08_13", ignore_errors=True)
 
 
 if __name__ == "__main__":

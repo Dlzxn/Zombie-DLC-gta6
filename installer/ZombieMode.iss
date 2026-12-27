@@ -1,9 +1,13 @@
-; ZombieMode v0.0.2-probe Windows Installer (Inno Setup 6, Unicode)
-; Installs ONLY ZombieMode.dll + README into <vodka-dir>\mods\ without modifying VODKA or game files.
-; Preserves %LOCALAPPDATA%\ZombieMode\Saves\ on uninstall and rollback.
+; ZombieMode v0.0.2-vise Windows Installer (Inno Setup 6, Unicode, ADR-001 VISE-aware)
+; - Selects ONLY vodka.exe (accepts vodka-launcher.exe with adjacent vodka.exe)
+; - Detects compatible VISE installation (vise-bundle.json + vise_core.dll + xinput1_4.dll)
+; - Guides user with "Проверить снова" button if VISE is missing (never bundles VISE binaries)
+; - Safely disables legacy mods\ZombieMode.dll (v0.0.2-probe) to prevent double loading
+; - Installs plugins\ZombieMode.asi without modifying VODKA, game files, or other VISE mods
+; - Preserves VISE and %LOCALAPPDATA%\ZombieMode\Saves\ on uninstall
 
-#define MyAppName "ZombieMode (GTA VI VODKA Probe)"
-#define MyAppVersion "0.0.2-probe"
+#define MyAppName "ZombieMode (GTA VI · VISE Plugin)"
+#define MyAppVersion "0.0.2-vise"
 #define MyAppPublisher "Zombie-DLC-gta6"
 
 [Setup]
@@ -30,22 +34,34 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "..\build\v0.0.2-candidate\ZombieMode.dll"; DestDir: "{code:GetModsDir}"; Flags: ignoreversion
-Source: "ZombieMode-README.txt"; DestDir: "{code:GetModsDir}"; Flags: ignoreversion
+Source: "..\build\v0.0.2-candidate\ZombieMode.asi"; DestDir: "{code:GetPluginsDir}"; Flags: ignoreversion
+Source: "ZombieMode-README.txt"; DestDir: "{code:GetPluginsDir}"; Flags: ignoreversion
 
 [UninstallDelete]
-; Remove ONLY our own files; NEVER delete %LOCALAPPDATA%\ZombieMode\Saves or other mods!
-Type: files; Name: "{code:GetModsDir}\ZombieMode.dll"
-Type: files; Name: "{code:GetModsDir}\ZombieMode-README.txt"
+; Remove ONLY ZombieMode plugin files; NEVER delete VISE, other plugins, or %LOCALAPPDATA%\ZombieMode\Saves!
+Type: files; Name: "{code:GetPluginsDir}\ZombieMode.asi"
+Type: files; Name: "{code:GetPluginsDir}\ZombieMode-README.txt"
 
 [Code]
 var
   VodkaPage: TInputFileWizardPage;
+  VisePage: TWizardPage;
+  ViseStatusLabel: TNewStaticText;
+  ViseRecheckBtn: TNewButton;
+
   ResolvedVodkaDir: string;
+  ResolvedPluginsDir: string;
   ResolvedModsDir: string;
-  NativeModsDisabledWarning: Boolean;
-  HadPreviousDll: Boolean;
-  BackupDllPath: string;
+
+  ViseCompatible: Boolean;
+  ViseStateCode: string; // 'OK' | 'MISSING' | 'INCOMPATIBLE' | 'BROKEN'
+  ViseStatusText: string;
+
+  HadPreviousAsi: Boolean;
+  BackupAsiPath: string;
+  MovedLegacyProbeDll: Boolean;
+  LegacyProbePath: string;
+  LegacyProbeBackupPath: string;
 
 function IsProcessRunning(const ExeName: string): Boolean;
 var
@@ -58,7 +74,7 @@ begin
     Result := (ResultCode = 0);
 end;
 
-function ResolveAndValidateVodkaExe(const SelectedPath: string; out VodkaDir: string; out ModsDir: string; out ErrMsg: string): Boolean;
+function ResolveAndValidateVodkaExe(const SelectedPath: string; out VodkaDir: string; out PluginsDir: string; out ModsDir: string; out ErrMsg: string): Boolean;
 var
   FileNameLower: string;
   DirPath: string;
@@ -67,6 +83,7 @@ var
 begin
   Result := False;
   VodkaDir := '';
+  PluginsDir := '';
   ModsDir := '';
   ErrMsg := '';
 
@@ -86,9 +103,7 @@ begin
   DirPath := RemoveBackslashUnlessRoot(ExtractFileDir(SelectedPath));
 
   if FileNameLower = 'vodka.exe' then
-  begin
-    VodkaDir := DirPath;
-  end
+    VodkaDir := DirPath
   else if FileNameLower = 'vodka-launcher.exe' then
   begin
     CandidateVodkaExe := AddBackslash(DirPath) + 'vodka.exe';
@@ -105,55 +120,128 @@ begin
     Exit;
   end;
 
-  // Guard against mods\mods nesting
   DirLeafLower := LowerCase(ExtractFileName(VodkaDir));
-  if DirLeafLower = 'mods' then
+  if (DirLeafLower = 'mods') or (DirLeafLower = 'plugins') then
   begin
-    ErrMsg := 'Выбран каталог mods. Укажите файл vodka.exe в корневом каталоге VODKA, чтобы избежать mods\mods.';
+    ErrMsg := 'Укажите vodka.exe в корневом каталоге VODKA, а не внутри mods/ или plugins/.';
     Exit;
   end;
 
+  PluginsDir := AddBackslash(VodkaDir) + 'plugins';
   ModsDir := AddBackslash(VodkaDir) + 'mods';
   Result := True;
 end;
 
-procedure CheckLauncherNativeModsFlag;
+procedure InspectViseEnvironment;
 var
-  CfgPath: string;
-  CfgText: AnsiString;
+  BundlePath, CoreDll, ProxyDll, ProbeDll: string;
+  RawText: AnsiString;
+  JsonText: string;
+  HasCore, HasProxy, HasBundle, HasProbe: Boolean;
 begin
-  NativeModsDisabledWarning := False;
-  CfgPath := ExpandConstant('{userappdata}\app.skuza.vodka\launcher-config.json');
-  if FileExists(CfgPath) then
+  ViseCompatible := False;
+  ViseStateCode := 'MISSING';
+  ViseStatusText := '';
+
+  BundlePath := AddBackslash(ResolvedVodkaDir) + 'vise-bundle.json';
+  CoreDll := AddBackslash(ResolvedVodkaDir) + 'vise_core.dll';
+  ProxyDll := AddBackslash(ResolvedVodkaDir) + 'xinput1_4.dll';
+  ProbeDll := AddBackslash(ResolvedModsDir) + 'ZombieMode.dll';
+
+  HasBundle := FileExists(BundlePath);
+  HasCore := FileExists(CoreDll);
+  HasProxy := FileExists(ProxyDll);
+  HasProbe := FileExists(ProbeDll);
+
+  if (not HasBundle) and (not HasCore) then
   begin
-    if LoadStringFromFile(CfgPath, CfgText) then
+    ViseStateCode := 'MISSING';
+    ViseStatusText :=
+      'VISE не обнаружен в каталоге: ' + ResolvedVodkaDir + #13#10 + #13#10 +
+      'Для работы ZombieMode (ADR-001) требуется VISE v1.1.0+ для GTA VI 1.0.2.1.' + #13#10 +
+      'Как установить VISE:' + #13#10 +
+      '  1. Откройте VODKA → Mods → VISE и установите VISE, либо' + #13#10 +
+      '  2. Распакуйте официальный релиз github.com/letilav0/VISE (v1.1.0) рядом с vodka.exe.' + #13#10 +
+      'После установки нажмите «Проверить снова».';
+    Exit;
+  end;
+
+  if (not HasCore) or (not HasProxy) then
+  begin
+    ViseStateCode := 'BROKEN';
+    ViseStatusText :=
+      'Обнаружена неполная или повреждённая установка VISE (отсутствует vise_core.dll или xinput1_4.dll).' + #13#10 +
+      'Установщик не перезаписывает чужую установку автоматически. Восстановите VISE и нажмите «Проверить снова».';
+    Exit;
+  end;
+
+  if HasBundle and LoadStringFromFile(BundlePath, RawText) then
+  begin
+    JsonText := String(RawText);
+    if Pos('"1.0.2.1"', JsonText) = 0 then
     begin
-      if Pos('"disableNativeMods": true', String(CfgText)) > 0 then
-        NativeModsDisabledWarning := True;
+      ViseStateCode := 'INCOMPATIBLE';
+      ViseStatusText :=
+        'Найденная версия VISE несовместима с целевой сборкой GTA VI 1.0.2.1 (проверен vise-bundle.json).' + #13#10 +
+        'Обновите VISE до v1.1.0 (target_build 1.0.2.1) и нажмите «Проверить снова».';
+      Exit;
     end;
+  end;
+
+  ViseCompatible := True;
+  ViseStateCode := 'OK';
+  ViseStatusText :=
+    'Совместимый VISE найден (GTA VI 1.0.2.1):' + #13#10 +
+    '  • Каталог VODKA: ' + ResolvedVodkaDir + #13#10 +
+    '  • Каталог плагина: ' + ResolvedPluginsDir + '\ZombieMode.asi' + #13#10 +
+    '  • Существующие настройки VISE и другие моды останутся без изменений.';
+
+  if HasProbe then
+  begin
+    ViseStatusText := ViseStatusText + #13#10 + #13#10 +
+      'Обнаружена старая диагностическая сборка mods\ZombieMode.dll (v0.0.2-probe).' + #13#10 +
+      'Она будет автоматически переименована в ZombieMode.dll.probe-disabled, чтобы исключить двойную загрузку.';
   end;
 end;
 
-function GetModsDir(Param: string): string;
+procedure RefreshVisePageUI;
 begin
-  Result := ResolvedModsDir;
+  InspectViseEnvironment();
+  if ViseStatusLabel <> nil then
+    ViseStatusLabel.Caption := ViseStatusText;
+  if WizardForm.CurPageID = VisePage.ID then
+    WizardForm.NextButton.Enabled := ViseCompatible;
+end;
+
+procedure OnViseRecheckClick(Sender: TObject);
+begin
+  RefreshVisePageUI();
+end;
+
+function GetPluginsDir(Param: string): string;
+begin
+  Result := ResolvedPluginsDir;
 end;
 
 function InitializeSetup(): Boolean;
 var
-  ParamVodka: string;
-  ErrMsg: string;
+  ParamVodka, ErrMsg: string;
 begin
   Result := True;
   ResolvedVodkaDir := '';
+  ResolvedPluginsDir := '';
   ResolvedModsDir := '';
-  HadPreviousDll := False;
-  BackupDllPath := '';
+  ViseCompatible := False;
+  HadPreviousAsi := False;
+  BackupAsiPath := '';
+  MovedLegacyProbeDll := False;
+  LegacyProbePath := '';
+  LegacyProbeBackupPath := '';
 
   if IsProcessRunning('vodka.exe') or IsProcessRunning('vodka-launcher.exe') then
   begin
     if not WizardSilent() then
-      MsgBox('Обнаружен запущенный процесс VODKA (vodka.exe / vodka-launcher.exe). Закройте игру и лаунчер перед установкой.', mbError, MB_OK);
+      MsgBox('Закройте VODKA (vodka.exe / vodka-launcher.exe) и игру перед установкой.', mbError, MB_OK);
     Result := False;
     Exit;
   end;
@@ -161,16 +249,22 @@ begin
   ParamVodka := ExpandConstant('{param:VODKAEXE|}');
   if ParamVodka <> '' then
   begin
-    if not ResolveAndValidateVodkaExe(ParamVodka, ResolvedVodkaDir, ResolvedModsDir, ErrMsg) then
+    if not ResolveAndValidateVodkaExe(ParamVodka, ResolvedVodkaDir, ResolvedPluginsDir, ResolvedModsDir, ErrMsg) then
     begin
       if not WizardSilent() then
         MsgBox(ErrMsg, mbError, MB_OK);
       Result := False;
       Exit;
     end;
+    InspectViseEnvironment();
+    if not ViseCompatible then
+    begin
+      if not WizardSilent() then
+        MsgBox(ViseStatusText, mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
   end;
-
-  CheckLauncherNativeModsFlag();
 end;
 
 function InitializeUninstall(): Boolean;
@@ -184,9 +278,8 @@ begin
     Exit;
   end;
 
-  // Recover installed mods dir from registry saved during install
-  if not RegQueryStringValue(HKCU, 'Software\ZombieMode', 'ModsDir', ResolvedModsDir) then
-    ResolvedModsDir := ExpandConstant('{localappdata}\VODKA\mods');
+  if not RegQueryStringValue(HKCU, 'Software\ZombieMode', 'PluginsDir', ResolvedPluginsDir) then
+    ResolvedPluginsDir := ExpandConstant('{localappdata}\VODKA\plugins');
 end;
 
 procedure InitializeWizard;
@@ -196,8 +289,8 @@ begin
   VodkaPage := CreateInputFilePage(
     wpWelcome,
     'Выбор установки VODKA',
-    'Укажите расположение файла vodka.exe',
-    'Установщик добавит только ZombieMode.dll в папку mods рядом с vodka.exe. Файлы игры, VODKA и ваши сохранения кампании не изменяются.'
+    'Укажите путь к файлу vodka.exe',
+    'Установщик проверит совместимый VISE и добавит только plugins\ZombieMode.asi. Файлы игры, VODKA и сохранения кампании не изменяются.'
   );
   VodkaPage.Add(
     'Путь к vodka.exe:',
@@ -206,15 +299,43 @@ begin
   );
 
   if ResolvedVodkaDir <> '' then
-  begin
-    VodkaPage.Values[0] := AddBackslash(ResolvedVodkaDir) + 'vodka.exe';
-  end
+    VodkaPage.Values[0] := AddBackslash(ResolvedVodkaDir) + 'vodka.exe'
   else
   begin
     DefaultExe := ExpandConstant('{localappdata}\VODKA\vodka.exe');
     if FileExists(DefaultExe) then
       VodkaPage.Values[0] := DefaultExe;
   end;
+
+  VisePage := CreateCustomPage(
+    VodkaPage.ID,
+    'Проверка зависимости VISE (ADR-001)',
+    'Состояние VISE и целевой каталог плагина'
+  );
+
+  ViseStatusLabel := TNewStaticText.Create(VisePage);
+  ViseStatusLabel.Parent := VisePage.Surface;
+  ViseStatusLabel.Left := 0;
+  ViseStatusLabel.Top := 0;
+  ViseStatusLabel.Width := VisePage.SurfaceWidth;
+  ViseStatusLabel.Height := 170;
+  ViseStatusLabel.AutoSize := False;
+  ViseStatusLabel.WordWrap := True;
+
+  ViseRecheckBtn := TNewButton.Create(VisePage);
+  ViseRecheckBtn.Parent := VisePage.Surface;
+  ViseRecheckBtn.Left := 0;
+  ViseRecheckBtn.Top := 180;
+  ViseRecheckBtn.Width := 160;
+  ViseRecheckBtn.Height := 28;
+  ViseRecheckBtn.Caption := 'Проверить снова';
+  ViseRecheckBtn.OnClick := @OnViseRecheckClick;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = VisePage.ID then
+    RefreshVisePageUI();
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -224,16 +345,19 @@ begin
   Result := True;
   if CurPageID = VodkaPage.ID then
   begin
-    if not ResolveAndValidateVodkaExe(VodkaPage.Values[0], ResolvedVodkaDir, ResolvedModsDir, ErrMsg) then
+    if not ResolveAndValidateVodkaExe(VodkaPage.Values[0], ResolvedVodkaDir, ResolvedPluginsDir, ResolvedModsDir, ErrMsg) then
     begin
       MsgBox(ErrMsg, mbError, MB_OK);
       Result := False;
       Exit;
     end;
-
-    if not ForceDirectories(ResolvedModsDir) then
+  end
+  else if CurPageID = VisePage.ID then
+  begin
+    InspectViseEnvironment();
+    if not ViseCompatible then
     begin
-      MsgBox('Нет прав на запись в каталог: ' + ResolvedModsDir, mbError, MB_OK);
+      MsgBox(ViseStatusText, mbError, MB_OK);
       Result := False;
       Exit;
     end;
@@ -242,28 +366,40 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  TargetDll: string;
+  TargetAsi, ProbeDll: string;
 begin
   Result := '';
-  if ResolvedModsDir = '' then
+  if (ResolvedPluginsDir = '') or (not ViseCompatible) then
   begin
-    Result := 'Не выбран корректный путь к vodka.exe.';
+    Result := 'Не подтверждена совместимая среда VODKA + VISE.';
     Exit;
   end;
 
-  if not ForceDirectories(ResolvedModsDir) then
+  if not ForceDirectories(ResolvedPluginsDir) then
   begin
-    Result := 'Нет прав на создание или запись в каталог: ' + ResolvedModsDir;
+    Result := 'Нет прав на запись в каталог: ' + ResolvedPluginsDir;
     Exit;
   end;
 
-  // Backup existing ZombieMode.dll on update for safe rollback
-  TargetDll := AddBackslash(ResolvedModsDir) + 'ZombieMode.dll';
-  if FileExists(TargetDll) then
+  // Backup existing ZombieMode.asi on update for rollback safety
+  TargetAsi := AddBackslash(ResolvedPluginsDir) + 'ZombieMode.asi';
+  if FileExists(TargetAsi) then
   begin
-    HadPreviousDll := True;
-    BackupDllPath := ExpandConstant('{tmp}\ZombieMode.dll.prev');
-    FileCopy(TargetDll, BackupDllPath, False);
+    HadPreviousAsi := True;
+    BackupAsiPath := ExpandConstant('{tmp}\ZombieMode.asi.prev');
+    FileCopy(TargetAsi, BackupAsiPath, False);
+  end;
+
+  // Safely disable legacy diagnostic probe DLL (mods\ZombieMode.dll) to prevent double loading (Test 13)
+  ProbeDll := AddBackslash(ResolvedModsDir) + 'ZombieMode.dll';
+  if FileExists(ProbeDll) then
+  begin
+    LegacyProbePath := ProbeDll;
+    LegacyProbeBackupPath := AddBackslash(ResolvedModsDir) + 'ZombieMode.dll.probe-disabled';
+    if FileExists(LegacyProbeBackupPath) then
+      DeleteFile(LegacyProbeBackupPath);
+    if RenameFile(LegacyProbePath, LegacyProbeBackupPath) then
+      MovedLegacyProbeDll := True;
   end;
 end;
 
@@ -272,29 +408,20 @@ begin
   if CurStep = ssPostInstall then
   begin
     RegWriteStringValue(HKCU, 'Software\ZombieMode', 'VodkaDir', ResolvedVodkaDir);
-    RegWriteStringValue(HKCU, 'Software\ZombieMode', 'ModsDir', ResolvedModsDir);
+    RegWriteStringValue(HKCU, 'Software\ZombieMode', 'PluginsDir', ResolvedPluginsDir);
     RegWriteStringValue(HKCU, 'Software\ZombieMode', 'Version', '{#MyAppVersion}');
-
-    if NativeModsDisabledWarning and (not WizardSilent()) then
-    begin
-      MsgBox(
-        'Установка завершена, но в настройках VODKA отключён параметр Native mods.' + #13#10 +
-        'Откройте VODKA → Mods → включите Native mods (остальные моды не изменялись).',
-        mbInformation,
-        MB_OK
-      );
-    end;
   end;
 end;
 
 procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
 var
-  TargetDll: string;
+  TargetAsi: string;
 begin
-  // If an update failed/cancelled after backup, restore previous working DLL
-  if HadPreviousDll and (BackupDllPath <> '') and FileExists(BackupDllPath) and (ResolvedModsDir <> '') then
+  if HadPreviousAsi and (BackupAsiPath <> '') and FileExists(BackupAsiPath) and (ResolvedPluginsDir <> '') then
   begin
-    TargetDll := AddBackslash(ResolvedModsDir) + 'ZombieMode.dll';
-    FileCopy(BackupDllPath, TargetDll, False);
+    TargetAsi := AddBackslash(ResolvedPluginsDir) + 'ZombieMode.asi';
+    FileCopy(BackupAsiPath, TargetAsi, False);
   end;
+  if MovedLegacyProbeDll and FileExists(LegacyProbeBackupPath) and (not FileExists(LegacyProbePath)) then
+    RenameFile(LegacyProbeBackupPath, LegacyProbePath);
 end;

@@ -1,32 +1,29 @@
-# ZombieMode v0.0.2-probe — Инструкция (VODKA v0.9.1 / GTA VI 1.0.2.1)
+# ZombieMode v0.0.2-vise — Инструкция установки и проверки (ADR-001 · VISE + VODKA)
 
-ВНИМАНИЕ: это закрытая диагностическая тестовая сборка (v0.0.2-probe), а НЕ готовый игровой режим.
-Пока условия A (защита автосохранений кампании), B (вход в главном меню до сюжета) и C (автономный мир
-в доме Джейсона и Люсии без пролога) не подтверждены в живой игре, запуск модифицированного мира
-заблокирован (fail-closed) для защиты сохранений основной кампании.
+## Состав и требования
+- **Целевая среда:** Windows 10/11 x64 · GTA VI `1.0.2.1` · VODKA `0.9.1`
+- **Основной фреймворк (ADR-001):** **VISE v1.1.0+** (`vise_core.dll` + `xinput1_4.dll` + `vise-bundle.json` в каталоге `vodka.exe`).
+- **Плагин мода:** `plugins\ZombieMode.asi` (статическая x64 сборка, без Python/компилятора/дополнительных DLL).
+- **Собственные сохранения мода:** `%LOCALAPPDATA%\ZombieMode\Saves\<profile-id>\slot1..2\` (полностью отделены от кампании и сохраняются при удалении).
+- **Журнал диагностики:** `%LOCALAPPDATA%\ZombieMode\Logs\vise_adapter.log`.
 
-## Что делает эта сборка
-- Загружается VODKA v0.9.1 как нативный мод из каталога `<папка VODKA>\mods\ZombieMode.dll`.
-- Не содержит внешних зависимостей (статическая сборка x64, без Python/компиляторов/менеджеров модов).
-- Не изменяет файлы игры, файлы VODKA и сохранения основной кампании.
-- Пишет диагностический журнал в `%LOCALAPPDATA%\ZombieMode\Logs\probe.log` (версия хоста,
-  загруженные модули, read-only контрольный отпечаток каталога сохранений кампании).
-- Содержит встроенный и проверенный движок собственных сохранений (`%LOCALAPPDATA%\ZombieMode\Saves\<profile-id>\slot1..2\`).
+> ВАЖНО: Защита сохранений основной кампании (`SaveGuard` через VISE ABI 1.6 `register_hook` на `0x03E8EB30` и `0x04461180`) активна автоматически.
+> В пользовательском запуске вход в мир остаётся заблокированным (fail-closed) до подтверждения условий B/C в изолированной одноразовой среде (`LARP_DATA_DIR=<одноразовая_папка>` + `ZM_ISOLATED_C_TEST=1`).
 
-## Вариант A — Ручная установка одной DLL
+## Вариант 1 — Установщик ZombieMode-Setup.exe (рекомендуется)
 1. Закройте игру и VODKA.
-2. Откройте VODKA → `Mods` → `Folders` → `Open folder` (откроется папка `mods` рядом с `vodka.exe`).
-3. Скопируйте `ZombieMode.dll` в эту папку.
-4. Убедитесь, что в VODKA включены **Native mods** и активен `ZombieMode.dll`.
-5. Запустите игру, проверьте `%LOCALAPPDATA%\ZombieMode\Logs\probe.log`.
+2. Запустите `ZombieMode-Setup.exe`, укажите `vodka.exe` (или `vodka-launcher.exe` рядом с `vodka.exe`).
+3. Установщик проверит наличие совместимого **VISE** (`vise-bundle.json`, `vise_core.dll`, `xinput1_4.dll`):
+   - Если VISE установлен — установит `plugins\ZombieMode.asi` без изменения чужих настроек.
+   - Если VISE отсутствует — покажет инструкцию (VODKA → `Mods` → `VISE` либо официальный релиз `https://github.com/letilav0/VISE/releases/tag/v1.1.0`) и кнопку **«Проверить снова»**.
+   - Если найдена старая диагностическая `mods\ZombieMode.dll` (от `v0.0.2-probe`), она будет безопасно переименована в `ZombieMode.dll.probe-disabled` для исключения двойной загрузки.
 
-## Вариант B — Установщик ZombieMode-Setup.exe
+## Вариант 2 — Ручная установка (только если VISE v1.1.0 уже установлен)
 1. Закройте игру и VODKA.
-2. Запустите `ZombieMode-Setup.exe`, укажите путь к `vodka.exe` (если выбран `vodka-launcher.exe`,
-   установщик проверит наличие `vodka.exe` рядом).
-3. Нажмите «Установить».
+2. Скопируйте `ZombieMode.asi` в `<каталог vodka.exe>\plugins\ZombieMode.asi`.
+3. Если ранее ставили `mods\ZombieMode.dll` из `v0.0.2-probe`, удалите её, чтобы избежать двойной загрузки.
+4. Запустите VODKA; в игре нажмите `F8` (или пункт `Zombie Mode` в меню паузы) и проверьте `%LOCALAPPDATA%\ZombieMode\Logs\vise_adapter.log`.
 
-## Откат / удаление
-- Через «Удаление программ» Windows (или `unins000.exe` в `%LOCALAPPDATA%\ZombieMode\Uninstall\`)
-  либо вручную выключите и удалите `ZombieMode.dll` из папки `mods` при закрытой игре.
-- Удаление **сохраняет** ваши слоты мода в `%LOCALAPPDATA%\ZombieMode\Saves\` и не трогает чужие файлы.
+## Откат и удаление
+- Удалите `ZombieMode` через «Установка и удаление программ» Windows (или `unins000.exe` в `%LOCALAPPDATA%\ZombieMode\Uninstall\`) либо удалите `plugins\ZombieMode.asi` при закрытой игре.
+- Удаление **не трогает** VISE, другие моды, файлы VODKA/игры и **сохраняет** ваши слоты в `%LOCALAPPDATA%\ZombieMode\Saves\`.

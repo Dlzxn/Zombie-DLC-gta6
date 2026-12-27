@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeatable Windows x64 build script for ZombieMode v0.0.2-probe DLL, C++ tests, and Inno Setup installer."""
+"""Repeatable Windows x64 build script for ZombieMode v0.0.2-vise (VISE .asi plugin, C++ tests, Inno Setup installer)."""
 
 from __future__ import annotations
 
@@ -78,29 +78,33 @@ def main() -> int:
 
     vcvars = find_vcvars64()
     inc = NATIVE_DIR / "include"
-    src_dll = [
+    vise_inc = NATIVE_DIR / "vise_adapter"
+
+    # 1. Build VISE plugin (ZombieMode.asi) — ADR-001 primary artifact
+    src_asi = [
         NATIVE_DIR / "src" / "zm_save_engine.cpp",
         NATIVE_DIR / "src" / "zm_menu_fsm.cpp",
-        NATIVE_DIR / "src" / "zm_runtime_probe.cpp",
-        NATIVE_DIR / "src" / "dllmain.cpp",
+        NATIVE_DIR / "vise_adapter" / "zm_vise_adapter.cpp",
+        NATIVE_DIR / "vise_adapter" / "vise_plugin_main.cpp",
     ]
-    dll_out = OUT_DIR / "ZombieMode.dll"
-    print("1) Compiling ZombieMode.dll (x64, static CRT /MT, zero external runtime deps)...")
-    cl_dll = (
+    asi_out = OUT_DIR / "ZombieMode.asi"
+    print("1) Compiling ZombieMode.asi (VISE ABI 1.6+ plugin, x64, static CRT /MT)...")
+    cl_asi = (
         f'cl.exe /nologo /std:c++17 /O2 /MT /EHsc /W4 /LD '
-        f'/I"{inc}" '
-        + " ".join(f'"{s}"' for s in src_dll)
-        + f' /Fo"{obj_dir}\\\\" /Fe"{dll_out}" /link psapi.lib'
+        f'/I"{inc}" /I"{vise_inc}" '
+        + " ".join(f'"{s}"' for s in src_asi)
+        + f' /Fo"{obj_dir}\\\\" /Fe"{asi_out}" /link xinput.lib'
     )
-    run_with_vcvars(vcvars, cl_dll, REPO_ROOT)
+    run_with_vcvars(vcvars, cl_asi, REPO_ROOT)
 
+    # 2. Build & run decoupled C++ core unit tests (zm_tests.exe)
     src_tests = [
         NATIVE_DIR / "src" / "zm_save_engine.cpp",
         NATIVE_DIR / "src" / "zm_menu_fsm.cpp",
         NATIVE_DIR / "tests" / "zm_tests.cpp",
     ]
     tests_out = OUT_DIR / "zm_tests.exe"
-    print("2) Compiling and running C++ unit tests (zm_tests.exe)...")
+    print("2) Compiling and running C++ ADR-001 core unit tests (zm_tests.exe)...")
     cl_tests = (
         f'cl.exe /nologo /std:c++17 /O2 /MT /EHsc /W4 '
         f'/I"{inc}" '
@@ -114,17 +118,18 @@ def main() -> int:
         print(tproc.stderr, file=sys.stderr)
         return 1
 
-    # Verify DLL exports & zero non-OS DLL dependencies via dumpbin
-    print("3) Verifying DLL dependencies (dumpbin /dependents)...")
-    run_with_vcvars(vcvars, f'dumpbin /dependents "{dll_out}"', REPO_ROOT)
+    # 3. Verify ASI exports & OS-only DLL dependencies via dumpbin
+    print("3) Verifying ZombieMode.asi exports & dependencies (dumpbin)...")
+    run_with_vcvars(vcvars, f'dumpbin /exports "{asi_out}"', REPO_ROOT)
+    run_with_vcvars(vcvars, f'dumpbin /dependents "{asi_out}"', REPO_ROOT)
 
-    # Copy README next to standalone DLL (Variant A)
     shutil.copy2(REPO_ROOT / "installer" / "ZombieMode-README.txt", OUT_DIR / "ZombieMode-README.txt")
 
+    # 4. Build VISE-aware Windows installer (ZombieMode-Setup.exe)
     setup_exe = OUT_DIR / "ZombieMode-Setup.exe"
     iscc = find_iscc()
     if iscc is not None:
-        print(f"4) Compiling Windows installer via Inno Setup 6 ({iscc})...")
+        print(f"4) Compiling VISE-aware Windows installer via Inno Setup 6 ({iscc})...")
         iproc = subprocess.run([str(iscc), str(INSTALLER_ISS)], cwd=str(REPO_ROOT), capture_output=True, text=True)
         if iproc.returncode != 0:
             print(iproc.stdout)
@@ -132,12 +137,15 @@ def main() -> int:
             return 1
         print(f"Installer built: {setup_exe}")
     else:
-        print("4) Inno Setup 6 (ISCC.exe) not found; skipped Variant B installer build.")
+        print("4) Inno Setup 6 (ISCC.exe) not found; skipped installer build.")
 
     manifest = {
-        "version": "0.0.2-probe",
+        "version": "0.0.2-vise",
+        "target_game": "GTA VI 1.0.2.1",
+        "target_runner": "VODKA 0.9.1",
+        "required_framework": "VISE v1.1.0+ (ABI 1.6+)",
         "artifacts": {
-            "ZombieMode.dll": {"bytes": dll_out.stat().st_size, "sha256": sha256_file(dll_out)},
+            "ZombieMode.asi": {"bytes": asi_out.stat().st_size, "sha256": sha256_file(asi_out)},
             "ZombieMode-README.txt": {
                 "bytes": (OUT_DIR / "ZombieMode-README.txt").stat().st_size,
                 "sha256": sha256_file(OUT_DIR / "ZombieMode-README.txt"),

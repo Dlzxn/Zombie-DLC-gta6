@@ -48,6 +48,7 @@ enum class SaveError {
     NewerFormatVersion,
     IoFailure,
     VerificationFailed,
+    WorldIdMismatch,
 };
 
 struct SlotInspection {
@@ -56,6 +57,7 @@ struct SlotInspection {
     std::optional<WorldSaveData> summary;
     bool has_backup = false;
     std::string detail;
+    std::string ui_label_ru;
 };
 
 struct LoadResult {
@@ -73,13 +75,22 @@ public:
     static bool is_valid_profile_id(const std::string& profile_id);
     static bool is_valid_slot(int slot);
     static std::string current_utc_iso();
+    static std::string generate_world_id(const std::string& profile_id, int slot);
     static uint32_t compute_crc32(const std::string& bytes);
+    static std::string slot_status_label_ru(SaveError status);
 
     std::filesystem::path profile_dir(const std::string& profile_id) const;
     std::filesystem::path slot_dir(const std::string& profile_id, int slot) const;
 
-    // Atomically write, flush, verify, rotate previous good backup, and update last_good_slot.
-    SaveError save_slot(const std::string& profile_id, int slot, const WorldSaveData& data, std::string* detail_out = nullptr) const;
+    // Atomically write, flush, verify, rotate previous good backup (same world_id only),
+    // and update last_good_slot. When replace_world_clear_old_backup=true (confirmed New Game),
+    // clears any stale backup from the replaced world AFTER new primary is atomically committed.
+    SaveError save_slot(
+        const std::string& profile_id,
+        int slot,
+        const WorldSaveData& data,
+        std::string* detail_out = nullptr,
+        bool replace_world_clear_old_backup = false) const;
 
     // Inspect a single slot without mutating files.
     SlotInspection inspect_slot(const std::string& profile_id, int slot) const;
@@ -89,6 +100,13 @@ public:
 
     // Load a slot. If primary is corrupted and allow_backup_recovery is false, returns CorruptedPrimaryBackupAvailable.
     LoadResult load_slot(const std::string& profile_id, int slot, bool allow_backup_recovery = false) const;
+
+    // Load a slot strictly verifying expected_world_id (used on death reload and bound-load verification).
+    LoadResult load_world_snapshot(
+        const std::string& profile_id,
+        int slot,
+        const std::string& expected_world_id,
+        bool allow_backup_recovery = false) const;
 
     // Return last successfully saved slot (1 or 2) for THIS profile only, or nullopt if none valid.
     std::optional<int> get_last_good_slot(const std::string& profile_id) const;
