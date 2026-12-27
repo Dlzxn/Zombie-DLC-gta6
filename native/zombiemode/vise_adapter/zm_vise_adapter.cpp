@@ -2627,10 +2627,23 @@ void ViseGameAdapter::poll_xinput_gamepad() {
     if (pressed & XINPUT_GAMEPAD_B) pending_inputs_.push_back(UiInput::Back);
 }
 
-void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev) {
+void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_return_to_pause_entry) {
     // Runs directly on the key/UI callback thread so GTA VI's native Pause Menu works at 60 FPS
     // even while game script ticks (`on_tick`) are suspended by the engine!
     if (!fsm_ || !overlay_open_ || fsm_->state() != MenuState::PauseMenu) return;
+
+    auto release_pause_ownership = [&]() {
+        if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
+            if (host_->set_pause_page_active) {
+                host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+            }
+            // Per VISE ABI vise.h:568, return_to_pause_entry MUST ONLY be called from on_command or script tick!
+            if (allow_return_to_pause_entry && host_->return_to_pause_entry) {
+                host_->return_to_pause_entry(host_->ctx, pause_handle_);
+            }
+            pause_page_owned_ = false;
+        }
+    };
 
     constexpr int kMaxIdx = 8;
     std::string instant_notice;
@@ -2641,11 +2654,7 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev) {
     } else if (ev == UiInput::Back) {
         fsm_->press_back();
         overlay_open_ = false;
-        if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
-            if (host_->set_pause_page_active) host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
-            if (host_->return_to_pause_entry) host_->return_to_pause_entry(host_->ctx, pause_handle_);
-            pause_page_owned_ = false;
-        }
+        release_pause_ownership();
     } else if (ev == UiInput::Accept) {
         if (cursor_index_ == 0) {
             deferred_pause_action_.store(1, std::memory_order_release);
@@ -2676,19 +2685,11 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev) {
             test_panel_open_ = !test_panel_open_;
             fsm_->press_back();
             overlay_open_ = false;
-            if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
-                if (host_->set_pause_page_active) host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
-                if (host_->return_to_pause_entry) host_->return_to_pause_entry(host_->ctx, pause_handle_);
-                pause_page_owned_ = false;
-            }
+            release_pause_ownership();
         } else {
             fsm_->press_back();
             overlay_open_ = false;
-            if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
-                if (host_->set_pause_page_active) host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
-                if (host_->return_to_pause_entry) host_->return_to_pause_entry(host_->ctx, pause_handle_);
-                pause_page_owned_ = false;
-            }
+            release_pause_ownership();
         }
     }
 
@@ -2718,10 +2719,10 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
 
     // Immediate Pause Menu navigation even when GTA VI script ticks are paused!
     if (overlay_open_ && fsm_ && fsm_->state() == MenuState::PauseMenu) {
-        if (vk_code == VK_UP || vk_code == 'W') { handle_pause_menu_key_immediate(UiInput::Up); return; }
-        if (vk_code == VK_DOWN || vk_code == 'S') { handle_pause_menu_key_immediate(UiInput::Down); return; }
-        if (vk_code == VK_RETURN || vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept); return; }
-        if (vk_code == VK_ESCAPE || vk_code == VK_BACK || vk_code == VK_F6) { handle_pause_menu_key_immediate(UiInput::Back); return; }
+        if (vk_code == VK_UP || vk_code == 'W') { handle_pause_menu_key_immediate(UiInput::Up, false); return; }
+        if (vk_code == VK_DOWN || vk_code == 'S') { handle_pause_menu_key_immediate(UiInput::Down, false); return; }
+        if (vk_code == VK_RETURN || vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept, false); return; }
+        if (vk_code == VK_ESCAPE || vk_code == VK_BACK || vk_code == VK_F6) { handle_pause_menu_key_immediate(UiInput::Back, false); return; }
     }
 
     std::lock_guard<std::mutex> lk(input_mu_);
@@ -2806,7 +2807,7 @@ int32_t ViseGameAdapter::on_pause_command(vise_handle_t /*entry*/, const vise_pa
     // Consume pause commands while ZombieMode settings page is active so game campaign actions never fire underneath!
     if (command && command->kind == 1) {
         if (fsm_ && fsm_->state() == MenuState::PauseMenu) {
-            handle_pause_menu_key_immediate(UiInput::Accept);
+            handle_pause_menu_key_immediate(UiInput::Accept, true);
         } else {
             std::lock_guard<std::mutex> lk(input_mu_);
             pending_inputs_.push_back(UiInput::Accept);

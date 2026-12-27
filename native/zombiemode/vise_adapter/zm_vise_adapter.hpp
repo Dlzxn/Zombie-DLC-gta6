@@ -334,7 +334,7 @@ private:
     void remove_keylento_survival_blips();
     void apply_apocalypse_atmosphere_if_dirty();
     void toggle_nearest_safehouse_door();
-    void handle_pause_menu_key_immediate(UiInput ev);
+    void handle_pause_menu_key_immediate(UiInput ev, bool allow_return_to_pause_entry);
     void order_zombie_feast(EntityGuid zombie_ped, const Vec3f& corpse_pos, float move_blend_ratio);
     void apply_sparse_apocalypse_traffic() const;
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);

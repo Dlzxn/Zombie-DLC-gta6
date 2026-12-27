@@ -655,7 +655,23 @@ void ViseGameAdapter::trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_m
 }
 
 void ViseGameAdapter::play_ped_pain_groan(EntityGuid ped, int32_t pain_id) {
-    if (!native_does_entity_exist(ped) || native_is_entity_dead(ped)) return;
+    if (!native_does_entity_exist(ped) || native_is_entity_dead(ped) || native_is_ped_in_any_vehicle(ped)) return;
+    // CRITICAL 1.0.2.1 SAFETY (crash +0x5225CA9):
+    // GTA VI's audio thread calls CPedECS_C14 (0x144FA1020, Skeleton/Bone Pose) without a NULL check when
+    // positioning 3D AUDIO::PLAY_PAIN sounds! Far/LOD peds (>22m) can lack CPedECS_C14 -> instant crash!
+    // Strictly restrict PLAY_PAIN to the player ped or high-LOD peds within 20.0m!
+    const EntityGuid player_ped = native_player_ped();
+    if (!(ped == player_ped)) {
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (!native_get_entity_coords(player_ped, px, py, pz) ||
+            !native_get_entity_coords(ped, x, y, z)) {
+            return;
+        }
+        if (ZombieOutbreakEngine::distance_3d({px, py, pz}, {x, y, z}) > 20.0f) {
+            return;
+        }
+    }
     const int32_t clamped_id = std::clamp(pain_id, 0, 13);
     vise_native_ctx_v1 p{};
     p.arg_count = 5;
@@ -1148,10 +1164,10 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         invoke_native_checked(vise_natives_1021::PED_SET_PED_KEEP_TASK, kt);
     }
 
-    // Apply full Variant 1 zombie decay visuals (dirt + dampness + sweat, 100% NULL-safe!)
+    // Apply full Variant 1 zombie decay visuals (dirt + dampness + sweat + damagePack, 100% NULL-safe!)
     apply_ped_bluing_visual(ped, 1.0f, 4);
-
-    play_ped_pain_groan(ped, 11);
+    // NOTE: Do NOT call AUDIO::PLAY_PAIN here during ambient street conversion (prevents audio-thread
+    // CPedECS_C14 NULL dereference at +0x5225CA9 if the ped streams out while a groan is active!).
 }
 
 void ViseGameAdapter::order_zombie_combat(EntityGuid zombie_ped, EntityGuid target_ped) {
@@ -2121,9 +2137,9 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
             }
 
             // 80/20 City Population Director: classify newly seen outdoor ambient peds!
-            // Throttle to max 1 new conversion per 0.25s tick (4/sec) for silky-smooth zero-hitch frame pacing!
+            // Keep strictly within 65m (high-LOD streamed peds with full skeletons) and throttle to 1 per 0.25s tick!
             if (!dead && !in_int && !zombie_engine_.is_classified(key) &&
-                in_world_elapsed_sec_ >= 2.5 && dist2d >= 10.0f && dist2d <= 115.0f &&
+                in_world_elapsed_sec_ >= 2.5 && dist2d >= 10.0f && dist2d <= 65.0f &&
                 classified_this_tick < 1) {
                 vise_native_ctx_v1 rg{};
                 rg.arg_count = 2;
