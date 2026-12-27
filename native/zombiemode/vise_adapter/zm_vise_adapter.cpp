@@ -2625,8 +2625,18 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
         return;
     }
 
-    // Z opens the visible "Зомби-режим" entry directly when menu overlay is closed
-    if (!overlay_open_ && !test_panel_open_ && vk_code == 'Z') {
+    // F6 opens/closes the Zombie Mode Pause & Settings menu directly in-world
+    if (vk_code == VK_F6) {
+        if (overlay_open_) {
+            pending_inputs_.push_back(UiInput::Back);
+        } else {
+            pending_inputs_.push_back(UiInput::OpenEntry);
+        }
+        return;
+    }
+
+    // Z opens the visible "Зомби-режим" entry when in main menu (not accidentally while walking in-world)
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'Z' && fsm_ && fsm_->state() == MenuState::MainMenu) {
         pending_inputs_.push_back(UiInput::OpenEntry);
         return;
     }
@@ -2653,6 +2663,7 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
 
 int32_t ViseGameAdapter::on_pause_select(vise_handle_t entry) {
     if (!fsm_) return 0;
+    test_panel_open_ = false;
     overlay_open_ = true;
     pending_clean_exit_confirm_ = false;
     if (fsm_->state() == MenuState::InWorld) {
@@ -2671,29 +2682,16 @@ int32_t ViseGameAdapter::on_pause_select(vise_handle_t entry) {
     return 1;
 }
 
-int32_t ViseGameAdapter::on_pause_command(vise_handle_t entry, const vise_pause_command_v1* command) {
+int32_t ViseGameAdapter::on_pause_command(vise_handle_t /*entry*/, const vise_pause_command_v1* command) {
     if (!overlay_open_) return 0;
-    // Consume pause commands while ZombieMode page is active so game campaign actions never fire underneath!
+    // Consume pause commands while ZombieMode settings page is active so game campaign actions never fire underneath!
     if (command && command->kind == 1) {
         std::lock_guard<std::mutex> lk(input_mu_);
         pending_inputs_.push_back(UiInput::Accept);
         return 1;
     }
-    if (fsm_ && (fsm_->state() == MenuState::PauseMenu || fsm_->state() == MenuState::ZombieSubmenu)) {
-        fsm_->press_back();
-        if (fsm_->state() == MenuState::InWorld || fsm_->state() == MenuState::MainMenu) {
-            overlay_open_ = false;
-            if (host_ && host_->set_pause_page_active) {
-                host_->set_pause_page_active(host_->ctx, entry, 0);
-                pause_page_owned_ = false;
-            }
-            if (host_ && host_->return_to_pause_entry) {
-                host_->return_to_pause_entry(host_->ctx, entry);
-            }
-        }
-        publish_hud_snapshot();
-        return 1;
-    }
+    // Keyboard/gamepad navigation (Up/Down/Esc/Back) is handled cleanly by process_ui_inputs();
+    // NEVER kick the user out of the page on unknown pause router events!
     return 1;
 }
 
@@ -2713,7 +2711,7 @@ void ViseGameAdapter::process_ui_inputs() {
             case MenuState::LoadSlotSelect: return 2;    // Slot 1, Slot 2, Back
             case MenuState::OverwriteConfirm: return 1;
             case MenuState::BackupRecoveryConfirm: return 1;
-            case MenuState::PauseMenu: return 2;         // Save, Save & Exit, Back
+            case MenuState::PauseMenu: return 5;         // Save, Save & Exit, 3D Markers, Infection HUD, Test Panel, Back
             case MenuState::DeathPrompt: return 1;       // Reload active world, Back
             case MenuState::ProfileRequired:
                 return last_discovered_profiles_.empty() ? 0 : static_cast<int>(last_discovered_profiles_.size());
@@ -2787,8 +2785,13 @@ void ViseGameAdapter::process_ui_inputs() {
             cursor_index_ = (fsm_->state() == MenuState::ZombieSubmenu) ? fsm_->default_submenu_index() : 0;
             if (fsm_->state() == MenuState::MainMenu || fsm_->state() == MenuState::InWorld) {
                 overlay_open_ = false;
-                if (pause_page_owned_ && host_ && host_->set_pause_page_active && pause_handle_.id != 0) {
-                    host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+                if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
+                    if (host_->set_pause_page_active) {
+                        host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+                    }
+                    if (host_->return_to_pause_entry) {
+                        host_->return_to_pause_entry(host_->ctx, pause_handle_);
+                    }
                     pause_page_owned_ = false;
                 }
             }
@@ -2855,9 +2858,35 @@ void ViseGameAdapter::process_ui_inputs() {
                     } else if (cursor_index_ == 1) {
                         fsm_->pause_save_and_exit();
                         cursor_index_ = 0;
+                    } else if (cursor_index_ == 2) {
+                        show_world_markers_ = !show_world_markers_;
+                        show_zombie_subtitle(
+                            show_world_markers_ ? "Надписи над людьми (3D-маркеры): ВКЛ"
+                                                : "Надписи над людьми (3D-маркеры): ВЫКЛ",
+                            2400);
+                    } else if (cursor_index_ == 3) {
+                        show_infection_hud_ = !show_infection_hud_;
+                        show_zombie_subtitle(
+                            show_infection_hud_ ? "HUD заражения и аптечек: ВКЛ"
+                                                : "HUD заражения и аптечек: ВЫКЛ",
+                            2400);
+                    } else if (cursor_index_ == 4) {
+                        test_panel_open_ = !test_panel_open_;
+                        fsm_->press_back();
+                        overlay_open_ = false;
+                        if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
+                            if (host_->set_pause_page_active) host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+                            if (host_->return_to_pause_entry) host_->return_to_pause_entry(host_->ctx, pause_handle_);
+                            pause_page_owned_ = false;
+                        }
                     } else {
                         fsm_->press_back();
                         overlay_open_ = false;
+                        if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
+                            if (host_->set_pause_page_active) host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+                            if (host_->return_to_pause_entry) host_->return_to_pause_entry(host_->ctx, pause_handle_);
+                            pause_page_owned_ = false;
+                        }
                     }
                     break;
                 case MenuState::DeathPrompt:
@@ -3248,14 +3277,25 @@ void ViseGameAdapter::monitor_in_world_events() {
     prev_player_dead_ = is_dead;
 
     const bool paused_now = (native_get_pause_state_flags() != 0);
-    if (paused_now && !prev_game_paused_ && !overlay_open_) {
+    // When native VISE Pause Menu entry ('Зомби-режим') is registered, DO NOT hijack Esc/Pause automatically!
+    // Let the player navigate GTA VI's native Pause Menu cleanly and click 'Зомби-режим' (or press [F6] in-world).
+    if (!pause_menu_capable_ && paused_now && !prev_game_paused_ && !overlay_open_) {
         prev_game_paused_ = true;
         fsm_->open_pause();
         overlay_open_ = true;
         cursor_index_ = 0;
-        write_adapter_log("Game pause detected in ZombieMode world -> opening ZombieMode PauseMenu.");
+        write_adapter_log("Game pause detected (no native pause entry) -> opening ZombieMode PauseMenu.");
     } else if (!paused_now) {
         prev_game_paused_ = false;
+        // If native Pause Menu was dismissed while our pause page was owned, cleanly close our sidebar too
+        if (pause_page_owned_ && overlay_open_ && fsm_->state() == MenuState::PauseMenu) {
+            fsm_->press_back();
+            overlay_open_ = false;
+            if (host_ && host_->set_pause_page_active && pause_handle_.id != 0) {
+                host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+            }
+            pause_page_owned_ = false;
+        }
     }
 }
 
@@ -3364,6 +3404,8 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.bite_flash_alpha = bite_flash_alpha_;
     s.zombie_alert_text = zombie_alert_text_;
     s.zombie_alert_alpha = std::clamp(zombie_alert_timer_sec_, 0.0f, 1.0f);
+    s.show_world_markers = show_world_markers_;
+    s.show_infection_hud = show_infection_hud_;
     s.test_panel_open = test_panel_open_ && !overlay_open_ && (s.state == MenuState::InWorld);
     s.test_panel_cursor = test_panel_cursor_;
     s.pool_ped_count = last_pool_ped_count_;
@@ -3525,9 +3567,9 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             draw->draw_rect(draw->ctx, vw - t, 0.0f, t, vh, 0.18f, 0.85f, 0.30f, a, 0.0f);
         }
 
-        // Green Bite Meter (appears whenever hero is infected > 0%)
+        // Green Bite Meter (appears whenever hero is infected > 0% and Infection HUD is enabled)
         const float inf_pct = std::clamp(snap.zombie_stats.active_hero_bite_pct, 0.0f, 100.0f);
-        if (inf_pct > 0.01f) {
+        if (snap.show_infection_hud && inf_pct > 0.01f) {
             const float bx = 32.0f * sc;
             const float bw = 310.0f * sc;
             const float bh = 66.0f * sc;
@@ -3557,8 +3599,8 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
         }
 
         // Compact survival status pill (bottom-right)
-        {
-            const float pw = 290.0f * sc;
+        if (snap.show_infection_hud) {
+            const float pw = 310.0f * sc;
             const float ph = 54.0f * sc;
             const float px = vw - pw - 28.0f * sc;
             const float py = vh - ph - 28.0f * sc;
@@ -3569,17 +3611,17 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             draw_str(px + 12.0f * sc, py + 9.0f * sc, stbuf, 15.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
                      0.92f, 0.94f, 0.97f, 0.96f);
 
-            // Subtle noise bar + test hotkey hint
+            // Subtle noise bar + settings/test hint
             const float nx = px + 12.0f * sc;
             const float ny = py + 34.0f * sc;
-            const float nw = 96.0f * sc;
+            const float nw = 84.0f * sc;
             const float nh = 6.0f * sc;
             draw->draw_rect(draw->ctx, nx, ny, nw, nh, 1.0f, 1.0f, 1.0f, 0.16f, 2.0f * sc);
             const float nl = std::clamp(snap.zombie_stats.player_noise_level, 0.05f, 1.0f);
             draw->draw_rect(draw->ctx, nx, ny, nw * nl, nh,
                             nl > 0.7f ? 0.95f : 0.85f, nl > 0.7f ? 0.35f : 0.78f, 0.30f, 0.92f, 2.0f * sc);
-            draw_str(nx + nw + 10.0f * sc, py + 29.0f * sc, "Шум • [F5] Тесты",
-                     13.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.72f, 0.80f, 0.88f);
+            draw_str(nx + nw + 10.0f * sc, py + 29.0f * sc, "[F6] Настройки • [F5] Тесты",
+                     12.5f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.72f, 0.80f, 0.88f);
         }
 
         // Interactive [F5] Zombie Test Panel (right side — keeps street view completely clear!)
@@ -3767,9 +3809,18 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
         draw_str(mx, cy, snap.load_detail.empty() ? snap.notice : snap.load_detail, 18.0f * sc,
                  VISE_TEXT_WEIGHT_REGULAR, 0.86f, 0.88f, 0.94f, 1.0f);
     } else if (snap.state == MenuState::PauseMenu) {
-        draw_row(0, "Сохранить", "Записать текущее состояние мира и героев");
+        draw_row(0, "Сохранить мир", "Записать текущее состояние мира, заражения и аптечек");
         draw_row(1, "Сохранить и выйти", "Сохранить и безопасно завершить сессию");
-        draw_row(2, "Продолжить игру", "Закрыть меню паузы");
+        draw_row(2,
+                 std::string("Надписи над людьми: ") + (snap.show_world_markers ? "ВКЛ" : "ВЫКЛ"),
+                 "Показывать/скрывать 3D-метки над зомби, трупами и выжившими");
+        draw_row(3,
+                 std::string("HUD заражения и аптечек: ") + (snap.show_infection_hud ? "ВКЛ" : "ВЫКЛ"),
+                 "Зелёная шкала укусов, счётчик аптечек и индикатор шума");
+        draw_row(4,
+                 std::string("Панель тестов [F5]: ") + (snap.test_panel_open ? "ОТКРЫТА" : "ЗАКРЫТА"),
+                 "Открыть/закрыть боковую панель спавна и отладки");
+        draw_row(5, "Продолжить игру", "Закрыть меню настроек (или нажмите Esc / F6)");
     } else if (snap.state == MenuState::DeathPrompt) {
         draw_str(mx, cy, "Герой погиб", 26.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.95f, 0.32f, 0.32f, 1.0f);
         cy += 42.0f * sc;

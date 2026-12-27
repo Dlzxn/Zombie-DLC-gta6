@@ -338,8 +338,14 @@ inline constexpr uint64_t VEH_SET_DENSITY_MULT_CAP           = 0x5500241FDEFFE66
 inline constexpr uint64_t PED_SET_DENSITY_MULT_FRAME         = 0x20E10293D13ADD21ULL; // (f32) -> void
 inline constexpr uint64_t PED_SET_TOTAL_DAMAGE_MODIFIER      = 0xF14EF1058EFF53D6ULL; // (Ped(2), f32 incomingMult) -> void (NULL-safe!)
 inline constexpr uint64_t PED_GET_LAST_DAMAGE_BONE           = 0x42615B6328A69F09ULL; // (Ped(2), u32* outBone) -> b (NULL-safe!)
+inline constexpr uint64_t PED_BLOCK_PED_GETUP_FOR_TIME       = 0xC3085EDD7CED87A3ULL; // (Ped(2), u32 durationMs) -> void
 inline constexpr uint64_t PED_UNBLOCK_GETUP                  = 0x6D7347397E589D74ULL; // (Ped(2)) -> void
 inline constexpr uint64_t TASK_STAND_STILL                   = 0x126CE6A66E641EC1ULL; // (Ped(2), i32 ms) -> void
+inline constexpr uint64_t TASK_START_SCENARIO_IN_PLACE_HASH  = 0xEDD6EAB0ADB4ABC9ULL; // (Ped(2), u32 scen, i32 ms, b enter, u32 cond, f32 hdg, b) -> void
+inline constexpr uint64_t WEAPON_SET_CURRENT_PED_WEAPON      = 0xAB6883F352096D4DULL; // (Ped(2), u32 hash, b force, i32 attach, b, b, i32) -> void
+inline constexpr uint64_t WEAPON_MAKE_PED_DROP_ALL_WEAPONS   = 0x1ACCEB7BC3D619F5ULL; // (Ped(2), b, b) -> void (NULL-safe!)
+inline constexpr uint32_t WEAPON_HASH_UNARMED                = 0xA2719263u;           // Verified 1.0.2.1 WEAPON_UNARMED
+inline constexpr uint32_t SCEN_KNEEL_INSPECT_GROUND          = 0x0E726ECFu;           // Verified 1.0.2.1 kneel_inspect_ground scenario
 
 // Binary-verified GTA VI 1.0.2.1 Zombie / Ped / Combat / Ragdoll / Audio / Damage natives
 inline constexpr uint64_t AUDIO_PLAY_PAIN                    = 0xFC75A31343651E99ULL; // (Ped(2), i32 painId, f32 p2, b p3) -> void

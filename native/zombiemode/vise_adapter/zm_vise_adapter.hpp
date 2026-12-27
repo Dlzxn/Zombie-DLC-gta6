@@ -46,6 +46,10 @@ struct HudRenderSnapshot {
     std::string zombie_alert_text;
     float zombie_alert_alpha = 0.0f;
 
+    // User-configurable Zombie DLC settings (toggled right in Pause Menu -> Зомби-режим or [F6])
+    bool show_world_markers = true;
+    bool show_infection_hud = true;
+
     // F5 Interactive Zombie Test Panel snapshot
     bool test_panel_open = false;
     int test_panel_cursor = 0;
@@ -220,6 +224,11 @@ private:
     float zombie_alert_timer_sec_ = 0.0f;
     bool test_panel_open_ = false;
     int test_panel_cursor_ = 0;
+    bool show_world_markers_ = true;
+    bool show_infection_hud_ = true;
+    int32_t prev_hero_hp_ = -1;
+    uint64_t prev_hero_ped_key_ = 0;
+    uint32_t disarm_sweep_tick_ = 0;
     int last_pool_ped_count_ = 0;
     int last_nearby_living_npcs_ = 0;
 
@@ -288,6 +297,7 @@ private:
     void poll_pending_zombie_spawns(double dt_seconds, const EntityGuid& active_ped, HeroId active_hero);
     void collect_zombie_screen_markers(std::vector<HudRenderSnapshot::WorldMarker>& out_markers) const;
     void configure_ped_as_zombie(EntityGuid ped, ZombieTier tier);
+    void disarm_zombie_ped(EntityGuid ped, bool full_drop);
     void configure_ped_as_armed_survivor(EntityGuid ped, int32_t weapon_roll);
     void order_zombie_feast(EntityGuid zombie_ped, const Vec3f& corpse_pos, float move_blend_ratio);
     void apply_sparse_apocalypse_traffic() const;
