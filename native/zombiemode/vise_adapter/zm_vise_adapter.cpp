@@ -887,15 +887,27 @@ void ViseGameAdapter::try_dispatch_launcher_boot_action() {
     suppress_campaign_tick();
 
     const EntityGuid ped = native_player_ped();
-    if (!native_does_entity_exist(ped) || native_is_loading_screen_active()) {
+    if (!native_does_entity_exist(ped)) {
         return;
+    }
+
+    // Because StorySuppression terminated introprologue on an empty isolated profile,
+    // WE take ownership of closing the loading screen (SET_NO_LOADING_SCREEN + SHUTDOWN_LOADING_SCREEN)!
+    {
+        vise_native_ctx_v1 nls{};
+        nls.arg_count = 1;
+        nls.args[0] = 1;
+        invoke_native_checked(vise_natives_1021::SET_NO_LOADING_SCREEN, nls);
+
+        vise_native_ctx_v1 sls{};
+        invoke_native_checked(vise_natives_1021::SHUTDOWN_LOADING_SCREEN, sls);
     }
 
     boot_action_dispatched_ = true;
     fsm_->sync_runtime_state();
     fsm_->select_zombie_mode_from_main();
     write_adapter_log(
-        "Launcher auto-boot dispatch: action=" + boot_action_ +
+        "Launcher auto-boot dispatch (dismissed loading screen): action=" + boot_action_ +
         " slot=" + std::to_string(boot_slot_) +
         " replace=" + (boot_replace_ ? "1" : "0") +
         " recover_bak=" + (boot_recover_bak_ ? "1" : "0"));
@@ -1156,12 +1168,12 @@ bool ViseGameAdapter::initialize() {
     }
 
     install_save_guard_hooks();
-    if (dedicated_zombie_launch_ && save_hooks_installed_) {
-        // Immediately arm SaveGuard in isolated Zombie DLC launch before any gameplay frame
-        set_campaign_save_guard(true);
-    }
 
     fsm_ = std::make_unique<ZombieMenuFsm>(*saves_, *this);
+    if (dedicated_zombie_launch_ && save_hooks_installed_) {
+        // Arm SaveGuard AFTER fsm_ initial sync so it stays locked for the isolated DLC launch
+        set_campaign_save_guard(true);
+    }
 
     if (host_->register_tick) {
         host_->register_tick(host_->ctx, &tick_trampoline, this, &tick_handle_);
@@ -1276,6 +1288,10 @@ RuntimeSafetyStatus ViseGameAdapter::query_runtime_status() {
 bool ViseGameAdapter::set_campaign_save_guard(bool enable) {
     if (enable && (!save_hooks_installed_ || save_guard_compromised_)) {
         return false;
+    }
+    if (!enable && dedicated_zombie_launch_ && save_hooks_installed_ && !save_guard_compromised_) {
+        // Keep campaign SaveGuard permanently armed during dedicated isolated Zombie DLC sessions
+        return true;
     }
     if (enable) {
         save_write_baseline_ = query_story_save_write_count();
@@ -1786,10 +1802,21 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         suppress_story_threads();
         suppress_campaign_tick();
 
-        // Wait until title has an active player ped & loading screen is not blocking
+        // Wait until title has an active player ped (in dedicated isolated mode, dismiss loading screen directly!)
         const EntityGuid ped = native_player_ped();
-        if (!native_does_entity_exist(ped) || native_is_loading_screen_active()) {
-            active_load_detail_ = "Ожидание инициализации игрового мира (без запуска миссий)...";
+        if (!native_does_entity_exist(ped)) {
+            active_load_detail_ = "Ожидание инициализации персонажа...";
+            return;
+        }
+        if (dedicated_zombie_launch_ && native_is_loading_screen_active()) {
+            vise_native_ctx_v1 nls{};
+            nls.arg_count = 1;
+            nls.args[0] = 1;
+            invoke_native_checked(vise_natives_1021::SET_NO_LOADING_SCREEN, nls);
+            vise_native_ctx_v1 sls{};
+            invoke_native_checked(vise_natives_1021::SHUTDOWN_LOADING_SCREEN, sls);
+        } else if (!dedicated_zombie_launch_ && native_is_loading_screen_active()) {
+            active_load_detail_ = "Ожидание завершения экрана загрузки...";
             return;
         }
 
@@ -1932,8 +1959,13 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         clk.args[3] = 1; // skipTime
         invoke_native_checked(vise_natives_1021::SET_CLOCK_TIME, clk);
 
-        // Release streaming/freeze, restore gameplay camera & player control
+        // Release streaming/freeze, dismiss loading screen, restore gameplay camera & player control
         cleanup_active_load_resources();
+
+        if (dedicated_zombie_launch_) {
+            vise_native_ctx_v1 sls{};
+            invoke_native_checked(vise_natives_1021::SHUTDOWN_LOADING_SCREEN, sls);
+        }
 
         vise_native_ctx_v1 cr{};
         invoke_native_checked(vise_natives_1021::DISPATCH_CAMERA_RESET, cr);
