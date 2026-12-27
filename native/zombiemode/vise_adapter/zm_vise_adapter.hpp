@@ -226,6 +226,18 @@ private:
     int test_panel_cursor_ = 0;
     bool show_world_markers_ = true;
     bool show_infection_hud_ = true;
+    struct PendingWeaponRestore {
+        HeroId hero = HeroId::Jason;
+        std::vector<SavedWeapon> weapons;
+        std::vector<bool> granted;
+        std::vector<bool> ammo_applied;
+        uint32_t equipped_weapon = 0;
+        bool equipped_applied = false;
+        double elapsed_sec = 0.0;
+    };
+    std::vector<PendingWeaponRestore> pending_weapon_restores_;
+    double restriction_clear_accum_sec_ = 1.0;
+
     int32_t prev_hero_hp_ = -1;
     uint64_t prev_hero_ped_key_ = 0;
     uint32_t disarm_sweep_tick_ = 0;
@@ -283,8 +295,11 @@ private:
     void monitor_in_world_events();
     void publish_hud_snapshot();
 
-    // v0.1.0 Zombie Outbreak runtime bridge (implemented in zm_zombie_runtime.cpp)
+    // v0.1.0 Zombie Outbreak & Survival runtime bridge (implemented in zm_zombie_runtime.cpp)
     void reset_zombie_runtime_for_world(const std::optional<WorldSaveData>& snap);
+    void capture_ped_weapons(EntityGuid ped, CharacterSnapshot& out_snap) const;
+    void poll_pending_weapon_restores(double dt_seconds);
+    void unlock_key_lento_restrictions(const EntityGuid& player_ped, bool player_in_interior);
     void ensure_zombie_relationship_group(uint32_t live_rel_hash);
     void show_zombie_subtitle(const std::string& utf8_text, int32_t duration_ms = 3800);
     void tick_zombie_outbreak(double dt_seconds);

@@ -67,6 +67,38 @@ inline constexpr std::array<uint64_t, 5> kHeavyGiantModels = {{
     0x3B0B638338D40714ULL, // s_m_x_aa_bouncerlow_00 (Heavy bouncer)
 }};
 
+// Complete 117 verified GTA VI 1.0.2.1 weapon keys (from VISE weapon_catalog.hpp) for Save & Restore!
+inline constexpr std::array<uint32_t, 117> kAllGameWeapons1021 = {{
+    // Pistols
+    0x63701876u, 0x29EB8AE0u, 0xB46F4EFEu, 0x362C337Eu, 0x5875B5DCu, 0x58A6DAA2u, 0x9FCAD864u, 0xA0F6D6A7u, 0x7F0243FEu,
+    // Revolvers
+    0x63900E61u, 0xB0942FB7u, 0x796A1F2Au, 0xA96D4140u, 0x40C2BFB8u,
+    // SMGs
+    0x78F78BADu, 0x5EA6E528u, 0x3B209582u, 0x42A2194Au, 0x9B877501u, 0xEDDA1BF8u, 0x241C85A2u, 0x817F229Bu,
+    // Shotguns
+    0x73C0E6BDu, 0xF238661Cu, 0x2E40179Cu, 0xA4C51AAEu, 0x218CBD7Du, 0x8A47693Cu, 0x62315124u, 0x6EE185ACu,
+    0xDD26FA33u, 0x3A7F4DE1u, 0xF6A49C8Cu, 0xE33BF980u,
+    // Assault & Tactical Rifles
+    0xD20C3144u, 0x298D4E30u, 0x1CDD313Eu, 0x01B42DD9u, 0x5DD5E66Du, 0xB371B958u, 0xE685E32Fu, 0xACBF3E81u,
+    0xCF339C0Du, 0x77080F3Eu, 0x5694B416u, 0xA13BCF8Eu,
+    // Snipers
+    0xF6F083A9u, 0x2F824957u, 0x13A8DC79u, 0x3DB03763u, 0xC4E9D4EDu,
+    // Heavy, LMGs & Launchers
+    0xD1882243u, 0xF2FB85F4u, 0x9C7767FEu, 0x7115D13Au, 0x1FEF3CBDu, 0x9A605B86u, 0xCECD88ABu, 0xF591E1D5u, 0x5DDF8E20u,
+    // Explosives
+    0x82ACE2D4u, 0xC24E18BFu, 0x517AB3F0u, 0x25EAE03Cu,
+    // Melee
+    0xA856495Au, 0x29E48687u, 0x304358EDu, 0xE9578D10u, 0x8D6185FCu, 0x98E79C22u, 0xF59F9D17u, 0xD5B28DE0u,
+    0x92B24A47u, 0x4969611Cu, 0xD39BACD9u, 0xEC26DA4Au, 0xBB98E9A9u, 0x1F1A340Cu, 0x6B992EEEu, 0xED6E6008u,
+    0x72E7B75Cu, 0x2EDAFB4Bu, 0xDC972F17u, 0x25DCBACCu, 0xFB1F3128u, 0x027DF103u, 0x44B3E022u, 0xA17B7528u,
+    0x3DEF9F33u, 0xC64CC482u, 0x8A545EC9u, 0x6531E559u, 0x3BB4EDF6u, 0x573FE73Au, 0x2ADA4BA0u, 0x57DF654Fu,
+    0xCD41EFD4u, 0x535741A4u,
+    // Tools & Sports
+    0x9B1C613Cu, 0xA6023444u, 0xCCCA787Du, 0xEBA4BBDEu, 0xA2FB1CAEu, 0xD17E2826u, 0x665A20B5u, 0x0208AC5Fu,
+    0xB77A8708u, 0x300AEA9Fu, 0x2B14D923u, 0x9BFBEA47u, 0x74FBF8D2u, 0x1D1EABBBu, 0x7B806ACEu, 0xC35C9BF1u,
+    0x6D3C24F6u, 0x48281305u, 0xA120AF7Bu,
+}};
+
 // Verified GTA VI 1.0.2.1 survivor defense weapons (pistols + bats + knives + hammers from weapon_catalog.hpp)
 inline constexpr std::array<uint32_t, 10> kSurvivorWeapons = {{
     0x5875B5DCu, // Klose K17 (pistol)
@@ -117,11 +149,14 @@ static_assert(sizeof(GoStraightToCoordParams1021) == 0x50u);
 inline constexpr int32_t kPcfDontInfluenceWantedLevel  = 7;
 inline constexpr int32_t kPcfDontReactFromExplosions   = 16;
 inline constexpr int32_t kPcfDontReactFromFire         = 17;
+inline constexpr int32_t kPcfDisableMelee              = 25;
 inline constexpr int32_t kPcfDisableExplosionReactions = 59;
 inline constexpr int32_t kPcfKeepTasksAfterCleanUp     = 180;
+inline constexpr int32_t kPcfBlockWeaponSwitching      = 197;
 inline constexpr int32_t kPcfNoCriticalHits            = 209;
 inline constexpr int32_t kPcfInfiniteStamina           = 540;
 inline constexpr int32_t kPcfDisableTalk               = 634;
+inline constexpr int32_t kPcfDisablePlayerLockon       = 724;
 
 // Verified GTA VI 1.0.2.1 eCombatAttributes
 inline constexpr int32_t kCaAlwaysFight                   = 7;
@@ -161,8 +196,22 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
 
     const uint64_t seed = GetTickCount64() ^ 0x5A4D3631ULL;
     zombie_engine_.reset(seed);
+    pending_weapon_restores_.clear();
+    restriction_clear_accum_sec_ = 1.0; // Clear Key Lento restrictions immediately on first tick!
     if (snap.has_value()) {
         zombie_engine_.load_hero_state(snap->jason.infection_pct, snap->lucia.infection_pct, snap->medkits);
+        auto queue_hero = [&](HeroId hero, const CharacterSnapshot& cs) {
+            if (cs.weapons.empty() && cs.equipped_weapon == 0) return;
+            PendingWeaponRestore r{};
+            r.hero = hero;
+            r.weapons = cs.weapons;
+            r.granted.assign(cs.weapons.size(), false);
+            r.ammo_applied.assign(cs.weapons.size(), false);
+            r.equipped_weapon = cs.equipped_weapon;
+            pending_weapon_restores_.push_back(std::move(r));
+        };
+        queue_hero(HeroId::Jason, snap->jason);
+        queue_hero(HeroId::Lucia, snap->lucia);
     } else {
         zombie_engine_.load_hero_state(0.0f, 0.0f, zombie_engine_.config().starting_medkits);
     }
@@ -188,7 +237,229 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
     write_adapter_log(
         "ZombieOutbreakEngine initialized (80/20 city outbreak + sparse traffic + 4 zombie classes): jason_inf=" +
         std::to_string(zombie_engine_.hero_infection_pct(HeroId::Jason)) + "% medkits=" +
-        std::to_string(zombie_engine_.medkit_count()));
+        std::to_string(zombie_engine_.medkit_count()) + " queued_weapon_restores=" +
+        std::to_string(pending_weapon_restores_.size()));
+}
+
+void ViseGameAdapter::capture_ped_weapons(EntityGuid ped, CharacterSnapshot& out_snap) const {
+    out_snap.weapons.clear();
+    out_snap.equipped_weapon = 0;
+    if (!natives_capable_ || !native_does_entity_exist(ped)) return;
+
+    auto read_weapon_entry = [&](uint32_t wkey) {
+        SavedWeapon sw{};
+        sw.weapon_hash = wkey;
+
+        vise_native_ctx_v1 at{};
+        at.arg_count = 3;
+        at.args[0] = ped.lo;
+        at.args[1] = ped.hi;
+        at.args[2] = wkey;
+        if (invoke_native_checked(vise_natives_1021::WEAPON_GET_AMMO_TYPE_FROM_WEAPON, at) && at.return_count >= 1) {
+            sw.ammo_hash = static_cast<uint32_t>(at.returns[0] & 0xFFFFFFFFULL);
+        }
+        if (sw.ammo_hash == 0) {
+            vise_native_ctx_v1 dat{};
+            dat.arg_count = 1;
+            dat.args[0] = wkey;
+            if (invoke_native_checked(vise_natives_1021::WEAPON_GET_DEFAULT_AMMO_TYPE, dat) && dat.return_count >= 1) {
+                sw.ammo_hash = static_cast<uint32_t>(dat.returns[0] & 0xFFFFFFFFULL);
+            }
+        }
+        if (sw.ammo_hash != 0) {
+            vise_native_ctx_v1 ga{};
+            ga.arg_count = 3;
+            ga.args[0] = ped.lo;
+            ga.args[1] = ped.hi;
+            ga.args[2] = sw.ammo_hash;
+            if (invoke_native_checked(vise_natives_1021::WEAPON_GET_PED_AMMO_BY_TYPE, ga) && ga.return_count >= 1) {
+                sw.ammo = std::max(0, static_cast<int32_t>(ga.returns[0] & 0xFFFFFFFFULL));
+            }
+        }
+        out_snap.weapons.push_back(sw);
+    };
+
+    // 1. Read currently selected weapon in hand
+    {
+        vise_native_ctx_v1 sel{};
+        sel.arg_count = 2;
+        sel.args[0] = ped.lo;
+        sel.args[1] = ped.hi;
+        if (invoke_native_checked(vise_natives_1021::WEAPON_GET_SELECTED_PED_WEAPON, sel) && sel.return_count >= 1) {
+            const uint32_t eq = static_cast<uint32_t>(sel.returns[0] & 0xFFFFFFFFULL);
+            if (eq != 0u && eq != vise_natives_1021::WEAPON_HASH_UNARMED) {
+                out_snap.equipped_weapon = eq;
+            }
+        }
+    }
+
+    // 2. Scan all 117 verified 1.0.2.1 weapons via WEAPON::HAS_PED_GOT_WEAPON(ped, key, 0, false)
+    bool found_equipped = (out_snap.equipped_weapon == 0u);
+    for (uint32_t wkey : kAllGameWeapons1021) {
+        vise_native_ctx_v1 has{};
+        has.arg_count = 5;
+        has.args[0] = ped.lo;
+        has.args[1] = ped.hi;
+        has.args[2] = wkey;
+        has.args[3] = 0; // p2 = 0
+        has.args[4] = 0; // p3 = false
+        if (invoke_native_checked(vise_natives_1021::WEAPON_HAS_PED_GOT_WEAPON, has) &&
+            has.return_count >= 1 && has.returns[0] != 0) {
+            read_weapon_entry(wkey);
+            if (wkey == out_snap.equipped_weapon) found_equipped = true;
+        }
+    }
+
+    // 3. Also preserve equipped weapon if it was a custom/modded weapon outside the 117 catalog!
+    if (!found_equipped && out_snap.equipped_weapon != 0u) {
+        read_weapon_entry(out_snap.equipped_weapon);
+    }
+}
+
+void ViseGameAdapter::poll_pending_weapon_restores(double dt_seconds) {
+    if (pending_weapon_restores_.empty() || !natives_capable_) return;
+
+    const EntityGuid active_ped = native_player_ped();
+    const HeroId active_hero = (native_get_player_character_hash() == vise_natives_1021::PERSCHAR_PLAYER_LUCIA)
+                                   ? HeroId::Lucia
+                                   : HeroId::Jason;
+
+    for (auto it = pending_weapon_restores_.begin(); it != pending_weapon_restores_.end();) {
+        it->elapsed_sec += dt_seconds;
+        if (it->elapsed_sec > 15.0) {
+            it = pending_weapon_restores_.erase(it);
+            continue;
+        }
+        const EntityGuid ped = (it->hero == active_hero)
+                                   ? active_ped
+                                   : resolve_or_spawn_protagonist_ped(it->hero, false);
+        if (!native_does_entity_exist(ped) || native_is_entity_dead(ped)) {
+            ++it;
+            continue;
+        }
+
+        bool all_done = true;
+        for (size_t i = 0; i < it->weapons.size(); ++i) {
+            const auto& sw = it->weapons[i];
+            if (sw.weapon_hash == 0u) continue;
+
+            vise_native_ctx_v1 has{};
+            has.arg_count = 5;
+            has.args[0] = ped.lo;
+            has.args[1] = ped.hi;
+            has.args[2] = sw.weapon_hash;
+            has.args[3] = 0;
+            has.args[4] = 0;
+            const bool owned = invoke_native_checked(vise_natives_1021::WEAPON_HAS_PED_GOT_WEAPON, has) &&
+                               has.return_count >= 1 && has.returns[0] != 0;
+
+            if (!owned) {
+                all_done = false;
+                if (!it->granted[i]) {
+                    vise_native_ctx_v1 giv{};
+                    giv.arg_count = 5;
+                    giv.args[0] = ped.lo;
+                    giv.args[1] = ped.hi;
+                    giv.args[2] = sw.weapon_hash;
+                    giv.args[3] = 1; // count = 1
+                    giv.args[4] = 2; // swap_remove
+                    if (invoke_native_checked(vise_natives_1021::VISE_GIVE_ITEM_TO_PED, giv)) {
+                        it->granted[i] = true;
+                    }
+                }
+            } else if (!it->ammo_applied[i]) {
+                uint32_t ammo_hash = sw.ammo_hash;
+                if (ammo_hash == 0u) {
+                    vise_native_ctx_v1 at{};
+                    at.arg_count = 3;
+                    at.args[0] = ped.lo;
+                    at.args[1] = ped.hi;
+                    at.args[2] = sw.weapon_hash;
+                    if (invoke_native_checked(vise_natives_1021::WEAPON_GET_AMMO_TYPE_FROM_WEAPON, at) && at.return_count >= 1) {
+                        ammo_hash = static_cast<uint32_t>(at.returns[0] & 0xFFFFFFFFULL);
+                    }
+                }
+                if (ammo_hash != 0u && sw.ammo > 0) {
+                    vise_native_ctx_v1 sa{};
+                    sa.arg_count = 5;
+                    sa.args[0] = ped.lo;
+                    sa.args[1] = ped.hi;
+                    sa.args[2] = ammo_hash;
+                    sa.args[3] = static_cast<uint64_t>(static_cast<uint32_t>(sw.ammo));
+                    sa.args[4] = vise_natives_1021::WEAPON_AMMO_ACQUIRE_REASON;
+                    invoke_native_checked(vise_natives_1021::WEAPON_SET_PED_AMMO_BY_TYPE, sa);
+                }
+                it->ammo_applied[i] = true;
+            }
+        }
+
+        if (all_done && !it->equipped_applied) {
+            if (it->equipped_weapon != 0u && it->equipped_weapon != vise_natives_1021::WEAPON_HASH_UNARMED) {
+                vise_native_ctx_v1 eq{};
+                eq.arg_count = 8;
+                eq.args[0] = ped.lo;
+                eq.args[1] = ped.hi;
+                eq.args[2] = it->equipped_weapon;
+                eq.args[3] = 1; // forceInHand = true
+                eq.args[4] = 0;
+                eq.args[5] = 0;
+                eq.args[6] = 0;
+                eq.args[7] = 4;
+                invoke_native_checked(vise_natives_1021::WEAPON_SET_CURRENT_PED_WEAPON, eq);
+            }
+            it->equipped_applied = true;
+            write_adapter_log(
+                "Restored " + std::to_string(it->weapons.size()) + " saved weapon(s) for " +
+                (it->hero == HeroId::Lucia ? "Lucia" : "Jason"));
+            it = pending_weapon_restores_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void ViseGameAdapter::unlock_key_lento_restrictions(const EntityGuid& player_ped, bool player_in_interior) {
+    if (!natives_capable_ || !native_does_entity_exist(player_ped)) return;
+
+    // 1. Drop GTA VI Key Lento / Jason's House ambient blocking spheres (exact VISE "No Restricted Areas" native!)
+    {
+        vise_native_ctx_v1 clr_spheres{};
+        clr_spheres.arg_count = 0;
+        invoke_native_checked(vise_natives_1021::PLAYER_REMOVE_ALL_BLOCKING_SPHERES, clr_spheres);
+    }
+
+    // 2. Clear PLAYER::_SET_GAMEPLAY_RESTRICTED_MODE(0, false) so firing, aiming & carjacking are NEVER locked!
+    {
+        vise_native_ctx_v1 unr{};
+        unr.arg_count = 2;
+        unr.args[0] = 0; // player 0
+        unr.args[1] = 0; // restricted = false
+        invoke_native_checked(vise_natives_1021::PLAYER_SET_GAMEPLAY_RESTRICTED, unr);
+    }
+
+    // 3. Ensure melee, weapon wheel switching, and lock-on are always unlocked on the active protagonist
+    auto clear_pcf = [&](int32_t flag_id) {
+        vise_native_ctx_v1 cf{};
+        cf.arg_count = 4;
+        cf.args[0] = player_ped.lo;
+        cf.args[1] = player_ped.hi;
+        cf.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(flag_id));
+        cf.args[3] = 0;
+        invoke_native_checked(vise_natives_1021::PED_SET_PED_CONFIG_FLAG, cf);
+    };
+    clear_pcf(kPcfDisableMelee);
+    clear_pcf(kPcfBlockWeaponSwitching);
+    clear_pcf(kPcfDisablePlayerLockon);
+
+    // 4. Allow full sprint indoors too (exact VISE "Sprint Indoors" native!)
+    if (player_in_interior && !native_is_ped_in_any_vehicle(player_ped)) {
+        vise_native_ctx_v1 sp{};
+        sp.arg_count = 3;
+        sp.args[0] = player_ped.lo;
+        sp.args[1] = player_ped.hi;
+        sp.args[2] = f32_to_cell_zr(3.0f);
+        invoke_native_checked(vise_natives_1021::PED_SET_MAX_MOVE_BLEND_RATIO, sp);
+    }
 }
 
 void ViseGameAdapter::show_zombie_subtitle(const std::string& utf8_text, int32_t duration_ms) {
@@ -1272,6 +1543,15 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
     const uint64_t player_key_tick = entity_guid_key(player_ped.lo, player_ped.hi);
 
     poll_pending_zombie_spawns(dt_seconds, player_ped, active_hero);
+    poll_pending_weapon_restores(dt_seconds);
+
+    // Clear Key Lento / Jason's House safe-zone shooting/carjack restrictions every 1.0s!
+    restriction_clear_accum_sec_ += dt_seconds;
+    if (restriction_clear_accum_sec_ >= 1.0) {
+        restriction_clear_accum_sec_ = 0.0;
+        const bool in_int_now = native_is_valid_interior(native_get_interior_from_entity(player_ped));
+        unlock_key_lento_restrictions(player_ped, in_int_now);
+    }
 
     // Every-tick REAL hit detection on active hero (NEVER proximity — requires real attacker or real HP loss!)
     {

@@ -469,12 +469,16 @@ void test_16_zombie_infection_chain_and_medkit(const fs::path& dir) {
     }
     CHECK(saw_move);
 
-    // 6) SaveEngine persistence of hero infection_pct & medkits
+    // 6) SaveEngine persistence of hero infection_pct, medkits & weapons/ammo
     zm::SaveEngine saves(dir);
     zm::WorldSaveData wd{};
     wd.world_id = "zm-zombie-test";
     wd.jason.infection_pct = 46.5f;
+    wd.jason.equipped_weapon = 0x298D4E30u;
+    wd.jason.weapons = {{0x63701876u, 0x11223344u, 96}, {0x298D4E30u, 0x55667788u, 180}};
     wd.lucia.infection_pct = 18.0f;
+    wd.lucia.equipped_weapon = 0x5875B5DCu;
+    wd.lucia.weapons = {{0x5875B5DCu, 0x11223344u, 45}};
     wd.medkits = 3;
     CHECK(saves.save_slot("prof_z", 1, wd) == zm::SaveError::Ok);
     auto lr = saves.load_slot("prof_z", 1);
@@ -482,8 +486,13 @@ void test_16_zombie_infection_chain_and_medkit(const fs::path& dir) {
     CHECK(std::fabs(lr.data->jason.infection_pct - 46.5f) < 0.01f);
     CHECK(std::fabs(lr.data->lucia.infection_pct - 18.0f) < 0.01f);
     CHECK(lr.data->medkits == 3);
+    CHECK(lr.data->jason.equipped_weapon == 0x298D4E30u);
+    CHECK(lr.data->jason.weapons.size() == 2u);
+    CHECK(lr.data->jason.weapons[0].weapon_hash == 0x63701876u && lr.data->jason.weapons[0].ammo == 96);
+    CHECK(lr.data->jason.weapons[1].weapon_hash == 0x298D4E30u && lr.data->jason.weapons[1].ammo == 180);
+    CHECK(lr.data->lucia.equipped_weapon == 0x5875B5DCu && lr.data->lucia.weapons.size() == 1u);
 
-    std::cout << "[PASS] Test 16: ZombieOutbreakEngine 5..120s chain, bluing, 3 tiers, green bar, medkit reset, noise & save\n";
+    std::cout << "[PASS] Test 16: ZombieOutbreakEngine 4 tiers, 80/20, feasting, green bar, medkits, weapons & save\n";
 }
 
 } // namespace

@@ -157,6 +157,24 @@ std::string SaveEngine::serialize_record(const WorldSaveData& data) {
     body << "district=" << sanitize_single_line(data.district) << "\n";
     body << "saved_from_vehicle=" << (data.saved_from_vehicle ? "1" : "0") << "\n";
 
+    auto format_weapons = [](const std::vector<SavedWeapon>& ws) -> std::string {
+        std::string out;
+        char entry[48]{};
+        for (size_t i = 0; i < ws.size(); ++i) {
+            if (ws[i].weapon_hash == 0) continue;
+            if (!out.empty()) out.push_back(',');
+            std::snprintf(entry, sizeof(entry), "%08X:%08X:%d",
+                          ws[i].weapon_hash, ws[i].ammo_hash, std::max(0, ws[i].ammo));
+            out += entry;
+        }
+        return out;
+    };
+    auto format_hex32 = [](uint32_t v) -> std::string {
+        char buf[16]{};
+        std::snprintf(buf, sizeof(buf), "%08X", v);
+        return buf;
+    };
+
     body << "jason_health=" << data.jason.health << "\n";
     body << "jason_x=" << data.jason.x << "\n";
     body << "jason_y=" << data.jason.y << "\n";
@@ -164,6 +182,12 @@ std::string SaveEngine::serialize_record(const WorldSaveData& data) {
     body << "jason_heading=" << data.jason.heading << "\n";
     body << "jason_in_interior=" << (data.jason.in_interior ? "1" : "0") << "\n";
     body << "jason_infection_pct=" << data.jason.infection_pct << "\n";
+    if (data.jason.equipped_weapon != 0) {
+        body << "jason_equipped_weapon=" << format_hex32(data.jason.equipped_weapon) << "\n";
+    }
+    if (!data.jason.weapons.empty()) {
+        body << "jason_weapons=" << format_weapons(data.jason.weapons) << "\n";
+    }
 
     body << "lucia_health=" << data.lucia.health << "\n";
     body << "lucia_x=" << data.lucia.x << "\n";
@@ -172,6 +196,12 @@ std::string SaveEngine::serialize_record(const WorldSaveData& data) {
     body << "lucia_heading=" << data.lucia.heading << "\n";
     body << "lucia_in_interior=" << (data.lucia.in_interior ? "1" : "0") << "\n";
     body << "lucia_infection_pct=" << data.lucia.infection_pct << "\n";
+    if (data.lucia.equipped_weapon != 0) {
+        body << "lucia_equipped_weapon=" << format_hex32(data.lucia.equipped_weapon) << "\n";
+    }
+    if (!data.lucia.weapons.empty()) {
+        body << "lucia_weapons=" << format_weapons(data.lucia.weapons) << "\n";
+    }
     body << "medkits=" << data.medkits << "\n";
 
     const std::string payload = body.str();
@@ -206,6 +236,25 @@ SaveError SaveEngine::deserialize_record(const std::string& raw, WorldSaveData& 
     bool saw_magic = false;
     bool saw_version = false;
     bool saw_world_id = false;
+
+    auto parse_weapons = [](const std::string& raw_list, std::vector<SavedWeapon>& dst) {
+        dst.clear();
+        std::istringstream ws(raw_list);
+        std::string tok;
+        while (std::getline(ws, tok, ',')) {
+            if (tok.empty()) continue;
+            const size_t c1 = tok.find(':');
+            const size_t c2 = (c1 != std::string::npos) ? tok.find(':', c1 + 1) : std::string::npos;
+            if (c1 == std::string::npos || c2 == std::string::npos) continue;
+            SavedWeapon sw{};
+            sw.weapon_hash = static_cast<uint32_t>(std::stoul(tok.substr(0, c1), nullptr, 16));
+            sw.ammo_hash = static_cast<uint32_t>(std::stoul(tok.substr(c1 + 1, c2 - c1 - 1), nullptr, 16));
+            sw.ammo = std::max(0, std::stoi(tok.substr(c2 + 1)));
+            if (sw.weapon_hash != 0 && dst.size() < 128) {
+                dst.push_back(sw);
+            }
+        }
+    };
 
     std::istringstream ss(payload);
     std::string line;
@@ -256,6 +305,10 @@ SaveError SaveEngine::deserialize_record(const std::string& raw, WorldSaveData& 
                 parsed.jason.in_interior = (v == "1");
             } else if (k == "jason_infection_pct") {
                 parsed.jason.infection_pct = std::clamp(std::stof(v), 0.0f, 100.0f);
+            } else if (k == "jason_equipped_weapon") {
+                parsed.jason.equipped_weapon = static_cast<uint32_t>(std::stoul(v, nullptr, 16));
+            } else if (k == "jason_weapons") {
+                parse_weapons(v, parsed.jason.weapons);
             } else if (k == "lucia_health") {
                 parsed.lucia.health = std::stof(v);
             } else if (k == "lucia_x") {
@@ -270,6 +323,10 @@ SaveError SaveEngine::deserialize_record(const std::string& raw, WorldSaveData& 
                 parsed.lucia.in_interior = (v == "1");
             } else if (k == "lucia_infection_pct") {
                 parsed.lucia.infection_pct = std::clamp(std::stof(v), 0.0f, 100.0f);
+            } else if (k == "lucia_equipped_weapon") {
+                parsed.lucia.equipped_weapon = static_cast<uint32_t>(std::stoul(v, nullptr, 16));
+            } else if (k == "lucia_weapons") {
+                parse_weapons(v, parsed.lucia.weapons);
             } else if (k == "medkits") {
                 parsed.medkits = std::max(0, std::stoi(v));
             }

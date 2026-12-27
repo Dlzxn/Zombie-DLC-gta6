@@ -17,6 +17,12 @@ enum class HeroId {
     Lucia = 1,
 };
 
+struct SavedWeapon {
+    uint32_t weapon_hash = 0;
+    uint32_t ammo_hash = 0;
+    int32_t ammo = 0;
+};
+
 struct CharacterSnapshot {
     float health = 100.0f;
     double x = 0.0;
@@ -25,6 +31,8 @@ struct CharacterSnapshot {
     float heading = 0.0f;
     bool in_interior = true;
     float infection_pct = 0.0f; // Hero green bite meter (0..100)
+    uint32_t equipped_weapon = 0; // Active weapon JOAAT32 hash (0 = unarmed/default)
+    std::vector<SavedWeapon> weapons; // Owned weapons + ammo counts (backward-compatible)
 };
 
 struct WorldSaveData {

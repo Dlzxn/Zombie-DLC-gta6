@@ -2462,6 +2462,7 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
     active_snap.z = static_cast<double>(az);
     active_snap.heading = active_hdg_deg;
     active_snap.in_interior = active_in_interior;
+    capture_ped_weapons(active_ped, active_snap);
 
     // Read real partner ped state (Jason or Lucia) without fabricating arbitrary coordinates
     const HeroId partner_hero = (active_hero == HeroId::Jason) ? HeroId::Lucia : HeroId::Jason;
@@ -2478,6 +2479,7 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
             partner_snap.z = static_cast<double>(pz);
             partner_snap.heading = native_get_entity_heading_rad(partner_ped) * kRadToDeg;
             partner_snap.in_interior = native_is_valid_interior(native_get_interior_from_entity(partner_ped));
+            capture_ped_weapons(partner_ped, partner_snap);
             partner_live_ok = true;
         }
     }

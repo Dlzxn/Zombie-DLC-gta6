@@ -344,8 +344,20 @@ inline constexpr uint64_t TASK_STAND_STILL                   = 0x126CE6A66E641EC
 inline constexpr uint64_t TASK_START_SCENARIO_IN_PLACE_HASH  = 0xEDD6EAB0ADB4ABC9ULL; // (Ped(2), u32 scen, i32 ms, b enter, u32 cond, f32 hdg, b) -> void
 inline constexpr uint64_t WEAPON_SET_CURRENT_PED_WEAPON      = 0xAB6883F352096D4DULL; // (Ped(2), u32 hash, b force, i32 attach, b, b, i32) -> void
 inline constexpr uint64_t WEAPON_MAKE_PED_DROP_ALL_WEAPONS   = 0x1ACCEB7BC3D619F5ULL; // (Ped(2), b, b) -> void (NULL-safe!)
+inline constexpr uint64_t WEAPON_HAS_PED_GOT_WEAPON          = 0x770BD74372134FD0ULL; // (Ped(2), u32 hash, i32 p2, b p3) -> b
+inline constexpr uint64_t WEAPON_GET_SELECTED_PED_WEAPON     = 0xA8FED2547BDA3A0FULL; // (Ped(2)) -> u32
+inline constexpr uint64_t WEAPON_GET_AMMO_TYPE_FROM_WEAPON   = 0xCD94608B80152C74ULL; // (Ped(2), u32 weaponHash) -> u32
+inline constexpr uint64_t WEAPON_GET_DEFAULT_AMMO_TYPE       = 0x70CEED7D1368EFE5ULL; // (u32 weaponHash) -> u32
+inline constexpr uint64_t WEAPON_GET_PED_AMMO_BY_TYPE        = 0xAA86B93EC62DDFCEULL; // (Ped(2), u32 ammoHash) -> i32
+inline constexpr uint64_t WEAPON_SET_PED_AMMO_BY_TYPE        = 0xEE189281A02E1E0FULL; // (Ped(2), u32 ammoHash, i32 amount, u32 reason) -> void
+inline constexpr uint32_t WEAPON_AMMO_ACQUIRE_REASON         = 0xE5191663u;           // Verified 1.0.2.1 VISE ammo acquisition reason
 inline constexpr uint32_t WEAPON_HASH_UNARMED                = 0xA2719263u;           // Verified 1.0.2.1 WEAPON_UNARMED
 inline constexpr uint32_t SCEN_KNEEL_INSPECT_GROUND          = 0x0E726ECFu;           // Verified 1.0.2.1 kneel_inspect_ground scenario
+
+// Verified GTA VI 1.0.2.1 Key Lento / Safehouse restriction unlock natives (VISE trainer.cpp:3878,3894)
+inline constexpr uint64_t PLAYER_REMOVE_ALL_BLOCKING_SPHERES = 0xC450180DA3DD9F1FULL; // () -> void (removes Key Lento safezone!)
+inline constexpr uint64_t PLAYER_SET_GAMEPLAY_RESTRICTED     = 0x8157FC4FAB4EF884ULL; // (i32 playerIdx, b restricted) -> void
+inline constexpr uint64_t PED_SET_MAX_MOVE_BLEND_RATIO       = 0xBD882D146BFE0D2DULL; // (Ped(2), f32 ratio) -> void (Sprint Indoors!)
 
 // Binary-verified GTA VI 1.0.2.1 Zombie / Ped / Combat / Ragdoll / Audio / Damage natives
 inline constexpr uint64_t AUDIO_PLAY_PAIN                    = 0xFC75A31343651E99ULL; // (Ped(2), i32 painId, f32 p2, b p3) -> void
