@@ -26,7 +26,7 @@ ZombieTierSpec ZombieOutbreakEngine::tier_spec(ZombieTier tier) {
                 1.0f,
                 1.15f,
                 2.05f, // Jog / run
-                34.0f,
+                42.0f,
                 1.15f,
                 2.15f,
                 1.70f,
@@ -43,7 +43,7 @@ ZombieTierSpec ZombieOutbreakEngine::tier_spec(ZombieTier tier) {
                 1.10f,
                 1.48f,
                 3.00f, // Full frantic sprint!
-                44.0f,
+                50.0f,
                 1.45f,
                 2.25f,
                 1.40f,
@@ -60,7 +60,7 @@ ZombieTierSpec ZombieOutbreakEngine::tier_spec(ZombieTier tier) {
                 0.18f, // ~5.5x tougher vs body shots; 2nd headshot kills!
                 0.80f,
                 1.25f,
-                32.0f,
+                38.0f,
                 0.95f,
                 2.45f,
                 2.25f,
@@ -78,7 +78,7 @@ ZombieTierSpec ZombieOutbreakEngine::tier_spec(ZombieTier tier) {
                 1.0f,
                 0.62f, // Barely shambles!
                 1.00f,
-                26.0f,
+                35.0f,
                 0.95f,
                 2.10f,
                 2.10f,
@@ -773,7 +773,7 @@ void ZombieOutbreakEngine::tick(
                 } else {
                     rec.ai_state = ZombieAiState::Chase;
                     ZombieCommand chase{};
-                    if (best_living_dist <= 18.0f) {
+                    if (best_living_dist <= 32.0f) {
                         chase.kind = ZombieCommandKind::OrderCombatEntity;
                         chase.target_entity_id = best_living->entity_id;
                     } else {

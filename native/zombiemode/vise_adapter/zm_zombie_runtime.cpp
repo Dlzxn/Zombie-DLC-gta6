@@ -209,6 +209,62 @@ static size_t seh_dump_damage_packs(uint64_t image_base, uint32_t* out_hashes, s
     return written;
 }
 
+// Pure-POD SEH helper to write PROVEN RE Report #E corpse skin tint (`skindirt.RGB` + strength) into ECS_04E726B0!
+// Zero C++ destructors inside __try; uses GTA VI's own NULL-safe ResolvePed (0x526E340) + GetPedDirtComp (0x4E726B0).
+struct RawGuid16 {
+    uint64_t lo;
+    uint64_t hi;
+};
+
+static int seh_apply_corpse_skin(
+    uint64_t image_base,
+    uint64_t ped_lo,
+    uint64_t ped_hi,
+    float r,
+    float g,
+    float b,
+    float strength) {
+    if (image_base == 0 || (ped_lo == 0 && ped_hi == 0)) return 0;
+    if (strength < 0.0f) strength = 0.0f;
+    if (strength > 1.0f) strength = 1.0f;
+    __try {
+        using ResolvePedFn = void* (*)(const RawGuid16*);
+        using GetDirtCompFn = void* (*)(uint32_t);
+
+        const RawGuid16 guid{ped_lo, ped_hi};
+        auto resolve_ped = reinterpret_cast<ResolvePedFn>(image_base + vise_natives_1021::RVA_RESOLVE_PED_FROM_GUID);
+        void* ped_ptr = resolve_ped(&guid);
+        if (!ped_ptr) return 0;
+
+        const uint32_t ecs = *reinterpret_cast<const uint32_t*>(static_cast<const unsigned char*>(ped_ptr) + 0x9Cu);
+        if ((ecs & 0x3E0000u) != 0x60000u || (ecs & 0x1FFFFu) == 0x1FFFFu || ecs == 0u) return 0;
+
+        auto get_dirt = reinterpret_cast<GetDirtCompFn>(image_base + vise_natives_1021::RVA_GET_PED_DIRT_ECS_COMPONENT);
+        void* comp = get_dirt(ecs);
+        if (!comp) return 0;
+
+        auto* c = static_cast<unsigned char*>(comp);
+        const float rgba[4] = {r, g, b, 1.0f};
+        const float s3[3] = {strength, strength, strength};
+        // PROVEN offsets in ECS_04E726B0 (RE Report #E §1.5):
+        std::memcpy(c + 0x300u, rgba, sizeof(rgba)); // skindirt.RGB (float4)
+        std::memcpy(c + 0x310u, s3, sizeof(s3));     // calculated skin layer strength (float3)
+        std::memcpy(c + 0x20Cu, s3, sizeof(s3));     // visible skin layer strength (float3)
+        *reinterpret_cast<float*>(c + 0x224u) = 1.0f;
+        *reinterpret_cast<float*>(c + 0x228u) = 1.0f;
+        *reinterpret_cast<float*>(c + 0x22Cu) = strength; // corpsestrength
+        *reinterpret_cast<float*>(c + 0x298u) = strength; // ped dirt level 0..1
+        // Lock skin layer overwrite flags (+0x390 skips 0x8652A0 RGB reset; +0x290 skips +0x20C overwrite)
+        *(c + 0x390u) = 1u;
+        *(c + 0x290u) = 1u;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+static bool g_corpse_skin_logged = false;
+
 } // namespace
 
 void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSaveData>& snap) {
@@ -683,10 +739,33 @@ void ViseGameAdapter::play_ped_pain_groan(EntityGuid ped, int32_t pain_id) {
     invoke_native_checked(vise_natives_1021::AUDIO_PLAY_PAIN, p);
 }
 
-void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int /*visual_stage*/) {
+void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage) {
     if (!native_does_entity_exist(ped) || native_is_entity_dead(ped)) return;
-    // PROVEN NULL-safe Variant 1 zombie visuals (RE Report #A): progressive corpse grime, dampness, sweat, damagePack & optional scorched look!
+    // PROVEN NULL-safe Variant 1 + RE Report #E corpse visuals:
+    // 1. Real blue-green corpse skin via ECS_04E726B0 (skindirt.RGB + corpsestrength)!
+    // 2. Real 4-float blood coverage via PED::APPLY_PED_BLOOD_DAMAGE_BY_ZONE (100% NULL-safe!)
+    // 3. Progressive outfit grime, dampness, sweat, live damagePack & optional scorched toggle!
     const float p = std::clamp(bluing_progress, 0.0f, 1.0f);
+
+    // Pick eerie corpse RGB tint: turning victims shift pale cyan-blue; each zombie tier gets subtle tint variation!
+    float r = 0.12f, g = 0.44f, b = 0.56f; // Pale blue-cyan turning/shambler corpse
+    if (visual_stage == 11) { // Fast
+        r = 0.16f; g = 0.55f; b = 0.36f;
+    } else if (visual_stage == 12) { // Sprinter
+        r = 0.22f; g = 0.66f; b = 0.28f;
+    } else if (visual_stage == 13) { // Heavy
+        r = 0.18f; g = 0.26f; b = 0.52f;
+    }
+
+    if (image_base_ != 0 && p >= 0.10f) {
+        const int ok = seh_apply_corpse_skin(image_base_, ped.lo, ped.hi, r, g, b, std::max(0.25f, p));
+        if (!g_corpse_skin_logged && ok != 0) {
+            g_corpse_skin_logged = true;
+            write_adapter_log(ok > 0 ? "CorpseSkin ECS_04E726B0 (skindirt.RGB + corpsestrength) applied OK!"
+                                     : "CorpseSkin ECS_04E726B0 caught SEH fault (safely ignored).");
+        }
+    }
+
     auto set_f = [&](uint64_t hash, float val) {
         vise_native_ctx_v1 c{};
         c.arg_count = 3;
@@ -698,6 +777,19 @@ void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float bluing_progr
     set_f(vise_natives_1021::PED_SET_OUTFIT_DIRT_LEVEL, 0.25f + 0.72f * p);
     set_f(vise_natives_1021::PED_SET_OUTFIT_WETNESS_LEVEL, 0.15f + 0.45f * p);
     set_f(vise_natives_1021::PED_SET_PED_SWEAT, 0.30f + 0.65f * p);
+
+    // PROVEN 6-cell 4-float blood damage (RE Report #E §2.1: 100% NULL-safe!)
+    if (p >= 0.35f) {
+        vise_native_ctx_v1 bd{};
+        bd.arg_count = 6;
+        bd.args[0] = ped.lo;
+        bd.args[1] = ped.hi;
+        bd.args[2] = f32_to_cell_zr(0.45f + 0.50f * p); // amount 0..1
+        bd.args[3] = f32_to_cell_zr(0.55f);             // scale
+        bd.args[4] = f32_to_cell_zr(1.0f);              // limit
+        bd.args[5] = f32_to_cell_zr(2.0f);              // cap sentinel (PROVEN in 0x6CF778)
+        invoke_native_checked(vise_natives_1021::PED_APPLY_BLOOD_DAMAGE_BY_ZONE, bd);
+    }
 
     // Apply live-dumped damagePack from runtime table 0x0AAF41A0/0x0AAF41A8 (100% NULL-safe!)
     if (p >= 0.5f && !discovered_damage_packs_.empty()) {
@@ -1007,6 +1099,7 @@ void ViseGameAdapter::configure_ped_as_armed_survivor(EntityGuid ped, int32_t we
         rg.args[1] = ped.hi;
         rg.args[2] = survivor_rel_group_hash_;
         invoke_native_checked(vise_natives_1021::PED_SET_PED_RELATIONSHIP_GROUP, rg);
+        invoke_native_checked(vise_natives_1021::PED_SET_PED_REL_GROUP_DEFAULT, rg);
     }
 }
 
@@ -1153,9 +1246,18 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         rg.args[1] = ped.hi;
         rg.args[2] = zombie_rel_group_hash_;
         invoke_native_checked(vise_natives_1021::PED_SET_PED_RELATIONSHIP_GROUP, rg);
+        invoke_native_checked(vise_natives_1021::PED_SET_PED_REL_GROUP_DEFAULT, rg);
     }
 
     {
+        // Prevent ambient civilian shock/chat/flee AI from overriding zombie combat aggro!
+        vise_native_ctx_v1 bnt{};
+        bnt.arg_count = 3;
+        bnt.args[0] = ped.lo;
+        bnt.args[1] = ped.hi;
+        bnt.args[2] = 1;
+        invoke_native_checked(vise_natives_1021::PED_SET_BLOCKING_NON_TEMP_EVENTS, bnt);
+
         vise_native_ctx_v1 kt{};
         kt.arg_count = 3;
         kt.args[0] = ped.lo;
@@ -1164,8 +1266,12 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         invoke_native_checked(vise_natives_1021::PED_SET_PED_KEEP_TASK, kt);
     }
 
-    // Apply full Variant 1 zombie decay visuals (dirt + dampness + sweat + damagePack, 100% NULL-safe!)
-    apply_ped_bluing_visual(ped, 1.0f, 4);
+    // Apply full Variant 1 + RE Report #E corpse visuals (blue-green skin + 4-float blood + dirt/wet/sweat + damagePack!)
+    const int visual_code = (tier == ZombieTier::Heavy)    ? 13
+                          : (tier == ZombieTier::Sprinter) ? 12
+                          : (tier == ZombieTier::Fast)     ? 11
+                                                           : 10;
+    apply_ped_bluing_visual(ped, 1.0f, visual_code);
     // NOTE: Do NOT call AUDIO::PLAY_PAIN here during ambient street conversion (prevents audio-thread
     // CPedECS_C14 NULL dereference at +0x5225CA9 if the ped streams out while a groan is active!).
 }
@@ -1174,7 +1280,12 @@ void ViseGameAdapter::order_zombie_combat(EntityGuid zombie_ped, EntityGuid targ
     if (!native_does_entity_exist(zombie_ped) || !native_does_entity_exist(target_ped)) return;
     if (native_is_entity_dead(zombie_ped) || native_is_ped_in_any_vehicle(zombie_ped)) return;
 
-    {
+    const uint64_t zkey = entity_guid_key(zombie_ped.lo, zombie_ped.hi);
+    const uint64_t now_ms = GetTickCount64();
+    auto& last = last_task_order_ms_[zkey];
+
+    // Check if already actively fighting THIS exact target (and re-affirm at least every 6s so aggro NEVER drops!)
+    if (now_ms - last < 6000u) {
         vise_native_ctx_v1 ic{};
         ic.arg_count = 4;
         ic.args[0] = zombie_ped.lo;
@@ -1182,15 +1293,11 @@ void ViseGameAdapter::order_zombie_combat(EntityGuid zombie_ped, EntityGuid targ
         ic.args[2] = target_ped.lo;
         ic.args[3] = target_ped.hi;
         if (invoke_native_checked(vise_natives_1021::PED_IS_PED_IN_COMBAT, ic) &&
-            ic.return_count >= 1 && ic.returns[0] != 0) {
+            ic.return_count >= 1 && (ic.returns[0] & 0xFFULL) != 0) {
             return;
         }
     }
-
-    const uint64_t zkey = entity_guid_key(zombie_ped.lo, zombie_ped.hi);
-    const uint64_t now_ms = GetTickCount64();
-    auto& last = last_task_order_ms_[zkey];
-    if (now_ms - last < 1800u) return;
+    if (now_ms - last < 1400u) return;
     last = now_ms;
 
     // Exact VISE live-verified 1.0.2.1 TASK_COMBAT_PED args (positive ms!)
@@ -1202,7 +1309,7 @@ void ViseGameAdapter::order_zombie_combat(EntityGuid zombie_ped, EntityGuid targ
     tc.args[3] = target_ped.hi;
     tc.args[4] = 0;
     tc.args[5] = 0;
-    tc.args[6] = 15000u;
+    tc.args[6] = 20000u;
     tc.args[7] = 0;
     invoke_native_checked(vise_natives_1021::TASK_TASK_COMBAT_PED, tc);
 
@@ -1843,17 +1950,21 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
         unlock_key_lento_restrictions(player_ped, in_int_now);
     }
 
-    // Every-tick REAL hit detection on active hero (NEVER proximity — requires real hit via HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY or real HP drop!)
+    // Every-tick REAL hit detection on active hero (NEVER passive proximity — requires real attack/hit!)
     {
         bool bite_fired = false;
         const bool in_veh_now = native_is_ped_in_any_vehicle(player_ped);
         float hx = 0.0f, hy = 0.0f, hz = 0.0f;
         const bool have_hpos = native_get_entity_coords(player_ped, hx, hy, hz);
         const Vec3f hpos{hx, hy, hz};
+        const int32_t cur_hp_now = native_get_entity_health(player_ped);
+        const bool hp_dropped = (prev_hero_ped_key_ == player_key_tick &&
+                                 prev_hero_hp_ > 0 && cur_hp_now > 0 && cur_hp_now < prev_hero_hp_);
 
-        // Channel 1 (EXACT VISE sandbox_toys.cpp:834 live-verified recipe — 1-cell BOOL, works even with armor/godmode!):
-        // Check ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(player_ped, zombie_ped, true, false) for zombies in melee range!
         if (have_hpos && !in_veh_now) {
+            uint64_t closest_hp_drop_z = 0;
+            float closest_hp_drop_d = 4.2f;
+
             for (const auto& kv : zombie_engine_.records()) {
                 const auto& rec = kv.second;
                 if (rec.stage != PedInfectionStage::TurnedZombie) continue;
@@ -1861,62 +1972,81 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                 if (git == zombie_guid_map_.end()) continue;
                 const EntityGuid zg = git->second;
                 if (!native_does_entity_exist(zg) || native_is_entity_dead(zg)) continue;
-                if (ZombieOutbreakEngine::distance_3d(hpos, rec.last_pos) > 5.0f) continue;
 
+                // Always use LIVE coordinates (never stale 0.25s rec.last_pos!)
+                float zx = 0.0f, zy = 0.0f, zz = 0.0f;
+                if (!native_get_entity_coords(zg, zx, zy, zz)) continue;
+                const float live_d = ZombieOutbreakEngine::distance_3d(hpos, {zx, zy, zz});
+                if (live_d > 5.0f) continue;
+
+                if (hp_dropped && live_d < closest_hp_drop_d) {
+                    closest_hp_drop_d = live_d;
+                    closest_hp_drop_z = rec.entity_id;
+                }
+
+                // Channel 1: ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(player_ped, zombie_ped, true, true)
                 vise_native_ctx_v1 hbd{};
                 hbd.arg_count = 6;
                 hbd.args[0] = player_ped.lo;
                 hbd.args[1] = player_ped.hi;
                 hbd.args[2] = zg.lo;
                 hbd.args[3] = zg.hi;
-                hbd.args[4] = 1; // p2 = true (exact VISE sandbox_toys.cpp:834)
-                hbd.args[5] = 0; // p3 = false
-                if (invoke_native_checked(vise_natives_1021::ENTITY_HAS_BEEN_DAMAGED_BY_ENTITY, hbd) &&
-                    hbd.return_count >= 1 && hbd.returns[0] != 0) {
+                hbd.args[4] = 1;
+                hbd.args[5] = 1;
+                const bool damaged_by_z =
+                    invoke_native_checked(vise_natives_1021::ENTITY_HAS_BEEN_DAMAGED_BY_ENTITY, hbd) &&
+                    hbd.return_count >= 1 && (hbd.returns[0] & 0xFFULL) != 0;
+
+                // Channel 2: Active melee swing contact — zombie is actively in melee combat OR mid-swing
+                // and physically touching/striking the hero (<= 1.75m) with bite cooldown ready!
+                bool active_melee_strike = false;
+                if (!damaged_by_z && live_d <= 1.75f && rec.bite_cooldown_sec <= 0.0) {
+                    vise_native_ctx_v1 mc{};
+                    mc.arg_count = 2;
+                    mc.args[0] = zg.lo;
+                    mc.args[1] = zg.hi;
+                    if (invoke_native_checked(vise_natives_1021::PED_IS_PED_IN_MELEE_COMBAT, mc) &&
+                        mc.return_count >= 1 && (mc.returns[0] & 0xFFULL) != 0) {
+                        active_melee_strike = true;
+                    } else {
+                        vise_native_ctx_v1 ma{};
+                        ma.arg_count = 2;
+                        ma.args[0] = zg.lo;
+                        ma.args[1] = zg.hi;
+                        active_melee_strike =
+                            invoke_native_checked(vise_natives_1021::PED_IS_PED_PERFORMING_MELEE_ACTION, ma) &&
+                            ma.return_count >= 1 && (ma.returns[0] & 0xFFULL) != 0;
+                    }
+                }
+
+                if (damaged_by_z || active_melee_strike) {
                     std::vector<ZombieCommand> bite_cmds;
                     if (zombie_engine_.register_zombie_bite_on_hero(rec.entity_id, active_hero, bite_cmds)) {
                         execute_zombie_commands(bite_cmds, player_ped, active_hero);
                         bite_fired = true;
-                        write_adapter_log("Hero BITTEN via HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY! inf=" +
-                                          std::to_string(zombie_engine_.hero_infection_pct(active_hero)) + "%");
+                        write_adapter_log(
+                            std::string("Hero BITTEN via ") + (damaged_by_z ? "HAS_DAMAGED" : "ACTIVE_MELEE_STRIKE") +
+                            " dist=" + std::to_string(live_d) + " inf=" +
+                            std::to_string(zombie_engine_.hero_infection_pct(active_hero)) + "%");
                     }
-                    vise_native_ctx_v1 clr{};
-                    clr.arg_count = 2;
-                    clr.args[0] = player_ped.lo;
-                    clr.args[1] = player_ped.hi;
-                    invoke_native_checked(vise_natives_1021::ENTITY_CLEAR_LAST_DAMAGE_ENTITY, clr);
+                    if (damaged_by_z) {
+                        vise_native_ctx_v1 clr{};
+                        clr.arg_count = 2;
+                        clr.args[0] = player_ped.lo;
+                        clr.args[1] = player_ped.hi;
+                        invoke_native_checked(vise_natives_1021::ENTITY_CLEAR_LAST_DAMAGE_ENTITY, clr);
+                    }
                     break;
                 }
             }
-        }
 
-        // Channel 2 (HP-drop fallback): ONLY triggers if hero HP ACTUALLY DROPPED AND a living zombie is within 3.8m!
-        const int32_t cur_hp_now = native_get_entity_health(player_ped);
-        if (!bite_fired && have_hpos && !in_veh_now &&
-            prev_hero_ped_key_ == player_key_tick &&
-            prev_hero_hp_ > 0 && cur_hp_now > 0 && cur_hp_now < prev_hero_hp_) {
-            uint64_t best_z = 0;
-            float best_d = 3.8f;
-            for (const auto& kv : zombie_engine_.records()) {
-                const auto& rec = kv.second;
-                if (rec.stage != PedInfectionStage::TurnedZombie) continue;
-                auto git = zombie_guid_map_.find(rec.entity_id);
-                if (git == zombie_guid_map_.end()) continue;
-                if (!native_does_entity_exist(git->second) || native_is_entity_dead(git->second)) continue;
-                float zx = 0.0f, zy = 0.0f, zz = 0.0f;
-                if (!native_get_entity_coords(git->second, zx, zy, zz)) continue;
-                const float d = ZombieOutbreakEngine::distance_3d(hpos, {zx, zy, zz});
-                if (d < best_d) {
-                    best_d = d;
-                    best_z = rec.entity_id;
-                }
-            }
-            if (best_z != 0) {
+            // Channel 3: Real HP-drop fallback if hero lost HP while a living zombie was within 4.2m
+            if (!bite_fired && closest_hp_drop_z != 0) {
                 std::vector<ZombieCommand> bite_cmds;
-                if (zombie_engine_.register_zombie_bite_on_hero(best_z, active_hero, bite_cmds)) {
+                if (zombie_engine_.register_zombie_bite_on_hero(closest_hp_drop_z, active_hero, bite_cmds)) {
                     execute_zombie_commands(bite_cmds, player_ped, active_hero);
                     write_adapter_log("Hero BITTEN via HP_DROP (" + std::to_string(prev_hero_hp_) + "->" +
-                                      std::to_string(cur_hp_now) + ")! inf=" +
+                                      std::to_string(cur_hp_now) + ") inf=" +
                                       std::to_string(zombie_engine_.hero_infection_pct(active_hero)) + "%");
                 }
             }
@@ -2131,9 +2261,19 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                 }
             }
 
-            // Periodic disarm sweep on zombies so NO zombie can ever keep or draw a firearm/bat!
+            // Only disarm a zombie if it is ACTUALLY holding a non-unarmed weapon (never interrupt unarmed combat!)
             if (tracked && !dead && rec->stage == PedInfectionStage::TurnedZombie && ((disarm_sweep_tick_ + i) % 8u) == 0u) {
-                disarm_zombie_ped(g, false);
+                vise_native_ctx_v1 sel{};
+                sel.arg_count = 2;
+                sel.args[0] = g.lo;
+                sel.args[1] = g.hi;
+                if (invoke_native_checked(vise_natives_1021::WEAPON_GET_SELECTED_PED_WEAPON, sel) &&
+                    sel.return_count >= 1) {
+                    const uint32_t eq = static_cast<uint32_t>(sel.returns[0] & 0xFFFFFFFFULL);
+                    if (eq != 0u && eq != vise_natives_1021::WEAPON_HASH_UNARMED) {
+                        disarm_zombie_ped(g, false);
+                    }
+                }
             }
 
             // 80/20 City Population Director: classify newly seen outdoor ambient peds!
