@@ -79,6 +79,8 @@ private:
     vise_handle_t pause_handle_{};
     vise_handle_t hook_plm_save_{};
     vise_handle_t hook_script_save_{};
+    vise_handle_t hook_script_fade_out_{};
+    vise_handle_t hook_engine_fade_toggle_{};
 
     // Independent capability flags (NEVER coupled to a single test env var!)
     bool dormant_campaign_mode_ = false; // true when ZM_LAUNCH_MODE=campaign -> 100% vanilla GTA VI
@@ -90,6 +92,10 @@ private:
     bool boot_action_dispatched_ = false;
     std::vector<int32_t> paused_story_threads_;
     bool story_threads_logged_ = false;
+    bool initial_scripts_logged_ = false;
+    bool fade_clear_bytes_verified_ = false;
+    uint64_t last_fade_clear_ms_ = 0;
+    double post_ready_diag_timer_sec_ = -1.0;
 
     bool build_1021_matched_ = false;
     bool natives_capable_ = false;
@@ -150,6 +156,10 @@ private:
 
     void write_adapter_log(const std::string& msg) const;
     void install_save_guard_hooks();
+    void install_fade_guard_hooks();
+    bool clear_all_screen_fades(const char* reason);
+    int32_t read_fade_mgr_category3_count() const;
+    void log_visual_diagnostics(const char* tag) const;
     std::string discover_active_profile_id(std::vector<std::string>* all_found_out = nullptr) const;
     static std::string classify_district_1021(float x, float y);
 

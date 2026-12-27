@@ -729,7 +729,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 draw_dark_button(dis);
                 return TRUE;
             }
-            break;
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
         case WM_CTLCOLORSTATIC: {
             HDC hdc = reinterpret_cast<HDC>(wp);

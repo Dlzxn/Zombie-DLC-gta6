@@ -298,9 +298,16 @@ inline constexpr uint64_t SET_NO_LOADING_SCREEN              = 0x55FC706AA347CEA
 inline constexpr uint64_t SHUTDOWN_LOADING_SCREEN            = 0x7779252003E86281ULL; // () -> void
 inline constexpr uint64_t RENDER_SCRIPT_CAMS                 = 0x1B6BD1B0CCD7EE98ULL; // (b, b, i32, b, b, i32) -> void
 inline constexpr uint64_t DISPATCH_CAMERA_RESET              = 0x3F7352F891FCAF8BULL; // () -> void
-inline constexpr uint64_t INITIATE_SCREEN_FADE_OUT           = 0xF9D89F596FC8A650ULL; // (i32 ms) -> void
-inline constexpr uint64_t REVOKE_SCREEN_FADE_OUT             = 0x4CEEDCC24AA10604ULL; // (i32 ms) -> void
+inline constexpr uint64_t TRIGGER_GAMEPLAY_CAM_RESET         = 0x9EFCFC119E5203FEULL; // () -> void
+inline constexpr uint64_t IS_GAMEPLAY_CAM_RENDERING          = 0xB7CB1BED799F158EULL; // () -> b
+inline constexpr uint64_t INITIATE_SCREEN_FADE_OUT           = 0xF9D89F596FC8A650ULL; // (u32, i32, ...) -> void
+inline constexpr uint64_t REVOKE_SCREEN_FADE_OUT             = 0x4CEEDCC24AA10604ULL; // (u32, i32, i32) -> void
+inline constexpr uint64_t IS_SCREEN_FADED_IN                 = 0x0430B50DC8065BD9ULL; // () -> b
 inline constexpr uint64_t IS_SCREEN_FADED_OUT                = 0x20D007B80AB8D37FULL; // () -> b
+inline constexpr uint64_t IS_SCREEN_FADING_IN                = 0x005D10DBF313339CULL; // () -> b
+inline constexpr uint64_t IS_SCREEN_FADING_OUT               = 0x184772FFFD0C6410ULL; // () -> b
+inline constexpr uint64_t ANIMPOSTFX_STOP_ALL                = 0xB39B02DE99A9F5F2ULL; // () -> void
+inline constexpr uint64_t CLEAR_TIMECYCLE_MODIFIER           = 0x29CB6E04F1C0B50DULL; // () -> void
 inline constexpr uint64_t STOP_SCRIPTED_CONVERSATION         = 0xACBAA14528621104ULL; // (b, b) -> void
 inline constexpr uint64_t SET_PLAYER_MOBILE_PHONE_MODE       = 0xFB2F78A04FC0C8EEULL; // (i32) -> void
 inline constexpr uint64_t IS_CUTSCENE_PLAYING                = 0x5729033625EDA6F2ULL; // () -> b
@@ -320,12 +327,18 @@ inline constexpr uint64_t SETUP_SCRIPT_THREAD_PAUSED         = 0x16D61BD21189FA2
 inline constexpr uint64_t REQUEST_THREAD_EXIT                = 0xA8529B93821B9BCEULL; // (i32) -> void
 inline constexpr uint32_t HASH_STORY_PROGRAM                 = 0x17CA1D94u;           // story_flow.cpp story_program
 
-// Verified GTA VI 1.0.2.1 RVAs (VISE v1.1.0 core_dll.cpp & player-swap-and-mods-1.0.2.1.md)
+// Verified GTA VI 1.0.2.1 RVAs (VISE v1.1.0 core_dll.cpp, cam-hud-streaming-1.0.2.1.md & player-swap-and-mods-1.0.2.1.md)
 inline constexpr uint64_t RVA_PLM_QUEUE_SAVEGAME_OP          = 0x03E8EB30ULL;
 inline constexpr uint64_t RVA_REQUEST_SCRIPT_SAVE            = 0x04461180ULL;
 inline constexpr uint64_t RVA_AUTOSAVE_JOB_CHECK             = 0x028BB4ECULL;
 inline constexpr uint64_t RVA_AUTOSAVE_JOB_SLOT              = 0x078B2680ULL;
 inline constexpr uint64_t RVA_PLAYER_SWITCH_IN_PROGRESS      = 0x0A9515A0ULL;
+inline constexpr uint64_t RVA_INITIATE_SCREEN_FADE_OUT_STUB  = 0x03CD38F0ULL;
+inline constexpr uint64_t RVA_INITIATE_SCREEN_FADE_MGR_REF   = 0x03CE1605ULL;
+inline constexpr uint64_t RVA_ENGINE_FADE_TOGGLE             = 0x05BBEF50ULL;
+inline constexpr uint64_t RVA_FADE_MGR_PTR                   = 0x0A9EC928ULL;
+inline constexpr uint64_t RVA_FADE_MGR_CLEAR_CATEGORY        = 0x02B1D110ULL;
+inline constexpr uint64_t RVA_SCREEN_FADE_DIRECT_FLAG        = 0x098C13C4ULL;
 
 // Verified Chapter 1 Starting House: Jason's Keys House (world_poi_catalog.hpp 0x4FDF20E8)
 inline constexpr float kChapter1HouseJasonX      = -2350.00f;

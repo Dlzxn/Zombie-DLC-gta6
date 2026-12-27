@@ -107,8 +107,11 @@ bool is_known_mission_script_hash(uint32_t h) {
 // Global armed flag checked by ABI 1.6 detour hooks on GTA VI 1.0.2.1 save routines.
 // When false (normal campaign), detours pass straight through to original() untouched.
 std::atomic<bool> g_save_guard_armed{false};
+std::atomic<bool> g_fade_guard_armed{false};
 std::atomic<uint64_t> g_blocked_plm_saves{0};
 std::atomic<uint64_t> g_blocked_script_saves{0};
+std::atomic<uint64_t> g_blocked_script_fades{0};
+std::atomic<uint64_t> g_blocked_engine_fades{0};
 std::atomic<uint64_t> g_early_image_base{0};
 std::atomic<uint64_t> g_early_timestamp_ms{0};
 
@@ -122,8 +125,13 @@ struct Gta6NativeCallCtx {
 };
 
 using NativeHandlerFn = void (*)(Gta6NativeCallCtx*);
+using EngineFadeToggleFn = void (*)(void* mgr, uint8_t enable);
+using FadeMgrClearCategoryFn = void (*)(void* mgr, int32_t category);
+
 NativeHandlerFn g_orig_plm_save = nullptr;
 NativeHandlerFn g_orig_script_save = nullptr;
+NativeHandlerFn g_orig_initiate_fade_out = nullptr;
+EngineFadeToggleFn g_orig_engine_fade_toggle = nullptr;
 
 void detour_plm_queue_savegame_op(Gta6NativeCallCtx* ctx) {
     if (g_save_guard_armed.load(std::memory_order_acquire)) {
@@ -148,6 +156,26 @@ void detour_request_script_save(Gta6NativeCallCtx* ctx) {
     }
     if (g_orig_script_save) {
         g_orig_script_save(ctx);
+    }
+}
+
+void detour_initiate_screen_fade_out(Gta6NativeCallCtx* ctx) {
+    if (g_fade_guard_armed.load(std::memory_order_acquire)) {
+        g_blocked_script_fades.fetch_add(1, std::memory_order_relaxed);
+        return; // suppress boot/prologue black fade-out in isolated ZombieMode launch
+    }
+    if (g_orig_initiate_fade_out) {
+        g_orig_initiate_fade_out(ctx);
+    }
+}
+
+void detour_engine_fade_toggle(void* mgr, uint8_t enable) {
+    if (enable != 0 && g_fade_guard_armed.load(std::memory_order_acquire)) {
+        g_blocked_engine_fades.fetch_add(1, std::memory_order_relaxed);
+        return; // block engine boot blackout request (0x28DC4BEA), allow enable==0 revoke
+    }
+    if (g_orig_engine_fade_toggle) {
+        g_orig_engine_fade_toggle(mgr, enable);
     }
 }
 
@@ -285,6 +313,37 @@ uint8_t read_u8_safe(uint64_t addr, bool* ok_out) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (ok_out) *ok_out = false;
         return 0;
+    }
+}
+
+void* read_ptr_safe(uint64_t addr, bool* ok_out) {
+    __try {
+        void* p = *reinterpret_cast<void* const volatile*>(addr);
+        if (ok_out) *ok_out = true;
+        return p;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (ok_out) *ok_out = false;
+        return nullptr;
+    }
+}
+
+int32_t read_i32_safe(uint64_t addr, bool* ok_out) {
+    __try {
+        const int32_t v = *reinterpret_cast<const volatile int32_t*>(addr);
+        if (ok_out) *ok_out = true;
+        return v;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (ok_out) *ok_out = false;
+        return -1;
+    }
+}
+
+bool call_clear_fade_category_safe(uint64_t fn_addr, void* mgr, int32_t category) {
+    __try {
+        reinterpret_cast<FadeMgrClearCategoryFn>(fn_addr)(mgr, category);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
 }
 
@@ -813,6 +872,8 @@ void ViseGameAdapter::suppress_story_threads() {
 
     int suppressed_story = 0;
     int exited_missions = 0;
+    std::ostringstream seen_hashes;
+    const bool log_initial = (dedicated_zombie_launch_ && !initial_scripts_logged_);
     for (int guard = 0; guard < 256; ++guard) {
         vise_native_ctx_v1 nxt{};
         if (!invoke_native_checked(vise_natives_1021::SCRIPT_THREAD_ITERATOR_NEXT, nxt) || nxt.return_count < 1) {
@@ -829,6 +890,9 @@ void ViseGameAdapter::suppress_story_threads() {
             continue;
         }
         const uint32_t shash = static_cast<uint32_t>(nh.returns[0] & 0xFFFFFFFFULL);
+        if (log_initial) {
+            seen_hashes << " 0x" << std::hex << shash << std::dec;
+        }
 
         if (shash == vise_natives_1021::HASH_STORY_PROGRAM) {
             if (std::find(paused_story_threads_.begin(), paused_story_threads_.end(), tid) == paused_story_threads_.end()) {
@@ -841,18 +905,18 @@ void ViseGameAdapter::suppress_story_threads() {
                 ++suppressed_story;
             }
         } else if (is_known_mission_script_hash(shash)) {
-            vise_native_ctx_v1 p{};
-            p.arg_count = 2;
-            p.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(tid));
-            p.args[1] = 1;
-            invoke_native_checked(vise_natives_1021::SETUP_SCRIPT_THREAD_PAUSED, p);
-
+            // Request clean exit WITHOUT pausing first so the thread releases its script resources (fades/cams)
             vise_native_ctx_v1 ex{};
             ex.arg_count = 1;
             ex.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(tid));
             invoke_native_checked(vise_natives_1021::REQUEST_THREAD_EXIT, ex);
             ++exited_missions;
         }
+    }
+
+    if (log_initial) {
+        initial_scripts_logged_ = true;
+        write_adapter_log("RunningScripts on isolated boot:" + seen_hashes.str());
     }
 
     if ((suppressed_story > 0 || exited_missions > 0) && !story_threads_logged_) {
@@ -902,6 +966,7 @@ void ViseGameAdapter::try_dispatch_launcher_boot_action() {
         vise_native_ctx_v1 sls{};
         invoke_native_checked(vise_natives_1021::SHUTDOWN_LOADING_SCREEN, sls);
     }
+    clear_all_screen_fades("boot_dispatch");
 
     boot_action_dispatched_ = true;
     fsm_->sync_runtime_state();
@@ -962,7 +1027,7 @@ void ViseGameAdapter::cleanup_active_load_resources() {
         pinned_interior_id_ = 0;
     }
 
-    // Ensure gameplay camera, player control, and screen fade are restored
+    // Ensure gameplay camera, player control, post-FX, and screen fade are restored
     vise_native_ctx_v1 cam{};
     cam.arg_count = 6;
     cam.args[0] = 0;
@@ -973,12 +1038,23 @@ void ViseGameAdapter::cleanup_active_load_resources() {
     cam.args[5] = 0;
     invoke_native_checked(vise_natives_1021::RENDER_SCRIPT_CAMS, cam);
 
+    vise_native_ctx_v1 pfx{};
+    invoke_native_checked(vise_natives_1021::ANIMPOSTFX_STOP_ALL, pfx);
+    vise_native_ctx_v1 tc{};
+    invoke_native_checked(vise_natives_1021::CLEAR_TIMECYCLE_MODIFIER, tc);
+    vise_native_ctx_v1 gcr{};
+    invoke_native_checked(vise_natives_1021::TRIGGER_GAMEPLAY_CAM_RESET, gcr);
+
     vise_native_ctx_v1 ctrl{};
     ctrl.arg_count = 3;
     ctrl.args[0] = 0;
     ctrl.args[1] = 1;
     ctrl.args[2] = 0;
     invoke_native_checked(vise_natives_1021::SET_PLAYER_CONTROL, ctrl);
+
+    if (dedicated_zombie_launch_) {
+        clear_all_screen_fades("cleanup_load");
+    }
 }
 
 void ViseGameAdapter::request_clean_process_exit() const {
@@ -1039,6 +1115,121 @@ void ViseGameAdapter::install_save_guard_hooks() {
         "SaveGuardExtension: plm_hook=" + std::to_string(static_cast<int>(s1)) +
         " script_save_hook=" + std::to_string(static_cast<int>(s2)) +
         " active=" + (save_hooks_installed_ ? "YES" : "NO"));
+}
+
+void ViseGameAdapter::install_fade_guard_hooks() {
+    if (!host_ || !build_1021_matched_ || image_base_ == 0 || !dedicated_zombie_launch_) {
+        return;
+    }
+
+    // Verify exact 1.0.2.1 bytes of FadeRequestMgr::ClearCategory (0x02B1D110) and g_fadeRequestMgr ref (0x03CE1605)
+    static constexpr std::array<uint8_t, 16> kClearCategoryPrologue{
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48};
+    static constexpr std::array<uint8_t, 7> kFadeMgrMovRef{
+        0x48, 0x8B, 0x3D, 0x1C, 0xB3, 0xD0, 0x06};
+
+    const bool clear_ok = bytes_equal_safe(
+        image_base_ + vise_natives_1021::RVA_FADE_MGR_CLEAR_CATEGORY,
+        kClearCategoryPrologue.data(),
+        kClearCategoryPrologue.size());
+    const bool mgr_ok = bytes_equal_safe(
+        image_base_ + vise_natives_1021::RVA_INITIATE_SCREEN_FADE_MGR_REF,
+        kFadeMgrMovRef.data(),
+        kFadeMgrMovRef.size());
+    fade_clear_bytes_verified_ = (clear_ok && mgr_ok);
+
+    vise_status_t sf_status = VISE_ERR_NOT_SUPPORTED;
+    vise_status_t ef_status = VISE_ERR_NOT_SUPPORTED;
+    if (host_->register_hook) {
+        static constexpr std::array<uint8_t, 13> kInitFadeStubPrologue{
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE};
+        vise_hook_desc_v1 sf_desc{};
+        sf_desc.size = sizeof(sf_desc);
+        sf_desc.target_rva = vise_natives_1021::RVA_INITIATE_SCREEN_FADE_OUT_STUB;
+        sf_desc.detour = reinterpret_cast<void*>(&detour_initiate_screen_fade_out);
+        sf_desc.original = reinterpret_cast<void**>(&g_orig_initiate_fade_out);
+        sf_desc.expected = kInitFadeStubPrologue.data();
+        sf_desc.expected_len = static_cast<uint32_t>(kInitFadeStubPrologue.size());
+        sf_status = host_->register_hook(host_->ctx, &sf_desc, &hook_script_fade_out_);
+
+        static constexpr std::array<uint8_t, 12> kEngineFadePrologue{
+            0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x84, 0xD2};
+        vise_hook_desc_v1 ef_desc{};
+        ef_desc.size = sizeof(ef_desc);
+        ef_desc.target_rva = vise_natives_1021::RVA_ENGINE_FADE_TOGGLE;
+        ef_desc.detour = reinterpret_cast<void*>(&detour_engine_fade_toggle);
+        ef_desc.original = reinterpret_cast<void**>(&g_orig_engine_fade_toggle);
+        ef_desc.expected = kEngineFadePrologue.data();
+        ef_desc.expected_len = static_cast<uint32_t>(kEngineFadePrologue.size());
+        ef_status = host_->register_hook(host_->ctx, &ef_desc, &hook_engine_fade_toggle_);
+    }
+
+    g_fade_guard_armed.store(true, std::memory_order_release);
+    write_adapter_log(
+        "FadeGuardExtension: clear_verified=" + std::string(fade_clear_bytes_verified_ ? "YES" : "NO") +
+        " script_fade_hook=" + std::to_string(static_cast<int>(sf_status)) +
+        " engine_fade_hook=" + std::to_string(static_cast<int>(ef_status)));
+}
+
+int32_t ViseGameAdapter::read_fade_mgr_category3_count() const {
+    if (!fade_clear_bytes_verified_ || image_base_ == 0) return -1;
+    bool ok = false;
+    void* mgr = read_ptr_safe(image_base_ + vise_natives_1021::RVA_FADE_MGR_PTR, &ok);
+    if (!ok || !mgr) return -1;
+    // Category 3 slot is at offset 3 * 16 = 0x30, count u32 is at +0x04 -> offset 0x34
+    return read_i32_safe(reinterpret_cast<uint64_t>(mgr) + 0x34ULL, &ok);
+}
+
+bool ViseGameAdapter::clear_all_screen_fades(const char* reason) {
+    if (!fade_clear_bytes_verified_ || image_base_ == 0) return false;
+    bool ok = false;
+    void* mgr = read_ptr_safe(image_base_ + vise_natives_1021::RVA_FADE_MGR_PTR, &ok);
+    if (!ok || !mgr) return false;
+
+    const int32_t before = read_fade_mgr_category3_count();
+    const bool called = call_clear_fade_category_safe(
+        image_base_ + vise_natives_1021::RVA_FADE_MGR_CLEAR_CATEGORY, mgr, 3);
+    const int32_t after = read_fade_mgr_category3_count();
+    last_fade_clear_ms_ = GetTickCount64();
+    if (before > 0 || !called) {
+        write_adapter_log(
+            std::string("ClearScreenFades(") + (reason ? reason : "?") + "): ok=" + (called ? "1" : "0") +
+            " cat3_before=" + std::to_string(before) + " cat3_after=" + std::to_string(after));
+    }
+    return called;
+}
+
+void ViseGameAdapter::log_visual_diagnostics(const char* tag) const {
+    auto query_bool = [&](uint64_t h) -> int {
+        vise_native_ctx_v1 c{};
+        if (!invoke_native_checked(h, c) || c.return_count < 1) return -1;
+        return c.returns[0] != 0 ? 1 : 0;
+    };
+    auto query_ctrl = [&]() -> int {
+        vise_native_ctx_v1 c{};
+        c.arg_count = 1;
+        c.args[0] = 0;
+        if (!invoke_native_checked(vise_natives_1021::IS_PLAYER_CONTROL_ON, c) || c.return_count < 1) return -1;
+        return c.returns[0] != 0 ? 1 : 0;
+    };
+    bool ok_flag = false;
+    const int direct_flag = (image_base_ != 0)
+                                ? static_cast<int>(read_u8_safe(image_base_ + vise_natives_1021::RVA_SCREEN_FADE_DIRECT_FLAG, &ok_flag))
+                                : -1;
+    write_adapter_log(
+        std::string("VisualDiag[") + (tag ? tag : "?") + "]: faded_out=" +
+        std::to_string(query_bool(vise_natives_1021::IS_SCREEN_FADED_OUT)) +
+        " faded_in=" + std::to_string(query_bool(vise_natives_1021::IS_SCREEN_FADED_IN)) +
+        " fading_out=" + std::to_string(query_bool(vise_natives_1021::IS_SCREEN_FADING_OUT)) +
+        " fading_in=" + std::to_string(query_bool(vise_natives_1021::IS_SCREEN_FADING_IN)) +
+        " direct_fade_flag=" + std::to_string(ok_flag ? direct_flag : -1) +
+        " fade_cat3=" + std::to_string(read_fade_mgr_category3_count()) +
+        " loading=" + std::to_string(native_is_loading_screen_active() ? 1 : 0) +
+        " gameplay_cam=" + std::to_string(query_bool(vise_natives_1021::IS_GAMEPLAY_CAM_RENDERING)) +
+        " control=" + std::to_string(query_ctrl()) +
+        " cutscene=" + std::to_string(query_bool(vise_natives_1021::IS_CUTSCENE_PLAYING)) +
+        " blocked_fades=" + std::to_string(g_blocked_script_fades.load()) + "/" +
+        std::to_string(g_blocked_engine_fades.load()));
 }
 
 std::string ViseGameAdapter::discover_active_profile_id(std::vector<std::string>* all_found_out) const {
@@ -1168,6 +1359,7 @@ bool ViseGameAdapter::initialize() {
     }
 
     install_save_guard_hooks();
+    install_fade_guard_hooks();
 
     fsm_ = std::make_unique<ZombieMenuFsm>(*saves_, *this);
     if (dedicated_zombie_launch_ && save_hooks_installed_) {
@@ -1211,8 +1403,17 @@ void ViseGameAdapter::shutdown() {
     }
     restore_paused_story_threads();
     cleanup_active_load_resources();
+    g_fade_guard_armed.store(false, std::memory_order_release);
     g_save_guard_armed.store(false, std::memory_order_release);
     if (!host_) return;
+    if (hook_engine_fade_toggle_.id && host_->unregister_hook) {
+        host_->unregister_hook(host_->ctx, hook_engine_fade_toggle_);
+        hook_engine_fade_toggle_ = {};
+    }
+    if (hook_script_fade_out_.id && host_->unregister_hook) {
+        host_->unregister_hook(host_->ctx, hook_script_fade_out_);
+        hook_script_fade_out_ = {};
+    }
     if (pause_handle_.id && host_->unregister_pause_entry) {
         host_->unregister_pause_entry(host_->ctx, pause_handle_);
         pause_handle_ = {};
@@ -1999,13 +2200,18 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
                              col_ok.return_count >= 1 && col_ok.returns[0] != 0;
 
         if (alive_ok && near_target && (has_col || load_settle_sec_ >= 2.0)) {
+            if (dedicated_zombie_launch_) {
+                clear_all_screen_fades("world_ready");
+            }
             overlay_open_ = false;
             prev_player_dead_ = false;
             active_load_stage_ = LoadStage::Ready;
             active_load_detail_ = "Мир готов";
+            post_ready_diag_timer_sec_ = 2.0;
             write_adapter_log(
                 "World verified READY at (" + std::to_string(lx) + ", " + std::to_string(ly) + ", " +
                 std::to_string(lz) + ") col=" + (has_col ? "1" : "0"));
+            log_visual_diagnostics("ready");
         } else if (load_settle_sec_ >= 5.0) {
             active_load_stage_ = LoadStage::Failed;
             active_load_detail_ = "Не подтверждено размещение героя или коллизии после загрузки";
@@ -2024,6 +2230,21 @@ void ViseGameAdapter::monitor_in_world_events() {
 
     suppress_story_threads();
     suppress_campaign_tick();
+
+    // If any lingering boot/script fade reappeared while in ZombieMode world, clear it cleanly
+    if (dedicated_zombie_launch_) {
+        const uint64_t now_ms = GetTickCount64();
+        if (now_ms - last_fade_clear_ms_ >= 500u) {
+            vise_native_ctx_v1 fo{};
+            const bool faded_out = invoke_native_checked(vise_natives_1021::IS_SCREEN_FADED_OUT, fo) &&
+                                   fo.return_count >= 1 && fo.returns[0] != 0;
+            if (faded_out || read_fade_mgr_category3_count() > 0) {
+                clear_all_screen_fades("in_world_watchdog");
+                vise_native_ctx_v1 sls{};
+                invoke_native_checked(vise_natives_1021::SHUTDOWN_LOADING_SCREEN, sls);
+            }
+        }
+    }
 
     const EntityGuid ped = native_player_ped();
     const bool is_dead = native_does_entity_exist(ped) && native_is_entity_dead(ped);
@@ -2077,6 +2298,14 @@ void ViseGameAdapter::on_tick(double dt_seconds) {
     process_ui_inputs();
     advance_world_load(dt_seconds);
     monitor_in_world_events();
+
+    if (post_ready_diag_timer_sec_ > 0.0) {
+        post_ready_diag_timer_sec_ -= dt_seconds;
+        if (post_ready_diag_timer_sec_ <= 0.0) {
+            post_ready_diag_timer_sec_ = -1.0;
+            log_visual_diagnostics("ready+2s");
+        }
+    }
 
     status_sync_accum_sec_ += dt_seconds;
     if (fsm_) {
