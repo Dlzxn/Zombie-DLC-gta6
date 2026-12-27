@@ -52,6 +52,18 @@ struct HudRenderSnapshot {
     int pool_ped_count = 0;
     int nearby_living_npcs = 0;
     int pending_spawns = 0;
+
+    // 3D->2D projected overhead status tags for nearby zombies & turning NPCs
+    struct WorldMarker {
+        float sx = 0.0f; // normalized 0..1
+        float sy = 0.0f; // normalized 0..1
+        bool is_turning = false;
+        ZombieTier tier = ZombieTier::Walker;
+        float progress = 0.0f; // bluing_progress 0..1 when turning
+        int remaining_sec = 0;
+        float dist_m = 0.0f;
+    };
+    std::vector<WorldMarker> zombie_markers;
 };
 
 class ViseGameAdapter final : public IGameAdapter {
@@ -267,6 +279,7 @@ private:
     void execute_test_panel_action(int index);
     bool queue_spawn_test_zombie(ZombieTier tier, float dist_m, bool infect_demo, double infect_dur_sec);
     void poll_pending_zombie_spawns(double dt_seconds, const EntityGuid& active_ped, HeroId active_hero);
+    void collect_zombie_screen_markers(std::vector<HudRenderSnapshot::WorldMarker>& out_markers) const;
     void configure_ped_as_zombie(EntityGuid ped, ZombieTier tier);
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);
     void trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms);

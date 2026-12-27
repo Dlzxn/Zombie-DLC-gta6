@@ -3364,6 +3364,7 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.pool_ped_count = last_pool_ped_count_;
     s.nearby_living_npcs = last_nearby_living_npcs_;
     s.pending_spawns = static_cast<int>(pending_zombie_spawns_.size());
+    collect_zombie_screen_markers(s.zombie_markers);
 
     if (diagnostic_open_ && natives_capable_) {
         const EntityGuid ped = native_player_ped();
@@ -3447,8 +3448,47 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                  VISE_TEXT_WEIGHT_REGULAR, 0.80f, 0.82f, 0.88f, 0.95f);
     }
 
-    // 1b. Live v0.1.0 Zombie Survival HUD (green bite meter + medkit/noise pill + bite flash)
+    // 1b. Live v0.1.0 Zombie Survival HUD (3D overhead markers + green bite meter + medkit/noise pill + bite flash)
     if (snap.state == MenuState::InWorld && !snap.overlay_visible && snap.curtain_alpha <= 0.10f) {
+        // 3D->2D overhead status badges above nearby zombies & turning NPCs
+        for (const auto& m : snap.zombie_markers) {
+            const float mx = m.sx * vw;
+            const float my = m.sy * vh;
+            if (m.is_turning) {
+                const float mw = 148.0f * sc;
+                const float mh = 34.0f * sc;
+                const float bx = mx - mw * 0.5f;
+                const float by = my - mh;
+                // Background shifts progressively deeper cyan-blue as bluing_progress climbs 0 -> 1
+                const float p = std::clamp(m.progress, 0.0f, 1.0f);
+                draw->draw_rect(draw->ctx, bx, by, mw, mh, 0.05f, 0.10f + 0.12f * p, 0.22f + 0.30f * p, 0.86f, 4.0f * sc);
+                char txt[48]{};
+                std::snprintf(txt, sizeof(txt), "ЗАРАЖЁН • %dс", m.remaining_sec);
+                draw_str(mx, by + 4.0f * sc, txt, 13.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         0.55f, 0.86f, 1.0f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+                draw->draw_rect(draw->ctx, bx + 8.0f * sc, by + 23.0f * sc, mw - 16.0f * sc, 5.0f * sc,
+                                0.08f, 0.12f, 0.20f, 0.90f, 2.0f * sc);
+                draw->draw_rect(draw->ctx, bx + 8.0f * sc, by + 23.0f * sc, (mw - 16.0f * sc) * p, 5.0f * sc,
+                                0.25f, 0.72f, 1.0f, 0.98f, 2.0f * sc);
+            } else {
+                const char* lbl = (m.tier == ZombieTier::Brute)  ? "ЗОМБИ • ТЯЖЁЛЫЙ"
+                                : (m.tier == ZombieTier::Runner) ? "ЗОМБИ • БЕГУН"
+                                                                 : "ЗОМБИ";
+                const float mw = (m.tier == ZombieTier::Walker ? 86.0f : 146.0f) * sc;
+                const float mh = 22.0f * sc;
+                const float bx = mx - mw * 0.5f;
+                const float by = my - mh;
+                const float r = (m.tier == ZombieTier::Brute) ? 0.85f : (m.tier == ZombieTier::Runner ? 0.78f : 0.22f);
+                const float g = (m.tier == ZombieTier::Brute) ? 0.22f : (m.tier == ZombieTier::Runner ? 0.94f : 0.82f);
+                const float b = (m.tier == ZombieTier::Brute) ? 0.36f : (m.tier == ZombieTier::Runner ? 0.24f : 0.32f);
+                draw->draw_rect(draw->ctx, bx, by, mw, mh, 0.06f, 0.08f, 0.08f, 0.82f, 4.0f * sc);
+                if (draw->draw_rect_outline) {
+                    draw->draw_rect_outline(draw->ctx, bx, by, mw, mh, r, g, b, 0.92f, 4.0f * sc, 1.2f * sc);
+                }
+                draw_str(mx, by + 3.0f * sc, lbl, 12.5f * sc, VISE_TEXT_WEIGHT_BOLD, r, g, b, 1.0f, VISE_TEXT_ALIGN_CENTER);
+            }
+        }
+
         // Brief bite screen-edge warning vignette when bitten
         if (snap.bite_flash_alpha > 0.01f) {
             const float a = snap.bite_flash_alpha * 0.28f;

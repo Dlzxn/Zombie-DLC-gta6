@@ -505,13 +505,14 @@ void ZombieOutbreakEngine::tick(
 
                 if (best_dist <= spec.bite_range_m) {
                     rec.ai_state = ZombieAiState::AttackBite;
-                    if (rec.bite_cooldown_sec <= 0.0 && !best_target->in_vehicle) {
+                    // IMPORTANT: Hero bites MUST come from real melee hit contact (register_zombie_bite_on_hero via
+                    // ENTITY::GET_LAST_ENTITY_TO_DAMAGE_ENTITY), NEVER from proximity alone!
+                    // For zombie -> NPC, real hit attribution is preferred; close-range fallback (<1.35m) covers
+                    // off-screen melee scuffles when both peds are engaged.
+                    if (!best_target->is_hero && best_dist <= 1.35f &&
+                        rec.bite_cooldown_sec <= 0.0 && !best_target->in_vehicle) {
                         rec.bite_cooldown_sec = spec.bite_cooldown_sec;
-                        if (best_target->is_hero) {
-                            apply_bite_to_hero(best_target->hero_id, rec.tier, out_cmds);
-                        } else {
-                            infect_npc(best_target->entity_id, best_target->pos, out_cmds);
-                        }
+                        infect_npc(best_target->entity_id, best_target->pos, out_cmds);
                     }
                     ZombieCommand combat{};
                     combat.kind = ZombieCommandKind::OrderCombatEntity;
