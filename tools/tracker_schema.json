@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "status_labels": [
+    { "name": "backlog", "color": "D4C5F9", "description": "Требования ещё обсуждаются" },
+    { "name": "ready", "color": "0E8A16", "description": "Критерии ясны, зависимости приняты, задача свободна" },
+    { "name": "in-progress", "color": "1D76DB", "description": "Исполнитель получил исключительное право на работу" },
+    { "name": "review", "color": "FBCA04", "description": "PR готов, приложены результаты проверок" },
+    { "name": "blocked", "color": "B60205", "description": "Есть конкретное препятствие с владельцем блокировки" },
+    { "name": "integrated", "color": "5319E7", "description": "Вошло в develop, проверки прошли" },
+    { "name": "released", "color": "006B75", "description": "Вошло в подтверждённую версию" }
+  ],
+  "auxiliary_labels": [
+    { "name": "P0", "color": "B60205", "description": "Блокирует выпуск версии" },
+    { "name": "P1", "color": "D93F0B", "description": "Входит в план версии" },
+    { "name": "P2", "color": "C5DEF5", "description": "Можно перенести в следующую версию" },
+    { "name": "needs-playtest", "color": "F9D0C4", "description": "Требуется ручная игровая приёмка владельцем" },
+    { "name": "summary", "color": "0052CC", "description": "Закреплённая сводная карточка (исключена из статистики)" },
+    { "name": "test", "color": "EDEDED", "description": "Учебная/тестовая карточка (исключена из статистики)" },
+    { "name": "infra", "color": "BFDADC", "description": "Инфраструктура разработки и CI" },
+    { "name": "scope:ci", "color": "E99695", "description": "Общая область: GitHub Actions / CI" },
+    { "name": "scope:tools", "color": "E99695", "description": "Общая область: служебный CLI и скрипты" },
+    { "name": "scope:contracts", "color": "E99695", "description": "Общая область: схемы, контракты, шаблоны" },
+    { "name": "scope:build", "color": "E99695", "description": "Общая область: сборка и упаковка" },
+    { "name": "scope:deps", "color": "E99695", "description": "Общая область: зависимости" }
+  ],
+  "shared_scopes": ["ci", "tools", "contracts", "build", "deps"],
+  "milestones": [
+    {
+      "title": "v0.0.1",
+      "description": "Этап 0: Инфраструктура разработки, трекер, синхронизация агентов, CI и репетиция выпуска"
+    },
+    {
+      "title": "v0.1.0",
+      "description": "Этап 1: Базовые технические проверки и первые игровые модули (по GTA-VI-Zombie-Mod-Spec-v0.1.md)"
+    },
+    {
+      "title": "test-sandbox",
+      "description": "Изолированный учебный milestone для проверки рабочих процессов (исключён из статистики релизов)"
+    }
+  ],
+  "summary_issue": {
+    "marker": "<!-- summary-issue -->",
+    "title": "[SUMMARY] Статус проекта и версий Zombie-DLC-gta6",
+    "labels": ["summary"]
+  },
+  "seed_issues": [
+    {
+      "task_id": "INF-01",
+      "title": "[INF-01] Диагностика, запуск из чистой копии, правила для агентов",
+      "milestone": "v0.0.1",
+      "priority": "P0",
+      "status": "review",
+      "labels": ["infra", "P0", "scope:tools", "scope:contracts"],
+      "dependencies": [],
+      "scopes": ["tools", "contracts"],
+      "goal": "Подготовить диагностику окружения (doctor/bootstrap), гигиену репозитория (.gitignore, .gitattributes, pyproject.toml), единый регламент AGENTS.md и указатель GEMINI.md (ТЗ §2, §3, §10).",
+      "acceptance": "1. `python tools/project.py doctor` показывает установленные инструменты и отсутствующие права. 2. Повторный `bootstrap` не портит и не дублирует файлы. 3. Игровые файлы, сохранения и секреты исключены из Git."
+    },
+    {
+      "task_id": "INF-02",
+      "title": "[INF-02] Трекер, метки, версии, шаблоны Issue и PR",
+      "milestone": "v0.0.1",
+      "priority": "P0",
+      "status": "review",
+      "labels": ["infra", "P0", "scope:contracts"],
+      "dependencies": ["INF-01"],
+      "scopes": ["contracts"],
+      "goal": "Настроить единую схему трекера (метки статусов/приоритетов/областей, milestones, шаблоны Issue и PR, идемпотентный sync) (ТЗ §3, §4).",
+      "acceptance": "1. Повторный `tracker-sync` не дублирует карточки и сохраняет существующие записи. 2. Шаблон Issue содержит все 7 обязательных полей; шаблон PR использует `Refs #N`."
+    },
+    {
+      "task_id": "INF-03",
+      "title": "[INF-03] Взятие задачи, отдельные рабочие каталоги, передача",
+      "milestone": "v0.0.1",
+      "priority": "P0",
+      "status": "review",
+      "labels": ["infra", "P0", "scope:tools"],
+      "dependencies": ["INF-02"],
+      "scopes": ["tools"],
+      "goal": "Реализовать атомарный захват задач через ветку coordination, отдельные worktree, продление lease, handoff/resume, block и reconcile (ТЗ §3, §5, §6).",
+      "acceptance": "1. В двухпроцессной гонке выигрывает строго один процесс. 2. Пересекающиеся области отклоняются до правки. 3. Устаревший lease_id не может обновить задачу или пройти integrate. 4. Reconcile восстанавливает состояние после сбоя связи без потери веток."
+    },
+    {
+      "task_id": "INF-04",
+      "title": "[INF-04] Сводка и история прогресса",
+      "milestone": "v0.0.1",
+      "priority": "P0",
+      "status": "review",
+      "labels": ["infra", "P0", "scope:tools"],
+      "dependencies": ["INF-03"],
+      "scopes": ["tools"],
+      "goal": "Реализовать детерминированную генерацию и обновление закреплённой сводной Issue без дублирования и потока комментариев (ТЗ §3, §6).",
+      "acceptance": "1. Числа сводки совпадают с трекером после закрытия и повторного открытия задач. 2. Карточки `summary` и `test` исключены из статистики. 3. Интегрированные и выпущенные задачи показаны раздельно."
+    },
+    {
+      "task_id": "INF-05",
+      "title": "[INF-05] CI для веток и PR",
+      "milestone": "v0.0.1",
+      "priority": "P0",
+      "status": "review",
+      "labels": ["infra", "P0", "scope:ci"],
+      "dependencies": ["INF-01"],
+      "scopes": ["ci"],
+      "goal": "Настроить GitHub Actions CI на Windows и Linux с минимальными правами, SHA-пинами, отменой устаревших прогонов PR и артефактами проверок (ТЗ §3, §8).",
+      "acceptance": "1. Ошибочный тест блокирует слияние через `integrate`; устаревшая зелёная проверка после смены базы отклоняется; исправленный PR проходит. 2. Ветка `coordination` не запускает CI."
+    },
+    {
+      "task_id": "INF-06",
+      "title": "[INF-06] Репетиция выпуска, проверка отката и итоговый отчёт",
+      "milestone": "v0.0.1",
+      "priority": "P0",
+      "status": "review",
+      "labels": ["infra", "P0", "scope:tools", "scope:build"],
+      "dependencies": ["INF-04", "INF-05"],
+      "scopes": ["tools", "build"],
+      "goal": "Реализовать команды integrate, release (--dry-run и rehearsal), rollback, провести все 9 обязательных приёмочных испытаний и подготовить отчёт и черновики следующего этапа (ТЗ §3, §7, §9, §10).",
+      "acceptance": "1. Все 9 приёмочных испытаний пройдены и задокументированы с разделением локальных/имитационных и GitHub-проверок. 2. В реальном репозитории не создан тег и не опубликован релиз."
+    }
+  ]
+}

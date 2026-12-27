@@ -1,0 +1,14 @@
+[project]
+name = "zombie-dlc-gta6-infra"
+version = "0.0.1"
+description = "Development infrastructure and multi-agent coordination tooling for GTA VI Zombie Mod (Stage 0)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = []
+
+[tool.mod_infra]
+target_version = "v0.0.1"
+coordination_branch = "coordination"
+default_lease_minutes = 90
+max_concurrent_implementers = 2

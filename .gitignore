@@ -1,0 +1,58 @@
+# IDE and OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python & isolated environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local agent workspaces, quota logs, temporary outputs
+.worktrees/
+.local/
+local_quota/
+build/
+dist/
+tmp/
+*.tmp
+
+# Secrets, tokens, local environment configs
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*secret*
+*token*
+credentials.json
+
+# Logs and crash dumps
+*.log
+*.dmp
+logs/
+
+# Game files, launchers, saves, third-party assets (NEVER commit to Git/CI)
+Game/
+Larp/
+VODKA/
+saves/
+cache/
+*.rpf
+*.ttpf
+*.xvd
+*.exe
+*.dll
+*.asi
+*.dxil
+*.sav
+*.bak

@@ -1,0 +1,69 @@
+name: Stage 0 Infrastructure CI
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+      - 'release/**'
+  push:
+    branches:
+      - main
+      - develop
+      - 'release/**'
+  workflow_dispatch:
+
+# Cancel ONLY stale runs of the same PR; never cancel independent tasks or release/main pushes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Configure isolated CI git identity (local repo only)
+        shell: bash
+        run: |
+          git config --local user.name "ci-bot"
+          git config --local user.email "ci-bot@users.noreply.github.com"
+
+      - name: Run bootstrap twice (idempotency check)
+        shell: bash
+        run: |
+          python tools/project.py bootstrap
+          python tools/project.py bootstrap
+
+      - name: Run unified checks and automated acceptance tests
+        shell: bash
+        run: |
+          python tools/project.py check --report-dir build/ci-report
+
+      - name: Upload verification report artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stage0-verification-report-${{ matrix.os }}
+          path: build/ci-report
+          retention-days: 14
+          if-no-files-found: error

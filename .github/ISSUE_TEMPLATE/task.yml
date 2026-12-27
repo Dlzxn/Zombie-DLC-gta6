@@ -1,0 +1,88 @@
+name: Задача разработки
+description: Создать карточку задачи по стандарту Zombie-DLC-gta6 (один источник статуса)
+title: "[TASK-XX] Краткое название задачи"
+labels: ["backlog"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Заполните все обязательные поля. У задачи всегда ровно одна метка статуса (`backlog`, `ready`, `in-progress`, `review`, `blocked`, `integrated`, `released`).
+  - type: textarea
+    id: goal
+    attributes:
+      label: Цель
+      description: Одно проверяемое изменение и ссылка на пункт ТЗ / спецификации (например, R02 или INF-03)
+      placeholder: "Реализовать ... (ссылка: ТЗ §...)"
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Приоритет
+      description: P0 блокирует выпуск, P1 входит в план версии, P2 можно перенести
+      options:
+        - P0
+        - P1
+        - P2
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Целевая версия (Milestone)
+      description: Укажите целевой milestone (например, v0.0.1 или v0.1.0)
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Границы (Scopes и запреты)
+      description: Компоненты/области, за которые отвечает задача, и что менять запрещено
+      placeholder: |
+        Разрешено менять: tools/mod_infra/...
+        Запрещено менять: main, игровые механики, чужие модули
+    validations:
+      required: true
+  - type: input
+    id: dependencies
+    attributes:
+      label: Зависимости
+      description: Номера задач (#N), которые должны быть приняты (integrated/released) до старта, или «Нет»
+      placeholder: "Нет / Refs #1, #2"
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Приёмка
+      description: Конкретные автоматические проверки и ожидаемый результат; отдельно укажите ручную проверку в игре (если нужна — добавить метку needs-playtest)
+      placeholder: |
+        Автопроверки:
+        - `python tools/project.py check` — PASS
+        Ручная проверка в игре:
+        - Не требуется / Описать сценарий плейтеста
+    validations:
+      required: true
+  - type: textarea
+    id: assignee
+    attributes:
+      label: Исполнитель
+      description: Заполняется автоматически командой `claim` / `checkpoint` (ID сессии, lease_id, ветка, последний опубликованный SHA, ссылка на PR)
+      value: |
+        - Session ID: —
+        - Lease ID: —
+        - Branch: —
+        - Published SHA: —
+        - PR: —
+  - type: textarea
+    id: handoff
+    attributes:
+      label: Передача (Handoff)
+      description: Что сделано, какие проверки прошли, что сломано, следующий шаг и время обновления в UTC
+      value: |
+        - Updated (UTC): —
+        - Готово: —
+        - Проверки: —
+        - Осталось / Сломано: —
+        - Следующий шаг: —
