@@ -1,0 +1,109 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace zm {
+
+inline constexpr uint32_t kSaveFormatVersion = 1;
+inline constexpr int kMinSlot = 1;
+inline constexpr int kMaxSlot = 2;
+
+enum class HeroId {
+    Jason = 0,
+    Lucia = 1,
+};
+
+struct CharacterSnapshot {
+    float health = 100.0f;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    float heading = 0.0f;
+    bool in_interior = true;
+};
+
+struct WorldSaveData {
+    std::string world_id;
+    uint32_t format_version = kSaveFormatVersion;
+    std::string saved_at_utc;
+    int32_t game_time_minutes = 480; // 08:00 default
+    HeroId active_hero = HeroId::Jason;
+    CharacterSnapshot jason;
+    CharacterSnapshot lucia;
+    std::string district = "Key Lento";
+    bool saved_from_vehicle = false;
+};
+
+enum class SaveError {
+    Ok = 0,
+    InvalidProfileId,
+    InvalidSlot,
+    EmptySlot,
+    CorruptedPrimaryBackupAvailable,
+    BothCorrupted,
+    NewerFormatVersion,
+    IoFailure,
+    VerificationFailed,
+};
+
+struct SlotInspection {
+    int slot = 0;
+    SaveError status = SaveError::EmptySlot;
+    std::optional<WorldSaveData> summary;
+    bool has_backup = false;
+    std::string detail;
+};
+
+struct LoadResult {
+    SaveError status = SaveError::EmptySlot;
+    std::optional<WorldSaveData> data;
+    bool recovered_from_backup = false;
+    std::string detail;
+};
+
+class SaveEngine {
+public:
+    // base_dir is typically %LOCALAPPDATA%\ZombieMode\Saves
+    explicit SaveEngine(std::filesystem::path base_dir);
+
+    static bool is_valid_profile_id(const std::string& profile_id);
+    static bool is_valid_slot(int slot);
+    static std::string current_utc_iso();
+    static uint32_t compute_crc32(const std::string& bytes);
+
+    std::filesystem::path profile_dir(const std::string& profile_id) const;
+    std::filesystem::path slot_dir(const std::string& profile_id, int slot) const;
+
+    // Atomically write, flush, verify, rotate previous good backup, and update last_good_slot.
+    SaveError save_slot(const std::string& profile_id, int slot, const WorldSaveData& data, std::string* detail_out = nullptr) const;
+
+    // Inspect a single slot without mutating files.
+    SlotInspection inspect_slot(const std::string& profile_id, int slot) const;
+
+    // Inspect slots 1 and 2 for a specific profile only (never scans other profiles).
+    std::vector<SlotInspection> list_slots(const std::string& profile_id) const;
+
+    // Load a slot. If primary is corrupted and allow_backup_recovery is false, returns CorruptedPrimaryBackupAvailable.
+    LoadResult load_slot(const std::string& profile_id, int slot, bool allow_backup_recovery = false) const;
+
+    // Return last successfully saved slot (1 or 2) for THIS profile only, or nullopt if none valid.
+    std::optional<int> get_last_good_slot(const std::string& profile_id) const;
+
+    // Load the last good save for THIS profile only.
+    LoadResult load_continue(const std::string& profile_id, bool allow_backup_recovery = false) const;
+
+    static std::string serialize_record(const WorldSaveData& data);
+    static SaveError deserialize_record(const std::string& raw, WorldSaveData& out, std::string* detail_out = nullptr);
+
+private:
+    std::filesystem::path base_dir_;
+
+    SaveError write_file_flushed(const std::filesystem::path& path, const std::string& content) const;
+    SaveError update_last_good_slot(const std::string& profile_id, int slot) const;
+};
+
+} // namespace zm

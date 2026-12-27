@@ -1,0 +1,562 @@
+#include "zm_save_engine.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+
+namespace zm {
+
+namespace {
+
+std::string to_lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+std::string sanitize_single_line(std::string s) {
+    for (char& c : s) {
+        if (c == '\r' || c == '\n') {
+            c = ' ';
+        }
+    }
+    return s;
+}
+
+bool read_entire_file(const std::filesystem::path& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    if (in.bad()) {
+        return false;
+    }
+    out = ss.str();
+    return true;
+}
+
+bool atomic_replace_file(const std::filesystem::path& src_tmp, const std::filesystem::path& dst) {
+    return MoveFileExW(
+               src_tmp.c_str(),
+               dst.c_str(),
+               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+} // namespace
+
+SaveEngine::SaveEngine(std::filesystem::path base_dir)
+    : base_dir_(std::move(base_dir)) {}
+
+bool SaveEngine::is_valid_profile_id(const std::string& profile_id) {
+    if (profile_id.empty() || profile_id.size() > 64) {
+        return false;
+    }
+    const std::string low = to_lower_ascii(profile_id);
+    if (low == "default" || low == "unknown" || low == "shared" || low == "none" || low == "0000000000000000") {
+        return false;
+    }
+    if (profile_id.find("..") != std::string::npos) {
+        return false;
+    }
+    for (unsigned char c : profile_id) {
+        const bool ok = std::isalnum(c) || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SaveEngine::is_valid_slot(int slot) {
+    return slot >= kMinSlot && slot <= kMaxSlot;
+}
+
+std::string SaveEngine::current_utc_iso() {
+    std::time_t now = std::time(nullptr);
+    std::tm utc_tm{};
+    gmtime_s(&utc_tm, &now);
+    char buf[32]{};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+    return std::string(buf);
+}
+
+uint32_t SaveEngine::compute_crc32(const std::string& bytes) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (unsigned char b : bytes) {
+        crc ^= static_cast<uint32_t>(b);
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+std::filesystem::path SaveEngine::profile_dir(const std::string& profile_id) const {
+    return base_dir_ / profile_id;
+}
+
+std::filesystem::path SaveEngine::slot_dir(const std::string& profile_id, int slot) const {
+    return profile_dir(profile_id) / ("slot" + std::to_string(slot));
+}
+
+std::string SaveEngine::serialize_record(const WorldSaveData& data) {
+    std::ostringstream body;
+    body << std::fixed << std::setprecision(4);
+    body << "magic=ZMSV\n";
+    body << "format_version=" << data.format_version << "\n";
+    body << "world_id=" << sanitize_single_line(data.world_id) << "\n";
+    body << "saved_at_utc=" << sanitize_single_line(data.saved_at_utc.empty() ? current_utc_iso() : data.saved_at_utc) << "\n";
+    body << "game_time_minutes=" << data.game_time_minutes << "\n";
+    body << "active_hero=" << (data.active_hero == HeroId::Lucia ? "lucia" : "jason") << "\n";
+    body << "district=" << sanitize_single_line(data.district) << "\n";
+    body << "saved_from_vehicle=" << (data.saved_from_vehicle ? "1" : "0") << "\n";
+
+    body << "jason_health=" << data.jason.health << "\n";
+    body << "jason_x=" << data.jason.x << "\n";
+    body << "jason_y=" << data.jason.y << "\n";
+    body << "jason_z=" << data.jason.z << "\n";
+    body << "jason_heading=" << data.jason.heading << "\n";
+    body << "jason_in_interior=" << (data.jason.in_interior ? "1" : "0") << "\n";
+
+    body << "lucia_health=" << data.lucia.health << "\n";
+    body << "lucia_x=" << data.lucia.x << "\n";
+    body << "lucia_y=" << data.lucia.y << "\n";
+    body << "lucia_z=" << data.lucia.z << "\n";
+    body << "lucia_heading=" << data.lucia.heading << "\n";
+    body << "lucia_in_interior=" << (data.lucia.in_interior ? "1" : "0") << "\n";
+
+    const std::string payload = body.str();
+    const uint32_t crc = compute_crc32(payload);
+    char crc_buf[16]{};
+    std::snprintf(crc_buf, sizeof(crc_buf), "%08X", crc);
+    return payload + "crc32=" + std::string(crc_buf) + "\n";
+}
+
+SaveError SaveEngine::deserialize_record(const std::string& raw, WorldSaveData& out, std::string* detail_out) {
+    const std::string marker = "crc32=";
+    const size_t pos = raw.rfind(marker);
+    if (pos == std::string::npos) {
+        if (detail_out) *detail_out = "Missing CRC32 trailer";
+        return SaveError::VerificationFailed;
+    }
+
+    const std::string payload = raw.substr(0, pos);
+    std::string crc_hex = raw.substr(pos + marker.size());
+    while (!crc_hex.empty() && (crc_hex.back() == '\n' || crc_hex.back() == '\r' || crc_hex.back() == ' ')) {
+        crc_hex.pop_back();
+    }
+
+    char expected_buf[16]{};
+    std::snprintf(expected_buf, sizeof(expected_buf), "%08X", compute_crc32(payload));
+    if (crc_hex != expected_buf) {
+        if (detail_out) *detail_out = "CRC32 checksum mismatch";
+        return SaveError::VerificationFailed;
+    }
+
+    WorldSaveData parsed{};
+    bool saw_magic = false;
+    bool saw_version = false;
+    bool saw_world_id = false;
+
+    std::istringstream ss(payload);
+    std::string line;
+    try {
+        while (std::getline(ss, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) {
+                continue;
+            }
+            const std::string k = line.substr(0, eq);
+            const std::string v = line.substr(eq + 1);
+            if (k == "magic") {
+                if (v != "ZMSV") {
+                    if (detail_out) *detail_out = "Invalid save magic";
+                    return SaveError::VerificationFailed;
+                }
+                saw_magic = true;
+            } else if (k == "format_version") {
+                parsed.format_version = static_cast<uint32_t>(std::stoul(v));
+                saw_version = true;
+            } else if (k == "world_id") {
+                parsed.world_id = v;
+                saw_world_id = !v.empty();
+            } else if (k == "saved_at_utc") {
+                parsed.saved_at_utc = v;
+            } else if (k == "game_time_minutes") {
+                parsed.game_time_minutes = std::stoi(v);
+            } else if (k == "active_hero") {
+                parsed.active_hero = (v == "lucia") ? HeroId::Lucia : HeroId::Jason;
+            } else if (k == "district") {
+                parsed.district = v;
+            } else if (k == "saved_from_vehicle") {
+                parsed.saved_from_vehicle = (v == "1");
+            } else if (k == "jason_health") {
+                parsed.jason.health = std::stof(v);
+            } else if (k == "jason_x") {
+                parsed.jason.x = std::stod(v);
+            } else if (k == "jason_y") {
+                parsed.jason.y = std::stod(v);
+            } else if (k == "jason_z") {
+                parsed.jason.z = std::stod(v);
+            } else if (k == "jason_heading") {
+                parsed.jason.heading = std::stof(v);
+            } else if (k == "jason_in_interior") {
+                parsed.jason.in_interior = (v == "1");
+            } else if (k == "lucia_health") {
+                parsed.lucia.health = std::stof(v);
+            } else if (k == "lucia_x") {
+                parsed.lucia.x = std::stod(v);
+            } else if (k == "lucia_y") {
+                parsed.lucia.y = std::stod(v);
+            } else if (k == "lucia_z") {
+                parsed.lucia.z = std::stod(v);
+            } else if (k == "lucia_heading") {
+                parsed.lucia.heading = std::stof(v);
+            } else if (k == "lucia_in_interior") {
+                parsed.lucia.in_interior = (v == "1");
+            }
+        }
+    } catch (...) {
+        if (detail_out) *detail_out = "Malformed numeric field in save";
+        return SaveError::VerificationFailed;
+    }
+
+    if (!saw_magic || !saw_version || !saw_world_id) {
+        if (detail_out) *detail_out = "Missing required save header fields";
+        return SaveError::VerificationFailed;
+    }
+
+    if (parsed.format_version > kSaveFormatVersion) {
+        if (detail_out) {
+            *detail_out = "Save format version " + std::to_string(parsed.format_version) +
+                          " is newer than supported version " + std::to_string(kSaveFormatVersion);
+        }
+        return SaveError::NewerFormatVersion;
+    }
+
+    out = std::move(parsed);
+    return SaveError::Ok;
+}
+
+SaveError SaveEngine::write_file_flushed(const std::filesystem::path& path, const std::string& content) const {
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return SaveError::IoFailure;
+    }
+
+    DWORD written = 0;
+    const BOOL ok_write = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    const BOOL ok_flush = ok_write ? FlushFileBuffers(h) : FALSE;
+    CloseHandle(h);
+
+    if (!ok_write || !ok_flush || written != content.size()) {
+        return SaveError::IoFailure;
+    }
+    return SaveError::Ok;
+}
+
+SaveError SaveEngine::update_last_good_slot(const std::string& profile_id, int slot) const {
+    const auto pdir = profile_dir(profile_id);
+    std::error_code ec;
+    std::filesystem::create_directories(pdir, ec);
+    if (ec) {
+        return SaveError::IoFailure;
+    }
+
+    const std::string payload = "last_good_slot=" + std::to_string(slot) + "\nupdated_at_utc=" + current_utc_iso() + "\n";
+    char crc_buf[16]{};
+    std::snprintf(crc_buf, sizeof(crc_buf), "%08X", compute_crc32(payload));
+    const std::string full = payload + "crc32=" + std::string(crc_buf) + "\n";
+
+    const auto tmp = pdir / "profile_index.zmidx.tmp";
+    const auto dst = pdir / "profile_index.zmidx";
+    if (write_file_flushed(tmp, full) != SaveError::Ok) {
+        return SaveError::IoFailure;
+    }
+    if (!atomic_replace_file(tmp, dst)) {
+        return SaveError::IoFailure;
+    }
+    return SaveError::Ok;
+}
+
+SaveError SaveEngine::save_slot(const std::string& profile_id, int slot, const WorldSaveData& data, std::string* detail_out) const {
+    if (!is_valid_profile_id(profile_id)) {
+        if (detail_out) *detail_out = "Refusing save: profile ID is undefined or invalid";
+        return SaveError::InvalidProfileId;
+    }
+    if (!is_valid_slot(slot)) {
+        if (detail_out) *detail_out = "Invalid slot index (expected 1 or 2)";
+        return SaveError::InvalidSlot;
+    }
+    if (data.world_id.empty()) {
+        if (detail_out) *detail_out = "world_id must be non-empty";
+        return SaveError::VerificationFailed;
+    }
+    if (data.format_version > kSaveFormatVersion) {
+        if (detail_out) *detail_out = "Cannot write format version newer than engine";
+        return SaveError::NewerFormatVersion;
+    }
+
+    const auto sdir = slot_dir(profile_id, slot);
+    std::error_code ec;
+    std::filesystem::create_directories(sdir, ec);
+    if (ec) {
+        if (detail_out) *detail_out = "Failed to create slot directory";
+        return SaveError::IoFailure;
+    }
+
+    const auto primary = sdir / "world.zmsave";
+    const auto backup = sdir / "world.zmsave.bak";
+    const auto tmp = sdir / "world.zmsave.tmp";
+
+    // Guard: never overwrite a save written by a newer version!
+    std::string existing_raw;
+    bool existing_valid = false;
+    if (std::filesystem::exists(primary) && read_entire_file(primary, existing_raw)) {
+        WorldSaveData existing_parsed{};
+        std::string parse_detail;
+        const SaveError err = deserialize_record(existing_raw, existing_parsed, &parse_detail);
+        if (err == SaveError::NewerFormatVersion) {
+            if (detail_out) *detail_out = parse_detail;
+            return SaveError::NewerFormatVersion;
+        }
+        existing_valid = (err == SaveError::Ok);
+    }
+
+    // 1. Serialize & write to temp file with write-through flush
+    const std::string serialized = serialize_record(data);
+    if (write_file_flushed(tmp, serialized) != SaveError::Ok) {
+        if (detail_out) *detail_out = "Failed writing temporary save file";
+        return SaveError::IoFailure;
+    }
+
+    // 2. Re-read & verify temp file BEFORE touching primary or backup
+    std::string verify_raw;
+    WorldSaveData verify_parsed{};
+    if (!read_entire_file(tmp, verify_raw) || deserialize_record(verify_raw, verify_parsed, detail_out) != SaveError::Ok) {
+        std::filesystem::remove(tmp, ec);
+        return SaveError::VerificationFailed;
+    }
+
+    // 3. Preserve previous valid primary as backup before atomic replace
+    if (existing_valid) {
+        const auto bak_tmp = sdir / "world.zmsave.bak.tmp";
+        if (write_file_flushed(bak_tmp, existing_raw) != SaveError::Ok || !atomic_replace_file(bak_tmp, backup)) {
+            std::filesystem::remove(tmp, ec);
+            if (detail_out) *detail_out = "Failed preserving previous good backup";
+            return SaveError::IoFailure;
+        }
+    }
+
+    // 4. Atomic replacement of primary save
+    if (!atomic_replace_file(tmp, primary)) {
+        if (detail_out) *detail_out = "Atomic replace of primary save failed";
+        return SaveError::IoFailure;
+    }
+
+    // 5. Update profile's last_good_slot pointer
+    const SaveError idx_err = update_last_good_slot(profile_id, slot);
+    if (idx_err != SaveError::Ok) {
+        if (detail_out) *detail_out = "Saved slot, but failed updating profile index";
+        return idx_err;
+    }
+
+    if (detail_out) *detail_out = "Saved and verified";
+    return SaveError::Ok;
+}
+
+SlotInspection SaveEngine::inspect_slot(const std::string& profile_id, int slot) const {
+    SlotInspection info{};
+    info.slot = slot;
+
+    if (!is_valid_profile_id(profile_id)) {
+        info.status = SaveError::InvalidProfileId;
+        info.detail = "Invalid or undefined profile ID";
+        return info;
+    }
+    if (!is_valid_slot(slot)) {
+        info.status = SaveError::InvalidSlot;
+        info.detail = "Invalid slot index";
+        return info;
+    }
+
+    const auto sdir = slot_dir(profile_id, slot);
+    const auto primary = sdir / "world.zmsave";
+    const auto backup = sdir / "world.zmsave.bak";
+    const bool has_primary = std::filesystem::exists(primary);
+    const bool has_backup = std::filesystem::exists(backup);
+
+    if (!has_primary && !has_backup) {
+        info.status = SaveError::EmptySlot;
+        info.detail = "Empty";
+        return info;
+    }
+
+    WorldSaveData primary_data{};
+    std::string primary_err;
+    SaveError primary_status = SaveError::EmptySlot;
+    if (has_primary) {
+        std::string raw;
+        if (read_entire_file(primary, raw)) {
+            primary_status = deserialize_record(raw, primary_data, &primary_err);
+        } else {
+            primary_status = SaveError::IoFailure;
+            primary_err = "Unreadable primary file";
+        }
+    }
+
+    WorldSaveData backup_data{};
+    std::string backup_err;
+    SaveError backup_status = SaveError::EmptySlot;
+    if (has_backup) {
+        std::string raw;
+        if (read_entire_file(backup, raw)) {
+            backup_status = deserialize_record(raw, backup_data, &backup_err);
+        } else {
+            backup_status = SaveError::IoFailure;
+            backup_err = "Unreadable backup file";
+        }
+    }
+
+    info.has_backup = (backup_status == SaveError::Ok);
+
+    if (primary_status == SaveError::Ok) {
+        info.status = SaveError::Ok;
+        info.summary = primary_data;
+        info.detail = "Valid";
+        return info;
+    }
+    if (primary_status == SaveError::NewerFormatVersion) {
+        info.status = SaveError::NewerFormatVersion;
+        info.detail = primary_err;
+        return info;
+    }
+    if (backup_status == SaveError::Ok) {
+        info.status = SaveError::CorruptedPrimaryBackupAvailable;
+        info.summary = backup_data;
+        info.detail = "Primary corrupted (" + primary_err + "); valid backup available";
+        return info;
+    }
+    if (backup_status == SaveError::NewerFormatVersion) {
+        info.status = SaveError::NewerFormatVersion;
+        info.detail = backup_err;
+        return info;
+    }
+
+    info.status = SaveError::BothCorrupted;
+    info.detail = "Both primary and backup are corrupted; files preserved untouched on disk";
+    return info;
+}
+
+std::vector<SlotInspection> SaveEngine::list_slots(const std::string& profile_id) const {
+    std::vector<SlotInspection> out;
+    out.push_back(inspect_slot(profile_id, 1));
+    out.push_back(inspect_slot(profile_id, 2));
+    return out;
+}
+
+LoadResult SaveEngine::load_slot(const std::string& profile_id, int slot, bool allow_backup_recovery) const {
+    LoadResult res{};
+    const SlotInspection info = inspect_slot(profile_id, slot);
+    res.status = info.status;
+    res.detail = info.detail;
+
+    if (info.status == SaveError::Ok && info.summary.has_value()) {
+        res.data = info.summary;
+        res.recovered_from_backup = false;
+        return res;
+    }
+    if (info.status == SaveError::CorruptedPrimaryBackupAvailable && info.summary.has_value()) {
+        if (!allow_backup_recovery) {
+            return res; // UI must explicitly prompt user to restore backup
+        }
+        res.status = SaveError::Ok;
+        res.data = info.summary;
+        res.recovered_from_backup = true;
+        res.detail = "Recovered from last known good backup";
+        return res;
+    }
+    return res;
+}
+
+std::optional<int> SaveEngine::get_last_good_slot(const std::string& profile_id) const {
+    if (!is_valid_profile_id(profile_id)) {
+        return std::nullopt;
+    }
+    const auto idx_path = profile_dir(profile_id) / "profile_index.zmidx";
+    std::string raw;
+    if (read_entire_file(idx_path, raw)) {
+        const size_t pos = raw.rfind("crc32=");
+        if (pos != std::string::npos) {
+            const std::string payload = raw.substr(0, pos);
+            std::string crc_hex = raw.substr(pos + 6);
+            while (!crc_hex.empty() && (crc_hex.back() == '\n' || crc_hex.back() == '\r')) {
+                crc_hex.pop_back();
+            }
+            char expected[16]{};
+            std::snprintf(expected, sizeof(expected), "%08X", compute_crc32(payload));
+            if (crc_hex == expected) {
+                const size_t key_pos = payload.find("last_good_slot=");
+                if (key_pos != std::string::npos) {
+                    const int slot = std::atoi(payload.c_str() + key_pos + 15);
+                    if (is_valid_slot(slot)) {
+                        const auto insp = inspect_slot(profile_id, slot);
+                        if (insp.status == SaveError::Ok || insp.status == SaveError::CorruptedPrimaryBackupAvailable) {
+                            return slot;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback ONLY within THIS profile's own slots 1..2 (never across other profiles!)
+    for (int s = kMinSlot; s <= kMaxSlot; ++s) {
+        const auto insp = inspect_slot(profile_id, s);
+        if (insp.status == SaveError::Ok) {
+            return s;
+        }
+    }
+    return std::nullopt;
+}
+
+LoadResult SaveEngine::load_continue(const std::string& profile_id, bool allow_backup_recovery) const {
+    LoadResult res{};
+    if (!is_valid_profile_id(profile_id)) {
+        res.status = SaveError::InvalidProfileId;
+        res.detail = "Profile ID undefined";
+        return res;
+    }
+    const auto slot_opt = get_last_good_slot(profile_id);
+    if (!slot_opt.has_value()) {
+        res.status = SaveError::EmptySlot;
+        res.detail = "No valid ZombieMode save exists for this profile";
+        return res;
+    }
+    return load_slot(profile_id, *slot_opt, allow_backup_recovery);
+}
+
+} // namespace zm
