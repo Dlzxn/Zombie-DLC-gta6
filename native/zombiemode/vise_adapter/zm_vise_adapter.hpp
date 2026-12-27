@@ -29,6 +29,9 @@ struct HudRenderSnapshot {
     bool can_continue = false;
     LoadStage load_stage = LoadStage::Idle;
     std::string load_detail;
+    float curtain_alpha = 0.0f;
+    float load_progress = 0.0f;
+    bool is_loading_world = false;
     uint64_t tick_count = 0;
     uint64_t blocked_plm_saves = 0;
     uint64_t blocked_script_saves = 0;
@@ -137,6 +140,10 @@ private:
     std::string active_load_detail_;
     double load_elapsed_sec_ = 0.0;
     double load_settle_sec_ = 0.0;
+    double col_ready_settle_sec_ = 0.0;
+    bool col_became_ready_ = false;
+    float curtain_alpha_ = 0.0f;
+    bool curtain_fading_out_ = false;
     bool load_scene_started_ = false;
     bool ped_frozen_during_load_ = false;
     int32_t pinned_interior_id_ = 0;

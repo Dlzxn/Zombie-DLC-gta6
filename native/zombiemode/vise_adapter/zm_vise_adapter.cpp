@@ -164,171 +164,641 @@ enum class BootGateState : int32_t {
 
 std::atomic<int32_t> g_boot_gate_state{static_cast<int32_t>(BootGateState::Disabled)};
 std::atomic<uint64_t> g_boot_image_base{0};
-std::atomic<bool> g_boot_warn_verified{false};
-std::atomic<uint64_t> g_boot_alert_handle{0};
-std::atomic<uint64_t> g_boot_prompt_opened_ms{0};
+std::atomic<int32_t> g_boot_modal_choice{0}; // 0=waiting, 1=campaign, 2=zombie
+std::atomic<bool> g_boot_modal_running{false};
 std::atomic<bool> g_boot_choice_logged{false};
-std::atomic<int32_t> g_boot_text_override_status{-1};
-uint16_t g_boot_prev_pad_buttons = 0;
-bool g_boot_prev_key_campaign = false;
-bool g_boot_prev_key_zombie = false;
+std::mutex g_boot_selection_mu;
+std::string g_boot_selected_action; // "continue" | "new_game" | "load_slot"
+int g_boot_selected_slot = 1;
+bool g_boot_selected_replace = false;
+bool g_boot_selected_recover_bak = false;
+std::string g_boot_profile_hint;
+std::filesystem::path g_boot_saves_root;
 
-constexpr uint32_t kBootHashHeading     = 0x5A4D0001u;
-constexpr uint32_t kBootHashBtnCampaign = 0x5A4D0002u;
-constexpr uint32_t kBootHashBtnZombie   = 0x5A4D0003u;
+std::filesystem::path get_local_appdata_dir();
 
-void register_boot_selector_texts_via_vise() {
-    using GetGameUiFn = int (VISE_CALL*)(void* out_api, uint32_t api_size);
-    using TextOverrideFn = vise_status_t (VISE_CALL*)(void* ctx, uint32_t hash, const char* text);
-    HMODULE core = GetModuleHandleW(L"vise_core.dll");
-    if (!core) return;
-    auto get_fn = reinterpret_cast<GetGameUiFn>(GetProcAddress(core, "vise_core_get_gameui_api"));
-    if (!get_fn) return;
-    alignas(8) uint8_t api_buf[0x320]{};
-    if (!get_fn(api_buf, sizeof(api_buf))) return;
-    uint32_t sz = 0, avail = 0;
-    void* ctx = nullptr;
-    TextOverrideFn text_override = nullptr;
-    std::memcpy(&sz, api_buf + 0x000, 4);
-    std::memcpy(&avail, api_buf + 0x008, 4);
-    std::memcpy(&ctx, api_buf + 0x010, 8);
-    if (sz < 0x2D8u || avail == 0 || !ctx) return;
-    std::memcpy(&text_override, api_buf + 0x2D0, 8);
-    if (!text_override) return;
-    const auto s1 = text_override(ctx, kBootHashHeading, "GTA VI — ВЫБОР РЕЖИМА");
-    const auto s2 = text_override(ctx, kBootHashBtnCampaign, "Обычная кампания");
-    const auto s3 = text_override(ctx, kBootHashBtnZombie, "Зомби-режим");
-    g_boot_text_override_status.store(
-        (s1 == VISE_OK && s2 == VISE_OK && s3 == VISE_OK) ? 0 : static_cast<int32_t>(s1),
-        std::memory_order_release);
+std::wstring utf8_to_wide_local(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
 }
 
-void* read_warn_mgr_ptr_safe(uint64_t base) {
-    if (base == 0) return nullptr;
-    __try {
-        return *reinterpret_cast<void* const volatile*>(base + vise_natives_1021::RVA_WARNING_SCREEN_MGR_PTR);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
+enum class BootModalPage {
+    ModeSelect = 0,       // Сюжетный режим / Зомби DLC
+    ZombieMain = 1,       // Продолжить / Новая игра / Загрузить / Назад
+    NewGameSlots = 2,     // Слот 1 / Слот 2 / Назад
+    LoadSlots = 3,        // Слот 1 / Слот 2 / Назад
+    ConfirmOverwrite = 4, // Заменить / Отмена
+    ConfirmBackup = 5,    // Восстановить / Отмена
+};
+
+struct BootMenuItem {
+    std::wstring title;
+    std::wstring subtitle;
+    bool disabled = false;
+    bool accent_red = false;
+    RECT rect{};
+};
+
+struct BootModalUiState {
+    BootModalPage page = BootModalPage::ModeSelect;
+    int selected = 0;
+    int hovered = -1;
+    int pending_slot = 1;
+    bool pending_from_continue = false;
+    uint64_t opened_ms = 0;
+    uint16_t prev_pad = 0xFFFFu;
+    int prev_stick = 0;
+    HWND game_hwnd = nullptr;
+    std::string profile_id;
+    std::unique_ptr<SaveEngine> saves;
+    std::vector<SlotInspection> slots;
+    std::optional<int> last_good_slot;
+    std::vector<BootMenuItem> items;
+    std::wstring header_title;
+    std::wstring error_banner;
+
+    void refresh_slots() {
+        if (!saves) {
+            const auto root = g_boot_saves_root.empty()
+                                  ? (get_local_appdata_dir() / L"ZombieMode" / L"Saves")
+                                  : g_boot_saves_root;
+            saves = std::make_unique<SaveEngine>(root);
+        }
+        if (profile_id.empty()) {
+            profile_id = g_boot_profile_hint.empty() ? "Profile_1" : g_boot_profile_hint;
+        }
+        slots = saves->list_slots(profile_id);
+        last_good_slot = saves->get_last_good_slot(profile_id);
+    }
+
+    std::wstring short_slot_sub(const SlotInspection& sl) const {
+        if (sl.status == SaveError::EmptySlot) return L"Пустой слот";
+        if (sl.summary.has_value()) {
+            const std::string hero = (sl.summary->active_hero == HeroId::Lucia) ? "Люсия" : "Джейсон";
+            std::string t = sl.summary->saved_at_utc;
+            if (t.size() >= 16) t = t.substr(0, 10) + " " + t.substr(11, 5);
+            std::string s = hero + "  •  " + sl.summary->district + "  •  " + t;
+            if (sl.status == SaveError::CorruptedPrimaryBackupAvailable) s += "  (резервная копия)";
+            return utf8_to_wide_local(s);
+        }
+        return utf8_to_wide_local(sl.ui_label_ru);
+    }
+
+    void rebuild_items() {
+        items.clear();
+        error_banner.clear();
+        if (page == BootModalPage::ModeSelect) {
+            header_title = L"GTA VI";
+            items.push_back({L"Сюжетный режим", L"", false, false, {}});
+            items.push_back({L"Зомби DLC", L"", false, true, {}});
+        } else if (page == BootModalPage::ZombieMain) {
+            refresh_slots();
+            header_title = L"ЗОМБИ DLC";
+            std::wstring cont_sub = L"Нет сохранения";
+            bool can_cont = false;
+            if (last_good_slot.has_value()) {
+                can_cont = true;
+                for (const auto& sl : slots) {
+                    if (sl.slot == *last_good_slot) {
+                        cont_sub = L"Слот " + std::to_wstring(sl.slot) + L"  •  " + short_slot_sub(sl);
+                        break;
+                    }
+                }
+            }
+            items.push_back({L"Продолжить", cont_sub, !can_cont, true, {}});
+            items.push_back({L"Новая игра", L"", false, false, {}});
+            items.push_back({L"Загрузить", L"", false, false, {}});
+            items.push_back({L"Назад", L"", false, false, {}});
+        } else if (page == BootModalPage::NewGameSlots || page == BootModalPage::LoadSlots) {
+            refresh_slots();
+            header_title = (page == BootModalPage::NewGameSlots) ? L"НОВАЯ ИГРА" : L"ЗАГРУЗИТЬ";
+            for (const auto& sl : slots) {
+                const bool dis = (page == BootModalPage::LoadSlots &&
+                                  sl.status != SaveError::Ok &&
+                                  sl.status != SaveError::CorruptedPrimaryBackupAvailable);
+                items.push_back({L"Слот " + std::to_wstring(sl.slot), short_slot_sub(sl), dis, sl.slot == 1, {}});
+            }
+            items.push_back({L"Назад", L"", false, false, {}});
+        } else if (page == BootModalPage::ConfirmOverwrite) {
+            header_title = L"ЗАМЕНИТЬ СЛОТ " + std::to_wstring(pending_slot) + L"?";
+            items.push_back({L"Заменить и начать заново", L"", false, true, {}});
+            items.push_back({L"Отмена", L"", false, false, {}});
+        } else if (page == BootModalPage::ConfirmBackup) {
+            header_title = L"ВОССТАНОВИТЬ КОПИЮ?";
+            items.push_back({L"Загрузить резервную копию", L"", false, true, {}});
+            items.push_back({L"Отмена", L"", false, false, {}});
+        }
+
+        // Layout item rects cleanly inside 560x420 card
+        int y = (page == BootModalPage::ModeSelect) ? 116 : 96;
+        const int h_big = (page == BootModalPage::ModeSelect) ? 84 : 62;
+        const int gap = (page == BootModalPage::ModeSelect) ? 16 : 10;
+        for (auto& it : items) {
+            const int h = (it.title == L"Назад" || it.title == L"Отмена") ? 48 : h_big;
+            it.rect = {36, y, 524, y + h};
+            y += h + gap;
+        }
+
+        // Pick first enabled item if current selection is out of range or disabled
+        if (selected < 0 || selected >= static_cast<int>(items.size()) || items[static_cast<size_t>(selected)].disabled) {
+            selected = 0;
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (!items[i].disabled) {
+                    selected = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        hovered = -1;
+    }
+};
+
+BootModalUiState* g_boot_modal_ui = nullptr;
+
+HWND find_primary_game_hwnd() {
+    struct Ctx { DWORD pid; HWND best; } ctx{GetCurrentProcessId(), nullptr};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == c->pid && IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == nullptr) {
+                RECT r{};
+                GetWindowRect(hwnd, &r);
+                if ((r.right - r.left) >= 640 && (r.bottom - r.top) >= 360) {
+                    c->best = hwnd;
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return ctx.best;
+}
+
+void draw_boot_menu_row(HDC hdc, const BootMenuItem& it, bool active, bool big_mode) {
+    COLORREF bg = RGB(22, 26, 36);
+    COLORREF border = RGB(44, 50, 68);
+    COLORREF title_col = it.disabled ? RGB(100, 108, 126) : RGB(242, 245, 250);
+    COLORREF sub_col = it.disabled ? RGB(86, 92, 108) : RGB(158, 166, 186);
+
+    if (active && !it.disabled) {
+        bg = it.accent_red ? RGB(52, 22, 26) : RGB(34, 42, 58);
+        border = it.accent_red ? RGB(228, 62, 66) : RGB(220, 228, 242);
+    }
+
+    HBRUSH br = CreateSolidBrush(bg);
+    HPEN pen = CreatePen(PS_SOLID, (active && !it.disabled) ? 2 : 1, border);
+    HGDIOBJ ob = SelectObject(hdc, br);
+    HGDIOBJ op = SelectObject(hdc, pen);
+    RoundRect(hdc, it.rect.left, it.rect.top, it.rect.right, it.rect.bottom, 8, 8);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    if (active && !it.disabled) {
+        RECT strip{it.rect.left + 2, it.rect.top + 8, it.rect.left + 6, it.rect.bottom - 8};
+        HBRUSH sbr = CreateSolidBrush(it.accent_red ? RGB(228, 62, 66) : RGB(236, 240, 248));
+        FillRect(hdc, &strip, sbr);
+        DeleteObject(sbr);
+    }
+
+    SetBkMode(hdc, TRANSPARENT);
+    HFONT f_title = CreateFontW(big_mode ? -24 : -19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    HFONT f_sub = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    HGDIOBJ of = SelectObject(hdc, f_title);
+    SetTextColor(hdc, title_col);
+
+    if (it.subtitle.empty()) {
+        RECT rt{it.rect.left + 22, it.rect.top, it.rect.right - 20, it.rect.bottom};
+        DrawTextW(hdc, it.title.c_str(), -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        RECT rt{it.rect.left + 22, it.rect.top + 9, it.rect.right - 20, it.rect.top + 36};
+        DrawTextW(hdc, it.title.c_str(), -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, f_sub);
+        SetTextColor(hdc, sub_col);
+        RECT rs{it.rect.left + 22, it.rect.top + 35, it.rect.right - 20, it.rect.bottom - 6};
+        DrawTextW(hdc, it.subtitle.c_str(), -1, &rs, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    SelectObject(hdc, of);
+    DeleteObject(f_title);
+    DeleteObject(f_sub);
+}
+
+void commit_boot_modal_zombie(HWND hwnd, const std::string& action, int slot, bool replace, bool recover_bak) {
+    {
+        std::lock_guard<std::mutex> lk(g_boot_selection_mu);
+        g_boot_selected_action = action;
+        g_boot_selected_slot = slot;
+        g_boot_selected_replace = replace;
+        g_boot_selected_recover_bak = recover_bak;
+    }
+    g_boot_modal_choice.store(2, std::memory_order_release);
+    DestroyWindow(hwnd);
+}
+
+void activate_boot_modal_item(HWND hwnd, BootModalUiState& ui, int idx) {
+    if (idx < 0 || idx >= static_cast<int>(ui.items.size())) return;
+    if (ui.items[static_cast<size_t>(idx)].disabled) return;
+
+    if (ui.page == BootModalPage::ModeSelect) {
+        if (idx == 0) {
+            g_boot_modal_choice.store(1, std::memory_order_release);
+            DestroyWindow(hwnd);
+        } else {
+            ui.page = BootModalPage::ZombieMain;
+            ui.selected = 0;
+            ui.rebuild_items();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if (ui.page == BootModalPage::ZombieMain) {
+        if (idx == 0 && ui.last_good_slot.has_value()) {
+            const int s = *ui.last_good_slot;
+            for (const auto& sl : ui.slots) {
+                if (sl.slot == s && sl.status == SaveError::CorruptedPrimaryBackupAvailable) {
+                    ui.pending_slot = s;
+                    ui.pending_from_continue = true;
+                    ui.page = BootModalPage::ConfirmBackup;
+                    ui.selected = 0;
+                    ui.rebuild_items();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return;
+                }
+            }
+            commit_boot_modal_zombie(hwnd, "continue", s, false, false);
+        } else if (idx == 1) {
+            ui.page = BootModalPage::NewGameSlots;
+            ui.selected = 0;
+            ui.rebuild_items();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (idx == 2) {
+            ui.page = BootModalPage::LoadSlots;
+            ui.selected = 0;
+            ui.rebuild_items();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (idx == 3) {
+            ui.page = BootModalPage::ModeSelect;
+            ui.selected = 1;
+            ui.rebuild_items();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if (ui.page == BootModalPage::NewGameSlots) {
+        if (idx == 0 || idx == 1) {
+            const int slot = idx + 1;
+            const auto& sl = ui.slots[static_cast<size_t>(idx)];
+            if (sl.status == SaveError::NewerFormatVersion || sl.status == SaveError::BothCorrupted ||
+                sl.status == SaveError::IoFailure || sl.status == SaveError::VerificationFailed) {
+                ui.error_banner = L"Слот " + std::to_wstring(slot) + L" недоступен — выберите другой";
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return;
+            }
+            if (sl.status == SaveError::Ok || sl.status == SaveError::CorruptedPrimaryBackupAvailable) {
+                ui.pending_slot = slot;
+                ui.page = BootModalPage::ConfirmOverwrite;
+                ui.selected = 0;
+                ui.rebuild_items();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return;
+            }
+            commit_boot_modal_zombie(hwnd, "new_game", slot, false, false);
+        } else {
+            ui.page = BootModalPage::ZombieMain;
+            ui.selected = 1;
+            ui.rebuild_items();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if (ui.page == BootModalPage::LoadSlots) {
+        if (idx == 0 || idx == 1) {
+            const int slot = idx + 1;
+            const auto& sl = ui.slots[static_cast<size_t>(idx)];
+            if (sl.status == SaveError::CorruptedPrimaryBackupAvailable) {
+                ui.pending_slot = slot;
+                ui.pending_from_continue = false;
+                ui.page = BootModalPage::ConfirmBackup;
+                ui.selected = 0;
+                ui.rebuild_items();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return;
+            }
+            commit_boot_modal_zombie(hwnd, "load_slot", slot, false, false);
+        } else {
+            ui.page = BootModalPage::ZombieMain;
+            ui.selected = 2;
+            ui.rebuild_items();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if (ui.page == BootModalPage::ConfirmOverwrite) {
+        if (idx == 0) {
+            commit_boot_modal_zombie(hwnd, "new_game", ui.pending_slot, true, false);
+        } else {
+            ui.page = BootModalPage::NewGameSlots;
+            ui.selected = ui.pending_slot - 1;
+            ui.rebuild_items();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if (ui.page == BootModalPage::ConfirmBackup) {
+        if (idx == 0) {
+            commit_boot_modal_zombie(hwnd, ui.pending_from_continue ? "continue" : "load_slot",
+                                     ui.pending_slot, false, true);
+        } else {
+            ui.page = ui.pending_from_continue ? BootModalPage::ZombieMain : BootModalPage::LoadSlots;
+            ui.selected = 0;
+            ui.rebuild_items();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
     }
 }
 
-uint64_t call_alert_push_safe(uint64_t fn_addr, void* mgr, uint32_t heading, const char* body,
-                              const AlertButtonConfig1021* cfg, uint8_t prio, uint32_t bg) {
-    __try {
-        return reinterpret_cast<AlertPushFn>(fn_addr)(mgr, heading, body, cfg, prio, bg);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
+void boot_modal_go_back(HWND hwnd, BootModalUiState& ui) {
+    if (ui.page == BootModalPage::ModeSelect) return;
+    if (ui.page == BootModalPage::ZombieMain) {
+        ui.page = BootModalPage::ModeSelect;
+        ui.selected = 1;
+    } else if (ui.page == BootModalPage::NewGameSlots || ui.page == BootModalPage::LoadSlots) {
+        ui.page = BootModalPage::ZombieMain;
+        ui.selected = 0;
+    } else if (ui.page == BootModalPage::ConfirmOverwrite) {
+        ui.page = BootModalPage::NewGameSlots;
+        ui.selected = ui.pending_slot - 1;
+    } else if (ui.page == BootModalPage::ConfirmBackup) {
+        ui.page = ui.pending_from_continue ? BootModalPage::ZombieMain : BootModalPage::LoadSlots;
+        ui.selected = 0;
+    }
+    ui.rebuild_items();
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void boot_modal_move_cursor(HWND hwnd, BootModalUiState& ui, int dir) {
+    const int n = static_cast<int>(ui.items.size());
+    if (n <= 1) return;
+    for (int step = 0; step < n; ++step) {
+        ui.selected = (ui.selected + dir + n) % n;
+        if (!ui.items[static_cast<size_t>(ui.selected)].disabled) break;
+    }
+    ui.hovered = -1;
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+LRESULT CALLBACK boot_selector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+
+            HBRUSH bg = CreateSolidBrush(RGB(14, 17, 24));
+            FillRect(hdc, &rc, bg);
+            DeleteObject(bg);
+
+            HPEN bpen = CreatePen(PS_SOLID, 1, RGB(48, 56, 76));
+            HGDIOBJ op = SelectObject(hdc, bpen);
+            HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, 0, 0, rc.right, rc.bottom);
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            DeleteObject(bpen);
+
+            RECT top{1, 1, rc.right - 1, 5};
+            HBRUSH acc = CreateSolidBrush(RGB(224, 56, 62));
+            FillRect(hdc, &top, acc);
+            DeleteObject(acc);
+
+            SetBkMode(hdc, TRANSPARENT);
+            HFONT f_hdr = CreateFontW(-28, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+            HFONT f_foot = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+            HGDIOBJ of = SelectObject(hdc, f_hdr);
+            SetTextColor(hdc, RGB(246, 248, 252));
+            RECT rh{36, 26, rc.right - 36, 72};
+            DrawTextW(hdc, g_boot_modal_ui ? g_boot_modal_ui->header_title.c_str() : L"GTA VI",
+                      -1, &rh, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            if (g_boot_modal_ui) {
+                const bool big = (g_boot_modal_ui->page == BootModalPage::ModeSelect);
+                const int hi = (g_boot_modal_ui->hovered >= 0) ? g_boot_modal_ui->hovered : g_boot_modal_ui->selected;
+                for (size_t i = 0; i < g_boot_modal_ui->items.size(); ++i) {
+                    draw_boot_menu_row(hdc, g_boot_modal_ui->items[i], hi == static_cast<int>(i), big);
+                }
+                if (!g_boot_modal_ui->error_banner.empty()) {
+                    SelectObject(hdc, f_foot);
+                    SetTextColor(hdc, RGB(248, 120, 120));
+                    RECT re{36, rc.bottom - 58, rc.right - 36, rc.bottom - 36};
+                    DrawTextW(hdc, g_boot_modal_ui->error_banner.c_str(), -1, &re, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+
+            SelectObject(hdc, f_foot);
+            SetTextColor(hdc, RGB(116, 124, 144));
+            RECT rfoot{36, rc.bottom - 34, rc.right - 36, rc.bottom - 12};
+            DrawTextW(hdc, L"Enter / A — Выбор   •   Esc / B — Назад",
+                      -1, &rfoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(hdc, of);
+            DeleteObject(f_hdr);
+            DeleteObject(f_foot);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (g_boot_modal_ui) {
+                POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+                int h = -1;
+                for (size_t i = 0; i < g_boot_modal_ui->items.size(); ++i) {
+                    if (!g_boot_modal_ui->items[i].disabled && PtInRect(&g_boot_modal_ui->items[i].rect, pt)) {
+                        h = static_cast<int>(i);
+                        break;
+                    }
+                }
+                if (h != g_boot_modal_ui->hovered) {
+                    g_boot_modal_ui->hovered = h;
+                    if (h >= 0) g_boot_modal_ui->selected = h;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            if (g_boot_modal_ui && (GetTickCount64() - g_boot_modal_ui->opened_ms) >= 300u) {
+                POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+                for (size_t i = 0; i < g_boot_modal_ui->items.size(); ++i) {
+                    if (!g_boot_modal_ui->items[i].disabled && PtInRect(&g_boot_modal_ui->items[i].rect, pt)) {
+                        activate_boot_modal_item(hwnd, *g_boot_modal_ui, static_cast<int>(i));
+                        break;
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (!g_boot_modal_ui || (GetTickCount64() - g_boot_modal_ui->opened_ms) < 400u) return 0;
+            if (wp == VK_UP || wp == 'W') {
+                boot_modal_move_cursor(hwnd, *g_boot_modal_ui, -1);
+            } else if (wp == VK_DOWN || wp == 'S') {
+                boot_modal_move_cursor(hwnd, *g_boot_modal_ui, +1);
+            } else if (wp == VK_RETURN || wp == VK_SPACE) {
+                activate_boot_modal_item(hwnd, *g_boot_modal_ui, g_boot_modal_ui->selected);
+            } else if (wp == VK_ESCAPE || wp == VK_BACK) {
+                boot_modal_go_back(hwnd, *g_boot_modal_ui);
+            } else if (g_boot_modal_ui->page == BootModalPage::ModeSelect && wp == '1') {
+                activate_boot_modal_item(hwnd, *g_boot_modal_ui, 0);
+            } else if (g_boot_modal_ui->page == BootModalPage::ModeSelect && (wp == '2' || wp == 'Z')) {
+                activate_boot_modal_item(hwnd, *g_boot_modal_ui, 1);
+            }
+            return 0;
+        }
+        case WM_TIMER: {
+            if (static_cast<BootGateState>(g_boot_gate_state.load(std::memory_order_acquire)) == BootGateState::Disabled) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (!g_boot_modal_ui || (GetTickCount64() - g_boot_modal_ui->opened_ms) < 400u) return 0;
+
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+            XINPUT_STATE xst{};
+            if (XInputGetState(0, &xst) == ERROR_SUCCESS) {
+                const uint16_t cur = xst.Gamepad.wButtons;
+                const uint16_t pressed = static_cast<uint16_t>(cur & ~g_boot_modal_ui->prev_pad);
+                g_boot_modal_ui->prev_pad = cur;
+                int sy = 0;
+                if (xst.Gamepad.sThumbLY > 18000) sy = 1;
+                else if (xst.Gamepad.sThumbLY < -18000) sy = -1;
+                if ((pressed & XINPUT_GAMEPAD_DPAD_UP) || (sy == 1 && g_boot_modal_ui->prev_stick != 1)) {
+                    boot_modal_move_cursor(hwnd, *g_boot_modal_ui, -1);
+                } else if ((pressed & XINPUT_GAMEPAD_DPAD_DOWN) || (sy == -1 && g_boot_modal_ui->prev_stick != -1)) {
+                    boot_modal_move_cursor(hwnd, *g_boot_modal_ui, +1);
+                } else if (pressed & XINPUT_GAMEPAD_A) {
+                    activate_boot_modal_item(hwnd, *g_boot_modal_ui, g_boot_modal_ui->selected);
+                } else if (pressed & XINPUT_GAMEPAD_B) {
+                    boot_modal_go_back(hwnd, *g_boot_modal_ui);
+                }
+                g_boot_modal_ui->prev_stick = sy;
+            } else {
+                g_boot_modal_ui->prev_pad = 0;
+            }
+            return 0;
+        }
+        case WM_DESTROY:
+            KillTimer(hwnd, 1);
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
     }
 }
 
-void call_alert_remove_safe(uint64_t fn_addr, void* mgr, uint64_t handle) {
-    if (handle == 0 || !mgr) return;
-    __try {
-        reinterpret_cast<AlertRemoveFn>(fn_addr)(mgr, handle);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
+void run_boot_selector_ui_thread() {
+    g_boot_modal_running.store(true, std::memory_order_release);
+    BootModalUiState ui{};
+    ui.opened_ms = GetTickCount64();
+    ui.game_hwnd = find_primary_game_hwnd();
+    ui.rebuild_items();
+    g_boot_modal_ui = &ui;
 
-bool is_our_game_window_foreground() {
-    HWND fg = GetForegroundWindow();
-    if (!fg) return false;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    return pid == GetCurrentProcessId();
+    const wchar_t* cls_name = L"ZombieModeBootSelectorWnd";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &boot_selector_wnd_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    wc.lpszClassName = cls_name;
+    RegisterClassExW(&wc);
+
+    const int w = 560;
+    const int h = 420;
+    int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    if (ui.game_hwnd) {
+        RECT gr{};
+        if (GetWindowRect(ui.game_hwnd, &gr) && (gr.right - gr.left) >= w && (gr.bottom - gr.top) >= h) {
+            x = gr.left + ((gr.right - gr.left) - w) / 2;
+            y = gr.top + ((gr.bottom - gr.top) - h) / 2;
+        }
+    }
+
+    ClipCursor(nullptr);
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        cls_name,
+        L"GTA VI",
+        WS_POPUP | WS_VISIBLE,
+        x, y, w, h,
+        nullptr, nullptr, wc.hInstance, nullptr);
+
+    if (!hwnd) {
+        g_boot_modal_choice.store(1, std::memory_order_release);
+        g_boot_modal_ui = nullptr;
+        g_boot_modal_running.store(false, std::memory_order_release);
+        return;
+    }
+
+    SetTimer(hwnd, 1, 33, nullptr);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    UpdateWindow(hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (ui.game_hwnd && IsWindow(ui.game_hwnd)) {
+        SetForegroundWindow(ui.game_hwnd);
+    }
+    UnregisterClassW(cls_name, wc.hInstance);
+    g_boot_modal_ui = nullptr;
+    g_boot_modal_running.store(false, std::memory_order_release);
 }
 
 uint64_t detour_boot_autoload_e250(void* state) {
     const auto gs = static_cast<BootGateState>(g_boot_gate_state.load(std::memory_order_acquire));
 
     if (gs == BootGateState::WaitingForAutoload) {
-        const uint64_t base = g_boot_image_base.load(std::memory_order_acquire);
-        void* warn_mgr = g_boot_warn_verified.load(std::memory_order_acquire) ? read_warn_mgr_ptr_safe(base) : nullptr;
-        if (!warn_mgr) {
-            // Fail-safe: never deadlock if WarningScreenMgr isn't ready
-            g_boot_gate_state.store(static_cast<int32_t>(BootGateState::ChosenCampaign), std::memory_order_release);
-            return g_orig_boot_autoload_e250 ? g_orig_boot_autoload_e250(state) : 1;
-        }
-
-        register_boot_selector_texts_via_vise();
-        AlertButtonConfig1021 cfg{};
-        const bool custom_labels_ok = (g_boot_text_override_status.load(std::memory_order_acquire) == 0);
-        if (custom_labels_ok) {
-            cfg.labels[0] = kBootHashBtnCampaign; // A
-            cfg.labels[2] = kBootHashBtnZombie;   // X
-        }
-        static const char* const kBodyText =
-            "Выберите режим запуска GTA VI:\n\n"
-            "[A / Enter / 1]   Обычная кампания GTA VI (оригинальные сохранения)\n"
-            "[X / Z / 2]       Зомби-режим (автономный мир, сюжет отключён, сейвы кампании защищены)";
-
-        const uint64_t handle = call_alert_push_safe(
-            base + vise_natives_1021::RVA_WARNING_SCREEN_PUSH,
-            warn_mgr,
-            custom_labels_ok ? kBootHashHeading : 0u,
-            kBodyText,
-            &cfg,
-            200u,
-            vise_natives_1021::WARNING_BG_DARK_PRESET6);
-
-        if (handle == 0) {
-            g_boot_gate_state.store(static_cast<int32_t>(BootGateState::ChosenCampaign), std::memory_order_release);
-            return g_orig_boot_autoload_e250 ? g_orig_boot_autoload_e250(state) : 1;
-        }
-
-        g_boot_alert_handle.store(handle, std::memory_order_release);
-        g_boot_prompt_opened_ms.store(GetTickCount64(), std::memory_order_release);
-        g_boot_prev_pad_buttons = 0xFFFFu; // require fresh press after grace period
-        g_boot_prev_key_campaign = true;
-        g_boot_prev_key_zombie = true;
+        g_boot_modal_choice.store(0, std::memory_order_release);
         g_boot_gate_state.store(static_cast<int32_t>(BootGateState::PromptVisible), std::memory_order_release);
-        return 0; // hold autoload pending!
+        try {
+            std::thread(&run_boot_selector_ui_thread).detach();
+        } catch (...) {
+            g_boot_gate_state.store(static_cast<int32_t>(BootGateState::ChosenCampaign), std::memory_order_release);
+            return g_orig_boot_autoload_e250 ? g_orig_boot_autoload_e250(state) : 1;
+        }
+        return 0; // hold autoload pending while topmost Boot Mode Selector is visible!
     }
 
     if (gs == BootGateState::PromptVisible) {
-        const uint64_t now = GetTickCount64();
-        const uint64_t opened = g_boot_prompt_opened_ms.load(std::memory_order_acquire);
-        if (now - opened < 450u) {
-            return 0; // grace period so title-skip A/Enter never misfires
+        const int32_t choice = g_boot_modal_choice.load(std::memory_order_acquire);
+        if (choice == 0) {
+            return 0; // still waiting for user click / Enter / A / Z / X
         }
-
-        bool pick_campaign = false;
-        bool pick_zombie = false;
-
-        if (is_our_game_window_foreground()) {
-            const bool k_camp = ((GetAsyncKeyState(VK_RETURN) & 0x8000) != 0) ||
-                                ((GetAsyncKeyState('1') & 0x8000) != 0);
-            const bool k_zomb = ((GetAsyncKeyState('Z') & 0x8000) != 0) ||
-                                ((GetAsyncKeyState('2') & 0x8000) != 0) ||
-                                ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
-            if (k_camp && !g_boot_prev_key_campaign) pick_campaign = true;
-            if (k_zomb && !g_boot_prev_key_zombie) pick_zombie = true;
-            g_boot_prev_key_campaign = k_camp;
-            g_boot_prev_key_zombie = k_zomb;
-        }
-
-        XINPUT_STATE xst{};
-        if (XInputGetState(0, &xst) == ERROR_SUCCESS) {
-            const uint16_t cur = xst.Gamepad.wButtons;
-            const uint16_t pressed = static_cast<uint16_t>(cur & ~g_boot_prev_pad_buttons);
-            g_boot_prev_pad_buttons = cur;
-            if (pressed & XINPUT_GAMEPAD_A) pick_campaign = true;
-            if (pressed & XINPUT_GAMEPAD_X) pick_zombie = true;
-        } else {
-            g_boot_prev_pad_buttons = 0;
-        }
-
-        if (!pick_campaign && !pick_zombie) {
-            return 0; // still waiting for user choice
-        }
-
-        const uint64_t base = g_boot_image_base.load(std::memory_order_acquire);
-        const uint64_t h = g_boot_alert_handle.exchange(0, std::memory_order_acq_rel);
-        if (h != 0) {
-            call_alert_remove_safe(base + vise_natives_1021::RVA_WARNING_SCREEN_REMOVE,
-                                   read_warn_mgr_ptr_safe(base), h);
-        }
-
-        if (pick_zombie) {
+        if (choice == 2) {
             // Arm ALL 3 protections BEFORE letting autoload run!
             g_save_guard_armed.store(true, std::memory_order_release);
             g_fade_guard_armed.store(true, std::memory_order_release);
@@ -340,7 +810,7 @@ uint64_t detour_boot_autoload_e250(void* state) {
             g_block_story_threads.store(false, std::memory_order_release);
             g_boot_gate_state.store(static_cast<int32_t>(BootGateState::ChosenCampaign), std::memory_order_release);
         }
-        return 0; // let next tick proceed cleanly into chosen mode
+        return 0;
     }
 
     return g_orig_boot_autoload_e250 ? g_orig_boot_autoload_e250(state) : 1;
@@ -674,6 +1144,7 @@ ViseGameAdapter::ViseGameAdapter(const vise_host_api_v1* host)
     // Optional isolated save root override for automated/disposable verification runs
     const std::string saves_override = get_env_utf8(L"ZM_SAVES_ROOT");
     const auto saves_dir = saves_override.empty() ? (base / L"Saves") : std::filesystem::path(saves_override);
+    g_boot_saves_root = saves_dir;
     saves_ = std::make_unique<SaveEngine>(saves_dir);
 }
 
@@ -966,19 +1437,35 @@ void ViseGameAdapter::apply_character_state(EntityGuid ped, const CharacterSnaps
     float tx = static_cast<float>(snap.x);
     float ty = static_cast<float>(snap.y);
     float tz = static_cast<float>(snap.z);
-    if (snap_ground_if_outdoor) {
+
+    // NEVER ground-snap inside any valid interior (even if old save had in_interior=0) — prevents roof spawns!
+    bool at_interior = snap.in_interior;
+    if (!at_interior) {
+        vise_native_ctx_v1 gi{};
+        gi.arg_count = 2;
+        gi.args[0] = pack_f32_pair(tx, ty);
+        gi.args[1] = pack_f32_pair(tz, 0.0f);
+        if (invoke_native_checked(vise_natives_1021::GET_INTERIOR_AT_COORDS, gi) && gi.return_count >= 1) {
+            const int32_t iid = static_cast<int32_t>(gi.returns[0] & 0xFFFFFFFFULL);
+            if (native_is_valid_interior(iid)) {
+                at_interior = true;
+            }
+        }
+    }
+
+    if (snap_ground_if_outdoor && !at_interior) {
         float ground_z = tz;
         AlignedVec3 normal{};
         vise_native_ctx_v1 gz{};
         gz.arg_count = 4;
         gz.args[0] = pack_f32_pair(tx, ty);
-        gz.args[1] = pack_f32_pair(tz + 5.0f, 0.0f);
+        gz.args[1] = pack_f32_pair(tz + 1.2f, 0.0f); // short 1.2m probe so roofs/overpasses are never caught
         gz.args[2] = reinterpret_cast<uint64_t>(&ground_z);
         gz.args[3] = reinterpret_cast<uint64_t>(&normal);
         if (invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, gz) &&
             gz.return_count >= 1 && gz.returns[0] != 0 && std::isfinite(ground_z) &&
-            std::fabs(ground_z - tz) < 30.0f) {
-            tz = ground_z + 0.15f;
+            std::fabs(ground_z - tz) < 2.0f) {
+            tz = ground_z + 0.10f;
         }
     }
 
@@ -1197,24 +1684,16 @@ void ViseGameAdapter::try_dispatch_launcher_boot_action() {
         return;
     }
 
-    // Because StorySuppression terminated introprologue on an empty isolated profile,
-    // WE take ownership of closing the loading screen (SET_NO_LOADING_SCREEN + SHUTDOWN_LOADING_SCREEN)!
-    {
-        vise_native_ctx_v1 nls{};
-        nls.arg_count = 1;
-        nls.args[0] = 1;
-        invoke_native_checked(vise_natives_1021::SET_NO_LOADING_SCREEN, nls);
-
-        vise_native_ctx_v1 sls{};
-        invoke_native_checked(vise_natives_1021::SHUTDOWN_LOADING_SCREEN, sls);
-    }
-    clear_all_screen_fades("boot_dispatch");
+    // Keep screen smoothly masked behind our dark loading curtain until the target world finishes streaming!
+    // Do NOT reveal the unloaded (0,0,1) void before PlacingCharacters completes!
+    curtain_alpha_ = 1.0f;
+    curtain_fading_out_ = false;
 
     boot_action_dispatched_ = true;
     fsm_->sync_runtime_state();
     fsm_->select_zombie_mode_from_main();
     write_adapter_log(
-        "Launcher auto-boot dispatch (dismissed loading screen): action=" + boot_action_ +
+        "Boot action dispatch (keeping smooth curtain up): action=" + boot_action_ +
         " slot=" + std::to_string(boot_slot_) +
         " replace=" + (boot_replace_ ? "1" : "0") +
         " recover_bak=" + (boot_recover_bak_ ? "1" : "0"));
@@ -1234,7 +1713,15 @@ void ViseGameAdapter::try_dispatch_launcher_boot_action() {
             fsm_->confirm_overwrite(true);
         }
     } else {
-        // Open Zombie Mode submenu visibly if no specific slot action was passed
+        // Fallback if launched without a chosen slot: dismiss loading screen & open submenu
+        vise_native_ctx_v1 nls{};
+        nls.arg_count = 1;
+        nls.args[0] = 1;
+        invoke_native_checked(vise_natives_1021::SET_NO_LOADING_SCREEN, nls);
+        vise_native_ctx_v1 sls{};
+        invoke_native_checked(vise_natives_1021::SHUTDOWN_LOADING_SCREEN, sls);
+        clear_all_screen_fades("boot_fallback_menu");
+        curtain_alpha_ = 0.0f;
         overlay_open_ = true;
         cursor_index_ = fsm_->default_submenu_index();
     }
@@ -1432,8 +1919,9 @@ void ViseGameAdapter::install_boot_gate_hooks() {
         return;
     }
     g_boot_image_base.store(image_base_, std::memory_order_release);
-    g_boot_alert_handle.store(0, std::memory_order_release);
+    g_boot_modal_choice.store(0, std::memory_order_release);
     g_boot_choice_logged.store(false, std::memory_order_release);
+    g_boot_profile_hint = discover_active_profile_id();
 
     // Always install scrThread filter (armed only when g_block_story_threads == true)
     static constexpr std::array<uint8_t, 16> kScrThread{
@@ -1448,22 +1936,11 @@ void ViseGameAdapter::install_boot_gate_hooks() {
     const auto s_st = host_->register_hook(host_->ctx, &st_desc, &hook_boot_scr_thread_f4f0_);
 
     if (dedicated_zombie_launch_) {
-        // Launched via ZombieMode-Launcher.exe -> mode already chosen externally
         g_block_story_threads.store(true, std::memory_order_release);
         g_boot_gate_state.store(static_cast<int32_t>(BootGateState::Disabled), std::memory_order_release);
         write_adapter_log("BootGate: external launcher mode; scrThread_hook=" + std::to_string(static_cast<int>(s_st)));
         return;
     }
-
-    // Launched via ordinary vodka-launcher.exe -> enable native WarningScreenMgr mode selector BEFORE autoload!
-    static constexpr std::array<uint8_t, 16> kWarnPushPrologue{
-        0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x40, 0x8A};
-    static constexpr std::array<uint8_t, 16> kWarnRemovePrologue{
-        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0xB1, 0x08, 0x02};
-    const bool warn_ok =
-        bytes_equal_safe(image_base_ + vise_natives_1021::RVA_WARNING_SCREEN_PUSH, kWarnPushPrologue.data(), 16) &&
-        bytes_equal_safe(image_base_ + vise_natives_1021::RVA_WARNING_SCREEN_REMOVE, kWarnRemovePrologue.data(), 16);
-    g_boot_warn_verified.store(warn_ok, std::memory_order_release);
 
     static constexpr std::array<uint8_t, 15> kE250{
         0x56, 0x48, 0x83, 0xEC, 0x40, 0x8B, 0x41, 0x10, 0x48, 0x89, 0xCE, 0x48, 0x83, 0xF8, 0x04};
@@ -1487,14 +1964,13 @@ void ViseGameAdapter::install_boot_gate_hooks() {
     ce_desc.expected_len = static_cast<uint32_t>(kCE60.size());
     const auto s_ce = host_->register_hook(host_->ctx, &ce_desc, &hook_boot_slot_select_ce60_);
 
-    const bool gate_ready = (warn_ok && s_e2 == VISE_OK && s_ce == VISE_OK && save_hooks_installed_);
+    const bool gate_ready = (s_e2 == VISE_OK && s_ce == VISE_OK && save_hooks_installed_);
     g_block_story_threads.store(false, std::memory_order_release);
     g_boot_gate_state.store(
         static_cast<int32_t>(gate_ready ? BootGateState::WaitingForAutoload : BootGateState::Disabled),
         std::memory_order_release);
     write_adapter_log(
-        "BootGate(native in-game selector): ready=" + std::string(gate_ready ? "YES" : "NO") +
-        " warn_verified=" + (warn_ok ? "YES" : "NO") +
+        "BootGate(topmost selector): ready=" + std::string(gate_ready ? "YES" : "NO") +
         " e250=" + std::to_string(static_cast<int>(s_e2)) +
         " ce60=" + std::to_string(static_cast<int>(s_ce)) +
         " scrThread=" + std::to_string(static_cast<int>(s_st)));
@@ -1505,17 +1981,23 @@ void ViseGameAdapter::sync_boot_gate_selection() {
     const auto gs = static_cast<BootGateState>(g_boot_gate_state.load(std::memory_order_acquire));
     if (gs == BootGateState::ChosenCampaign) {
         g_boot_choice_logged.store(true, std::memory_order_release);
-        write_adapter_log(
-            "BootGate selection: ORDINARY CAMPAIGN chosen (text_override=" +
-            std::to_string(g_boot_text_override_status.load()) + "). Passing through 100% vanilla.");
+        write_adapter_log("BootGate selection: ORDINARY CAMPAIGN chosen. Passing through 100% vanilla.");
     } else if (gs == BootGateState::ChosenZombie) {
         g_boot_choice_logged.store(true, std::memory_order_release);
         dedicated_zombie_launch_ = true;
-        boot_action_.clear(); // Open ZombieMode slot submenu so user picks Continue / New Game Slot 1-2 / Load!
+        {
+            std::lock_guard<std::mutex> lk(g_boot_selection_mu);
+            boot_action_ = g_boot_selected_action;
+            boot_slot_ = g_boot_selected_slot;
+            boot_replace_ = g_boot_selected_replace;
+            boot_recover_bak_ = g_boot_selected_recover_bak;
+        }
+        curtain_alpha_ = 1.0f;
+        curtain_fading_out_ = false;
         write_adapter_log(
-            "BootGate selection: ZOMBIE MODE chosen (text_override=" +
-            std::to_string(g_boot_text_override_status.load()) +
-            ", blocked_story_threads=" + std::to_string(g_blocked_story_threads.load()) +
+            "BootGate selection: ZOMBIE DLC chosen (action=" + boot_action_ +
+            " slot=" + std::to_string(boot_slot_) +
+            " blocked_story_threads=" + std::to_string(g_blocked_story_threads.load()) +
             ", SaveGuard+FadeGuard ARMED, campaign autoload skipped).");
     }
 }
@@ -1878,9 +2360,14 @@ bool ViseGameAdapter::begin_world_load(const LoadRequest& req, std::string* err_
     cleanup_active_load_resources();
     active_load_ = req;
     active_load_stage_ = LoadStage::SuppressingCampaign;
-    active_load_detail_ = "Отключение сюжетных триггеров и защита кампании...";
+    active_load_detail_ = "Подготовка мира...";
     load_elapsed_sec_ = 0.0;
     load_settle_sec_ = 0.0;
+    col_ready_settle_sec_ = 0.0;
+    col_became_ready_ = false;
+    curtain_alpha_ = 1.0f;
+    curtain_fading_out_ = false;
+    overlay_open_ = false;
     pending_clean_exit_confirm_ = false;
     write_adapter_log(
         "begin_world_load req=" + std::to_string(req.request_id) +
@@ -1955,7 +2442,16 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
     }
 
     const float active_hdg_deg = native_get_entity_heading_rad(active_ped) * kRadToDeg;
-    const int32_t active_int = native_get_interior_from_entity(active_ped);
+    int32_t active_int = native_get_interior_from_entity(active_ped);
+    if (!native_is_valid_interior(active_int)) {
+        vise_native_ctx_v1 gi{};
+        gi.arg_count = 2;
+        gi.args[0] = pack_f32_pair(ax, ay);
+        gi.args[1] = pack_f32_pair(az, 0.0f);
+        if (invoke_native_checked(vise_natives_1021::GET_INTERIOR_AT_COORDS, gi) && gi.return_count >= 1) {
+            active_int = static_cast<int32_t>(gi.returns[0] & 0xFFFFFFFFULL);
+        }
+    }
     const bool active_in_interior = native_is_valid_interior(active_int);
 
     CharacterSnapshot active_snap{};
@@ -2319,10 +2815,12 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
     if (!active_load_.has_value()) return;
     load_elapsed_sec_ += dt_seconds;
 
-    if (load_elapsed_sec_ > 20.0) {
+    if (load_elapsed_sec_ > 24.0) {
         cleanup_active_load_resources();
+        curtain_alpha_ = 0.0f;
+        curtain_fading_out_ = false;
         active_load_stage_ = LoadStage::TimedOut;
-        active_load_detail_ = "Таймаут подготовки мира и коллизий (20 с)";
+        active_load_detail_ = "Таймаут подготовки мира и коллизий (24 с)";
         write_adapter_log("advance_world_load TIMED OUT at stage=" + std::to_string(static_cast<int>(active_load_stage_)));
         return;
     }
@@ -2414,7 +2912,7 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         ls.arg_count = 4;
         ls.args[0] = pack_f32_pair(tx, ty);
         ls.args[1] = pack_f32_pair(std::max(tz, 50.0f), 0.0f);
-        ls.args[2] = f32_to_cell(60.0f);
+        ls.args[2] = f32_to_cell(140.0f); // wide 140m streaming sphere so neighborhood + props finish loading cleanly
         ls.args[3] = 0;
         load_scene_started_ = invoke_native_checked(vise_natives_1021::LOAD_SCENE_START_SPHERE, ls) &&
                               ls.return_count >= 1 && ls.returns[0] != 0;
@@ -2476,9 +2974,10 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         const bool ground_ready = invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, gz) &&
                                   gz.return_count >= 1 && gz.returns[0] != 0 && std::isfinite(probe_gz);
 
-        if ((scene_ok && interior_ok && (ground_ready || load_elapsed_sec_ >= 2.5)) || load_elapsed_sec_ >= 8.0) {
+        if ((scene_ok && interior_ok && load_elapsed_sec_ >= 1.5 && (ground_ready || load_elapsed_sec_ >= 3.0)) ||
+            load_elapsed_sec_ >= 9.5) {
             active_load_stage_ = LoadStage::PlacingCharacters;
-            active_load_detail_ = "Размещение Джейсона и Люсии и восстановление состояния...";
+            active_load_detail_ = "Подготовка персонажей...";
         }
         return;
     }
@@ -2536,16 +3035,23 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         }
 
         if (dedicated_zombie_launch_) {
+            vise_native_ctx_v1 nls{};
+            nls.arg_count = 1;
+            nls.args[0] = 1;
+            invoke_native_checked(vise_natives_1021::SET_NO_LOADING_SCREEN, nls);
             vise_native_ctx_v1 sls{};
             invoke_native_checked(vise_natives_1021::SHUTDOWN_LOADING_SCREEN, sls);
+            clear_all_screen_fades("placing_chars");
         }
 
         vise_native_ctx_v1 cr{};
         invoke_native_checked(vise_natives_1021::DISPATCH_CAMERA_RESET, cr);
 
         load_settle_sec_ = 0.0;
+        col_ready_settle_sec_ = 0.0;
+        col_became_ready_ = false;
         active_load_stage_ = LoadStage::VerifyingReadiness;
-        active_load_detail_ = "Проверка готовности мира, камеры и управления...";
+        active_load_detail_ = "Прогрузка окружения и текстур...";
         return;
     }
 
@@ -2579,23 +3085,35 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         const bool has_col = invoke_native_checked(vise_natives_1021::HAS_COLLISION_LOADED_AROUND_ENTITY, col_ok) &&
                              col_ok.return_count >= 1 && col_ok.returns[0] != 0;
 
-        if (alive_ok && near_target && (has_col || load_settle_sec_ >= 6.0)) {
-            // Unfreeze ped & restore camera/controls ONLY once collision is confirmed loaded!
+        if (has_col) {
+            if (!col_became_ready_) {
+                col_became_ready_ = true;
+                col_ready_settle_sec_ = 0.0;
+            }
+            col_ready_settle_sec_ += dt_seconds;
+        }
+
+        // Wait for collisions + 2.0s visual streaming settle behind the smooth curtain so objects/textures never pop in!
+        const bool visual_settled = (col_became_ready_ && col_ready_settle_sec_ >= 2.0) || load_settle_sec_ >= 7.5;
+        if (alive_ok && near_target && visual_settled) {
             cleanup_active_load_resources();
             if (dedicated_zombie_launch_) {
                 clear_all_screen_fades("world_ready");
             }
             overlay_open_ = false;
             prev_player_dead_ = false;
+            curtain_fading_out_ = true; // smooth 1.2s cinematic fade-in!
             active_load_stage_ = LoadStage::Ready;
             active_load_detail_ = "Мир готов";
             post_ready_diag_timer_sec_ = 2.0;
             write_adapter_log(
                 "World verified READY at (" + std::to_string(lx) + ", " + std::to_string(ly) + ", " +
-                std::to_string(lz) + ") col=" + (has_col ? "1" : "0"));
+                std::to_string(lz) + ") col=" + (has_col ? "1" : "0") + " settle=" + std::to_string(col_ready_settle_sec_));
             log_visual_diagnostics("ready");
-        } else if (load_settle_sec_ >= 8.0) {
+        } else if (load_settle_sec_ >= 10.0) {
             cleanup_active_load_resources();
+            curtain_alpha_ = 0.0f;
+            curtain_fading_out_ = false;
             active_load_stage_ = LoadStage::Failed;
             active_load_detail_ = "Не подтверждено размещение героя или коллизии после загрузки";
             write_adapter_log("VerifyingReadiness FAILED: alive=" + std::to_string(alive_ok ? 1 : 0) +
@@ -2703,6 +3221,16 @@ void ViseGameAdapter::on_tick(double dt_seconds) {
     advance_world_load(dt_seconds);
     monitor_in_world_events();
 
+    // Smooth 1.2s cubic ease-out fade-in transition once world is fully loaded
+    if (curtain_fading_out_ && curtain_alpha_ > 0.0f) {
+        const float step = static_cast<float>(std::clamp(dt_seconds, 0.0, 0.1)) / 1.2f;
+        curtain_alpha_ = std::max(0.0f, curtain_alpha_ - step);
+        if (curtain_alpha_ <= 0.001f) {
+            curtain_alpha_ = 0.0f;
+            curtain_fading_out_ = false;
+        }
+    }
+
     if (post_ready_diag_timer_sec_ > 0.0) {
         post_ready_diag_timer_sec_ -= dt_seconds;
         if (post_ready_diag_timer_sec_ <= 0.0) {
@@ -2745,7 +3273,19 @@ void ViseGameAdapter::publish_hud_snapshot() {
     if (fsm_->pending_load().has_value()) {
         s.load_stage = fsm_->pending_load()->stage;
         s.load_detail = active_load_detail_;
+        s.is_loading_world = true;
+        if (active_load_stage_ == LoadStage::SuppressingCampaign) s.load_progress = 0.20f;
+        else if (active_load_stage_ == LoadStage::StreamingWorldAndInterior) s.load_progress = 0.55f;
+        else if (active_load_stage_ == LoadStage::PlacingCharacters) s.load_progress = 0.78f;
+        else if (active_load_stage_ == LoadStage::VerifyingReadiness) {
+            s.load_progress = std::min(0.98f, 0.80f + static_cast<float>(col_ready_settle_sec_ / 2.2) * 0.18f);
+        } else {
+            s.load_progress = 1.0f;
+        }
     }
+    // Smooth cubic ease-out curve for the fade-in curtain
+    const float lin = std::clamp(curtain_alpha_, 0.0f, 1.0f);
+    s.curtain_alpha = lin * lin * (3.0f - 2.0f * lin);
 
     if (diagnostic_open_ && natives_capable_) {
         const EntityGuid ped = native_player_ped();
@@ -2793,8 +3333,26 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
         }
     };
 
+    // 0. Full-screen smooth Rockstar-style loading & cinematic fade-in curtain
+    if (snap.curtain_alpha > 0.005f) {
+        draw->draw_rect(draw->ctx, 0.0f, 0.0f, vw, vh, 0.03f, 0.04f, 0.06f, snap.curtain_alpha, 0.0f);
+        if (snap.is_loading_world && snap.curtain_alpha > 0.45f) {
+            const float a = snap.curtain_alpha;
+            const float bar_w = 340.0f * sc;
+            const float bar_h = 4.0f * sc;
+            const float bx = vw - bar_w - 56.0f * sc;
+            const float by = vh - 64.0f * sc;
+            draw_str(bx, by - 46.0f * sc, "ЗОМБИ DLC", 24.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.96f, 0.96f, 0.98f, a);
+            draw_str(bx, by - 22.0f * sc, snap.load_detail.empty() ? std::string("Загрузка мира...") : snap.load_detail,
+                     15.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.72f, 0.76f, 0.84f, a);
+            draw->draw_rect(draw->ctx, bx, by, bar_w, bar_h, 1.0f, 1.0f, 1.0f, 0.18f * a, 2.0f * sc);
+            draw->draw_rect(draw->ctx, bx, by, bar_w * std::clamp(snap.load_progress, 0.08f, 1.0f), bar_h,
+                            0.90f, 0.24f, 0.26f, 0.95f * a, 2.0f * sc);
+        }
+    }
+
     // 1. Always-visible native-matched main-menu entry badge when closed (no F8 required!)
-    if (snap.entry_badge_visible) {
+    if (snap.entry_badge_visible && snap.curtain_alpha <= 0.05f) {
         const float bx = 32.0f * sc;
         const float by = vh - 118.0f * sc;
         const float bw = 390.0f * sc;
