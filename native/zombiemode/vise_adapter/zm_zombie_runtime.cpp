@@ -266,38 +266,6 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
 
     const ZombieTierSpec spec = ZombieOutbreakEngine::tier_spec(tier);
 
-    // Ensure zombie ped is 100% visible (mirrors VISE scarlett::set_entity_visibility_safe)
-    {
-        vise_native_ctx_v1 ra{};
-        ra.arg_count = 2;
-        ra.args[0] = ped.lo;
-        ra.args[1] = ped.hi;
-        invoke_native_checked(vise_natives_1021::RESET_ENTITY_ALPHA, ra);
-
-        vise_native_ctx_v1 sa{};
-        sa.arg_count = 4;
-        sa.args[0] = ped.lo;
-        sa.args[1] = ped.hi;
-        sa.args[2] = 255u;
-        sa.args[3] = 0;
-        invoke_native_checked(vise_natives_1021::SET_ENTITY_ALPHA, sa);
-
-        vise_native_ctx_v1 vis1{};
-        vis1.arg_count = 3;
-        vis1.args[0] = ped.lo;
-        vis1.args[1] = ped.hi;
-        vis1.args[2] = 1;
-        invoke_native_checked(vise_natives_1021::SET_ENTITY_VISIBLE, vis1);
-
-        vise_native_ctx_v1 vis2{};
-        vis2.arg_count = 4;
-        vis2.args[0] = ped.lo;
-        vis2.args[1] = ped.hi;
-        vis2.args[2] = 1;
-        vis2.args[3] = 1;
-        invoke_native_checked(vise_natives_1021::SET_ENTITY_VISIBLE_REAL, vis2);
-    }
-
     // Clear tasks so the newly turned zombie gets up cleanly off the ground
     {
         vise_native_ctx_v1 clr{};
@@ -319,29 +287,10 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         invoke_native_checked(vise_natives_1021::WEAPON_REMOVE_ALL_OF_CATEGORY, rmw);
     }
 
-    // Guarded health setup: ONLY call SET_PED_MAX_HEALTH / SET_ENTITY_HEALTH if GET_ENTITY_HEALTH > 0
-    // (proves CPedHealthComponent is allocated & non-null, preventing +0x1A44954 NULL+0x20 fault!)
-    const int32_t cur_hp = native_get_entity_health(ped);
-    if (cur_hp > 0) {
-        vise_native_ctx_v1 mh{};
-        mh.arg_count = 3;
-        mh.args[0] = ped.lo;
-        mh.args[1] = ped.hi;
-        mh.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(spec.max_health));
-        invoke_native_checked(vise_natives_1021::PED_SET_PED_MAX_HEALTH, mh);
-
-        vise_native_ctx_v1 hp{};
-        hp.arg_count = 7;
-        hp.args[0] = ped.lo;
-        hp.args[1] = ped.hi;
-        hp.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(spec.max_health));
-        hp.args[3] = 0;
-        hp.args[4] = 0;
-        hp.args[5] = 0;
-        hp.args[6] = 0;
-        invoke_native_checked(vise_natives_1021::SET_ENTITY_HEALTH, hp);
-    }
-
+    // IMPORTANT (1.0.2.1 crash fix verified at +0x1A44954):
+    // Do NOT call PED::SET_PED_MAX_HEALTH (0x04BD9830) or ENTITY::SET_ENTITY_HEALTH (0x03C13BE0) on ambient AI peds!
+    // Some ambient/low-LOD peds lack ECS component 0x145049640, causing NULL+0x20 AV inside 0x141A44954 and locking g_NativeMutex.
+    // Instead, tune zombie toughness safely via PCF_NoCriticalHits + DisableBulletReactions + ragdoll blocking flags below!
     {
         vise_native_ctx_v1 mr{};
         mr.arg_count = 3;
