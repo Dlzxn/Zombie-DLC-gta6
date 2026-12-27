@@ -19,9 +19,7 @@ namespace zm {
 namespace {
 
 // CRITICAL FOR RAGE9 / GTA VI 1.0.2.1:
-// EntityGuid is 16 bytes {lo, hi}. In 1.0.2.1, `lo` is often a shared type/prefix word
-// (e.g. 0xF6FCCC2C225BA07E across peds!), while `hi` carries the unique pool slot & generation.
-// ALWAYS mix BOTH lo and hi into a collision-free 64-bit key (never key on `lo` alone!).
+// EntityGuid is 16 bytes {lo, hi}. `lo` is often a shared type/prefix word, while `hi` holds the unique handle.
 inline uint64_t entity_guid_key(uint64_t lo, uint64_t hi) {
     if (lo == 0 && hi == 0) return 0;
     uint64_t x = lo ^ (hi * 0x9E3779B97F4A7C15ULL) ^ (hi >> 23);
@@ -44,45 +42,75 @@ inline uint64_t f32_to_cell_zr(float v) {
     return static_cast<uint64_t>(bits);
 }
 
-// Verified GTA VI 1.0.2.1 curated human MM3-64 ped models (from VISE v1.1.0 kPedQuickPicks + ped_catalog_data.hpp)
-inline constexpr std::array<uint64_t, 6> kWalkerRunnerModels = {{
-    0x903978ED51A7B94AULL, // s_m_x_aa_emt_00 (Paramedic / EMT)
-    0x905A787467808668ULL, // s_m_x_vc_policedispatch_00 (Vice City Police)
-    0xF9F15F93B83EE75DULL, // s_f_x_vb_policebeach_00 (Vice Beach Police Female)
-    0xA5624D7F943BF2D0ULL, // s_m_x_aa_parkranger_00 (Park Ranger)
-    0x49CBEA11ECC603FCULL, // s_m_x_vd_firefighteruniform_00 (Firefighter)
+// Diverse verified GTA VI 1.0.2.1 citizen & responder MM3-64 ped models (for Shambler/Fast/Sprinter/Survivor spawns)
+inline constexpr std::array<uint64_t, 12> kDiverseHumanModels = {{
     0xE4E40736E366D491ULL, // a_m_y_kl_genpop_casual_mixed_mid_00 (Key Lento local)
+    0x508FB07AF4A65DF1ULL, // a_m_o_aa_genpopruralretiree_mixed_mixed_mid_00
+    0x5CAAD4E2E9561012ULL, // a_m_o_aa_activewear_casual_mixed_mid_00
+    0xFD8BE3600D59CC8BULL, // a_m_m_aa_touristhigh_mixed_mixed_high_00
+    0x2C78F1C4056EE13EULL, // a_f_o_aa_genpopruralretiree_mixed_mixed_mid_00
+    0x4F33141A79CA42D0ULL, // a_f_o_aa_activewear_casual_mixed_mid_00
+    0x7CA631FEDD1F9B70ULL, // a_f_m_aa_touristhigh_mixed_mixed_high_00
+    0x0B2A5CF2B5C3D28EULL, // a_f_o_aa_retireebeachlocal_casual_mixed_mid_00
+    0x903978ED51A7B94AULL, // s_m_x_aa_emt_00 (Paramedic)
+    0x905A787467808668ULL, // s_m_x_vc_policedispatch_00 (Police)
+    0xF9F15F93B83EE75DULL, // s_f_x_vb_policebeach_00 (Police Female)
+    0x49CBEA11ECC603FCULL, // s_m_x_vd_firefighteruniform_00 (Firefighter)
 }};
-inline constexpr uint64_t kBruteModel = 0xE30935864A8FDB5AULL; // s_m_x_aa_armoredswat_00 (Armored SWAT Brute!)
 
-// Binary-verified GTA VI 1.0.2.1 RagdollParams passed by pointer to PED::_REQUEST_RAGDOLL_FOR_PED (0x04BD49E0 -> 0x04BE4600)
+// Huge / heavy / large / muscular verified GTA VI 1.0.2.1 ped skins for Tier 4 Heavy Zombies!
+inline constexpr std::array<uint64_t, 7> kHeavyGiantModels = {{
+    0xD7BAD4E7696DAD03ULL, // a_m_x_aa_mudpark_casual_heavy_mid_00 (Huge heavy guy)
+    0x4E3AFE31326EF34FULL, // a_m_y_aa_touristglam_casual_heavy_mid_00 (Large heavy male)
+    0xF3084B25783C39DDULL, // a_f_x_aa_mudpark_casual_heavy_mid_00 (Large heavy female)
+    0xF63449A8E51DB6A3ULL, // s_m_m_aa_bouncerhigh_00 (Huge club bouncer)
+    0x3B0B638338D40714ULL, // s_m_x_aa_bouncerlow_00 (Heavy bouncer)
+    0x0FEB4E18559AAB0EULL, // cs_big_mike (Big Mike)
+    0xF1E441649D940C24ULL, // cs_manny_muscles (Giant bodybuilder)
+}};
+
+// Verified GTA VI 1.0.2.1 survivor defense weapons (pistols + bats + knives + hammers from weapon_catalog.hpp)
+inline constexpr std::array<uint32_t, 10> kSurvivorWeapons = {{
+    0x5875B5DCu, // Klose K17 (pistol)
+    0x63701876u, // Duke 1922 (pistol)
+    0xB46F4EFEu, // Girardi ES18 (pistol)
+    0xA0F6D6A7u, // Scorpio Nipper .38 (pistol)
+    0x63900E61u, // Duke Mustang .357 (revolver)
+    0x29E48687u, // Baseball Bat
+    0xA856495Au, // Aluminum Bat
+    0x304358EDu, // Baton
+    0x4969611Cu, // Combat Knife
+    0xF59F9D17u, // Claw Hammer
+}};
+
+// Verified GTA VI 1.0.2.1 RagdollParams passed by pointer to PED::_REQUEST_RAGDOLL_FOR_PED (0x04BD49E0 -> 0x04BE4600)
 struct alignas(16) RagdollParams1021 {
-    uint32_t type_hash = vise_natives_1021::RAGDOLL_TYPE_RELAX; // +0x00
-    int32_t  min_time_ms = 4500;                                // +0x04
-    int32_t  max_time_ms = 7500;                                // +0x08
-    int32_t  reserved[29]{};                                    // pad to 128B (16 cells) safely zeroed
+    uint32_t type_hash = vise_natives_1021::RAGDOLL_TYPE_RELAX;
+    int32_t  min_time_ms = 5500;
+    int32_t  max_time_ms = 9000;
+    int32_t  reserved[29]{};
 };
 static_assert(sizeof(RagdollParams1021) == 128u);
 
 // Binary-verified GTA VI 1.0.2.1 packed 0x50-byte struct for TASK::TASK_GO_STRAIGHT_TO_COORD (0x044C5BE0 -> 0x044E7260)
 #pragma pack(push, 4)
 struct GoStraightToCoordParams1021 {
-    float    x = 0.0f;                      // +0x00
-    float    y = 0.0f;                      // +0x04
-    float    z = 0.0f;                      // +0x08
-    float    pad0 = 0.0f;                   // +0x0C
-    float    move_blend_ratio = 1.5f;       // +0x10 (walk=1.0, run=2.0, sprint=3.0)
-    int32_t  timeout_ms = -1;               // +0x14 (MUST be -1 or > 0; 0 silently aborts!)
-    uint8_t  stop_at_end = 0;               // +0x18
-    uint8_t  pad1[3]{};                     // +0x19..+0x1B
-    float    distance_to_slide = 0.5f;      // +0x1C
-    float    target_heading_rad = 40000.0f; // +0x20
-    uint32_t look_at_ent_words[4]{};        // +0x24..+0x33
-    uint8_t  pad2[12]{};                    // +0x34..+0x3F
-    float    look_at_x = 0.0f;              // +0x40
-    float    look_at_y = 0.0f;              // +0x44
-    float    look_at_z = 0.0f;              // +0x48
-    float    pad3 = 0.0f;                   // +0x4C
+    float    x = 0.0f;
+    float    y = 0.0f;
+    float    z = 0.0f;
+    float    pad0 = 0.0f;
+    float    move_blend_ratio = 1.5f;
+    int32_t  timeout_ms = -1;
+    uint8_t  stop_at_end = 0;
+    uint8_t  pad1[3]{};
+    float    distance_to_slide = 0.5f;
+    float    target_heading_rad = 40000.0f;
+    uint32_t look_at_ent_words[4]{};
+    uint8_t  pad2[12]{};
+    float    look_at_x = 0.0f;
+    float    look_at_y = 0.0f;
+    float    look_at_z = 0.0f;
+    float    pad3 = 0.0f;
 };
 #pragma pack(pop)
 static_assert(sizeof(GoStraightToCoordParams1021) == 0x50u);
@@ -105,15 +133,28 @@ inline constexpr int32_t kCaCanFightArmedPedsWhenNotArmed = 23;
 inline constexpr int32_t kCaDisableBulletReactions        = 38;
 inline constexpr int32_t kCaDisableFleeFromCombat         = 43;
 inline constexpr int32_t kCaFleeInVehicle                 = 65;
+inline constexpr int32_t kCaUseInfiniteClips              = 107;
 
 // Verified GTA VI 1.0.2.1 eRagdollBlockingFlags
 inline constexpr uint32_t kRbfBulletImpact = 0x000001u;
 inline constexpr uint32_t kRbfMelee        = 0x000080u;
 
+inline constexpr uint32_t kRelGroupSurvivorHash = 0x53555256u; // "SURV" armed survivors allied with player!
+
+// Known RAGE head / neck bone tags & JOAAT32 hashes (0x6686685C is invalid default from 0x144BDD7A6)
+inline bool is_head_or_neck_bone(uint32_t bone) {
+    if (bone == 0u || bone == 0x6686685Cu) return false;
+    return bone == 31086u      // SKEL_Head tag (0x796E)
+        || bone == 39317u      // SKEL_Neck_1 tag (0x9995)
+        || bone == 0x5C57u     // SKEL_Head alt
+        || bone == 0x67F2FCBBu // joaat("SKEL_Head")
+        || bone == 0x6B52B313u // joaat("SKEL_Neck_1")
+        || bone == 0x0000796Eu;
+}
+
 } // namespace
 
 void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSaveData>& snap) {
-    // Release any tracked VISE spawn requests before clearing
     for (const auto& req : pending_zombie_spawns_) {
         if (req.request_id != 0 && natives_capable_) {
             vise_native_ctx_v1 rel{};
@@ -135,7 +176,9 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
     last_task_order_ms_.clear();
     hostile_rel_groups_.clear();
     zombie_rel_group_ready_ = false;
+    survivor_rel_group_hash_ = 0;
     zombie_scan_accum_sec_ = 0.0;
+    heavy_spawn_cooldown_sec_ = 12.0;
     in_world_elapsed_sec_ = 0.0;
     ambient_outbreak_seeded_ = false;
     bite_flash_alpha_ = 0.0f;
@@ -146,9 +189,9 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
     last_pool_ped_count_ = 0;
     last_nearby_living_npcs_ = 0;
     write_adapter_log(
-        "ZombieOutbreakEngine initialized: jason_inf=" + std::to_string(zombie_engine_.hero_infection_pct(HeroId::Jason)) +
-        "% lucia_inf=" + std::to_string(zombie_engine_.hero_infection_pct(HeroId::Lucia)) +
-        "% medkits=" + std::to_string(zombie_engine_.medkit_count()));
+        "ZombieOutbreakEngine initialized (80/20 city outbreak + sparse traffic + 4 zombie classes): jason_inf=" +
+        std::to_string(zombie_engine_.hero_infection_pct(HeroId::Jason)) + "% medkits=" +
+        std::to_string(zombie_engine_.medkit_count()));
 }
 
 void ViseGameAdapter::show_zombie_subtitle(const std::string& utf8_text, int32_t duration_ms) {
@@ -162,30 +205,65 @@ void ViseGameAdapter::show_zombie_subtitle(const std::string& utf8_text, int32_t
     invoke_native_checked(vise_natives_1021::VISE_SHOW_SUBTITLE, sub);
 }
 
+void ViseGameAdapter::apply_sparse_apocalypse_traffic() const {
+    if (!natives_capable_) return;
+    // Significantly reduced car traffic (sparse surviving drivers ~18%, parked ~30%), lively street peds (1.0x)
+    auto set_f = [&](uint64_t h, float v) {
+        vise_native_ctx_v1 c{};
+        c.arg_count = 1;
+        c.args[0] = f32_to_cell_zr(v);
+        invoke_native_checked(h, c);
+    };
+    set_f(vise_natives_1021::VEH_SET_DENSITY_MULT_FRAME, 0.18f);
+    set_f(vise_natives_1021::VEH_SET_RANDOM_DENSITY_MULT_FRAME, 0.18f);
+    set_f(vise_natives_1021::VEH_SET_DENSITY_ON_ROADS_FRAME, 0.18f);
+    set_f(vise_natives_1021::VEH_SET_PARKED_DENSITY_MULT_FRAME, 0.30f);
+    set_f(vise_natives_1021::PED_SET_DENSITY_MULT_FRAME, 1.05f);
+}
+
 void ViseGameAdapter::ensure_zombie_relationship_group(uint32_t live_rel_hash) {
     if (!natives_capable_) return;
     if (!zombie_rel_group_ready_) {
-        uint32_t out_hash = vise_natives_1021::REL_GROUP_ZOMBIE_HASH;
-        vise_native_ctx_v1 add{};
-        add.arg_count = 2;
-        add.args[0] = vise_natives_1021::REL_GROUP_ZOMBIE_HASH;
-        add.args[1] = reinterpret_cast<uint64_t>(&out_hash);
-        if (invoke_native_checked(vise_natives_1021::PED_ADD_RELATIONSHIP_GROUP, add)) {
-            zombie_rel_group_hash_ = (out_hash != 0) ? out_hash : vise_natives_1021::REL_GROUP_ZOMBIE_HASH;
+        uint32_t out_z = vise_natives_1021::REL_GROUP_ZOMBIE_HASH;
+        vise_native_ctx_v1 add_z{};
+        add_z.arg_count = 2;
+        add_z.args[0] = vise_natives_1021::REL_GROUP_ZOMBIE_HASH;
+        add_z.args[1] = reinterpret_cast<uint64_t>(&out_z);
+        if (invoke_native_checked(vise_natives_1021::PED_ADD_RELATIONSHIP_GROUP, add_z)) {
+            zombie_rel_group_hash_ = (out_z != 0) ? out_z : vise_natives_1021::REL_GROUP_ZOMBIE_HASH;
             zombie_rel_group_ready_ = true;
 
-            vise_native_ctx_v1 self_rel{};
-            self_rel.arg_count = 3;
-            self_rel.args[0] = static_cast<uint64_t>(vise_natives_1021::ACQUAINTANCE_RESPECT);
-            self_rel.args[1] = zombie_rel_group_hash_;
-            self_rel.args[2] = zombie_rel_group_hash_;
-            invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, self_rel);
-            write_adapter_log("ZombieRelationshipGroup registered: hash=0x" +
-                              ([](uint32_t v) { char b[16]{}; std::snprintf(b, sizeof(b), "%08X", v); return std::string(b); })(zombie_rel_group_hash_));
+            uint32_t out_s = kRelGroupSurvivorHash;
+            vise_native_ctx_v1 add_s{};
+            add_s.arg_count = 2;
+            add_s.args[0] = kRelGroupSurvivorHash;
+            add_s.args[1] = reinterpret_cast<uint64_t>(&out_s);
+            if (invoke_native_checked(vise_natives_1021::PED_ADD_RELATIONSHIP_GROUP, add_s)) {
+                survivor_rel_group_hash_ = (out_s != 0) ? out_s : kRelGroupSurvivorHash;
+            }
+
+            auto set_rel = [&](int32_t rel, uint32_t g1, uint32_t g2) {
+                if (g1 == 0 || g2 == 0) return;
+                vise_native_ctx_v1 r{};
+                r.arg_count = 3;
+                r.args[0] = static_cast<uint64_t>(rel);
+                r.args[1] = g1;
+                r.args[2] = g2;
+                invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, r);
+            };
+            // Zombies respect zombies; Survivors respect survivors; Zombies <-> Survivors HATE!
+            set_rel(vise_natives_1021::ACQUAINTANCE_RESPECT, zombie_rel_group_hash_, zombie_rel_group_hash_);
+            if (survivor_rel_group_hash_ != 0) {
+                set_rel(vise_natives_1021::ACQUAINTANCE_RESPECT, survivor_rel_group_hash_, survivor_rel_group_hash_);
+                set_rel(vise_natives_1021::ACQUAINTANCE_HATE, zombie_rel_group_hash_, survivor_rel_group_hash_);
+                set_rel(vise_natives_1021::ACQUAINTANCE_HATE, survivor_rel_group_hash_, zombie_rel_group_hash_);
+            }
+            write_adapter_log("Relationship groups registered: ZOMBIE & SURVIVOR");
         }
     }
 
-    if (!zombie_rel_group_ready_ || live_rel_hash == 0 || live_rel_hash == zombie_rel_group_hash_) {
+    if (!zombie_rel_group_ready_ || live_rel_hash == 0 ||
+        live_rel_hash == zombie_rel_group_hash_ || live_rel_hash == survivor_rel_group_hash_) {
         return;
     }
     if (hostile_rel_groups_.find(live_rel_hash) != hostile_rel_groups_.end()) {
@@ -193,24 +271,26 @@ void ViseGameAdapter::ensure_zombie_relationship_group(uint32_t live_rel_hash) {
     }
     hostile_rel_groups_.insert(live_rel_hash);
 
-    vise_native_ctx_v1 h1{};
-    h1.arg_count = 3;
-    h1.args[0] = static_cast<uint64_t>(vise_natives_1021::ACQUAINTANCE_HATE);
-    h1.args[1] = zombie_rel_group_hash_;
-    h1.args[2] = live_rel_hash;
-    invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, h1);
-
-    vise_native_ctx_v1 h2{};
-    h2.arg_count = 3;
-    h2.args[0] = static_cast<uint64_t>(vise_natives_1021::ACQUAINTANCE_HATE);
-    h2.args[1] = live_rel_hash;
-    h2.args[2] = zombie_rel_group_hash_;
-    invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, h2);
+    auto set_rel = [&](int32_t rel, uint32_t g1, uint32_t g2) {
+        if (g1 == 0 || g2 == 0) return;
+        vise_native_ctx_v1 r{};
+        r.arg_count = 3;
+        r.args[0] = static_cast<uint64_t>(rel);
+        r.args[1] = g1;
+        r.args[2] = g2;
+        invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, r);
+    };
+    set_rel(vise_natives_1021::ACQUAINTANCE_HATE, zombie_rel_group_hash_, live_rel_hash);
+    set_rel(vise_natives_1021::ACQUAINTANCE_HATE, live_rel_hash, zombie_rel_group_hash_);
+    if (survivor_rel_group_hash_ != 0) {
+        // Armed survivors are friendly to player & ordinary civilians (never shoot player unprovoked!)
+        set_rel(vise_natives_1021::ACQUAINTANCE_RESPECT, survivor_rel_group_hash_, live_rel_hash);
+        set_rel(vise_natives_1021::ACQUAINTANCE_RESPECT, live_rel_hash, survivor_rel_group_hash_);
+    }
 }
 
 void ViseGameAdapter::trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms) {
     if (!native_does_entity_exist(ped) || native_is_entity_dead(ped) || native_is_ped_in_any_vehicle(ped)) return;
-    // Clear any blocking flags & tasks so ragdoll collapse ALWAYS takes effect immediately!
     {
         vise_native_ctx_v1 crb{};
         crb.arg_count = 3;
@@ -237,7 +317,7 @@ void ViseGameAdapter::trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_m
 
     RagdollParams1021 params{};
     params.type_hash = vise_natives_1021::RAGDOLL_TYPE_RELAX;
-    params.min_time_ms = std::clamp(min_ms, 2500, 12000);
+    params.min_time_ms = std::clamp(min_ms, 3000, 12000);
     params.max_time_ms = std::clamp(max_ms, params.min_time_ms, 15000);
 
     vise_native_ctx_v1 req{};
@@ -247,19 +327,18 @@ void ViseGameAdapter::trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_m
     req.args[2] = reinterpret_cast<uint64_t>(&params);
     invoke_native_checked(vise_natives_1021::PED_REQUEST_RAGDOLL_FOR_PED, req);
 
-    // Subtle downward stumble velocity so a standing ped visibly crumples to the pavement
+    // Subtle downward stumble velocity so a standing ped visibly crumples onto the pavement
     vise_native_ctx_v1 vel{};
     vel.arg_count = 4;
     vel.args[0] = ped.lo;
     vel.args[1] = ped.hi;
-    vel.args[2] = pack_f32_pair_zr(0.4f, 0.4f);
+    vel.args[2] = pack_f32_pair_zr(0.35f, 0.35f);
     vel.args[3] = pack_f32_pair_zr(-1.8f, 0.0f);
     invoke_native_checked(vise_natives_1021::SET_ENTITY_VELOCITY, vel);
 }
 
 void ViseGameAdapter::play_ped_pain_groan(EntityGuid ped, int32_t pain_id) {
     if (!native_does_entity_exist(ped) || native_is_entity_dead(ped)) return;
-    // Verified 1.0.2.1 PLAY_PAIN range is strictly 0..13 (cmp edx, 0xD at 0x04C0DA6F)
     const int32_t clamped_id = std::clamp(pain_id, 0, 13);
     vise_native_ctx_v1 p{};
     p.arg_count = 5;
@@ -273,15 +352,79 @@ void ViseGameAdapter::play_ped_pain_groan(EntityGuid ped, int32_t pain_id) {
 
 void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float /*bluing_progress*/, int /*visual_stage*/) {
     if (!native_does_entity_exist(ped) || native_is_entity_dead(ped)) return;
-    // NOTE: Do NOT call AUDIO::SET_PED_IS_DRUNK (0x04BF8F30 -> NULL+0xE48 crash)
-    // and do NOT call ENTITY::_SET_LIQUID_TINT_INDEX_FOR_ENTITY (0x65813967860DE210 -> breaks entity visibility!).
-    // Hook point ready for verified PED::APPLY_PED_DAMAGE_PACK hashes from RE Pass #2.
+    // Hook point ready for verified PED::APPLY_PED_DAMAGE_PACK hashes from RE Pass #3.
+}
+
+void ViseGameAdapter::configure_ped_as_armed_survivor(EntityGuid ped, int32_t weapon_roll) {
+    if (!native_does_entity_exist(ped) || native_is_entity_dead(ped)) return;
+    {
+        vise_native_ctx_v1 is_pl{};
+        is_pl.arg_count = 2;
+        is_pl.args[0] = ped.lo;
+        is_pl.args[1] = ped.hi;
+        if (invoke_native_checked(vise_natives_1021::PED_IS_PED_A_PLAYER, is_pl) &&
+            is_pl.return_count >= 1 && is_pl.returns[0] != 0) {
+            return;
+        }
+    }
+
+    // Arm survivor with a random verified pistol / revolver / bat / knife / hammer via VISE::_GIVE_ITEM_TO_PED!
+    const uint32_t weapon_hash = kSurvivorWeapons[static_cast<size_t>(std::abs(weapon_roll)) % kSurvivorWeapons.size()];
+    {
+        vise_native_ctx_v1 giv{};
+        giv.arg_count = 5;
+        giv.args[0] = ped.lo;
+        giv.args[1] = ped.hi;
+        giv.args[2] = weapon_hash;
+        giv.args[3] = 1; // count = 1
+        giv.args[4] = 2; // ItemGiveFit::swap_remove
+        invoke_native_checked(vise_natives_1021::VISE_GIVE_ITEM_TO_PED, giv);
+    }
+
+    auto set_ca = [&](int32_t attr, bool val) {
+        vise_native_ctx_v1 c{};
+        c.arg_count = 4;
+        c.args[0] = ped.lo;
+        c.args[1] = ped.hi;
+        c.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(attr));
+        c.args[3] = val ? 1 : 0;
+        invoke_native_checked(vise_natives_1021::PED_SET_PED_COMBAT_ATTRIBUTES, c);
+    };
+    set_ca(kCaAlwaysFight, true);
+    set_ca(kCaAlwaysFlee, false);
+    set_ca(kCaCanFightArmedPedsWhenNotArmed, true);
+    set_ca(kCaUseInfiniteClips, true);
+
+    {
+        vise_native_ctx_v1 fl{};
+        fl.arg_count = 4;
+        fl.args[0] = ped.lo;
+        fl.args[1] = ped.hi;
+        fl.args[2] = 0;
+        fl.args[3] = 0;
+        invoke_native_checked(vise_natives_1021::PED_SET_PED_FLEE_ATTRIBUTES, fl);
+
+        vise_native_ctx_v1 ca{};
+        ca.arg_count = 3;
+        ca.args[0] = ped.lo;
+        ca.args[1] = ped.hi;
+        ca.args[2] = 1; // Average combat skill
+        invoke_native_checked(vise_natives_1021::PED_SET_PED_COMBAT_ABILITY, ca);
+    }
+
+    if (survivor_rel_group_hash_ != 0) {
+        vise_native_ctx_v1 rg{};
+        rg.arg_count = 3;
+        rg.args[0] = ped.lo;
+        rg.args[1] = ped.hi;
+        rg.args[2] = survivor_rel_group_hash_;
+        invoke_native_checked(vise_natives_1021::PED_SET_PED_RELATIONSHIP_GROUP, rg);
+    }
 }
 
 void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
     if (!native_does_entity_exist(ped) || native_is_entity_dead(ped) || native_is_ped_in_any_vehicle(ped)) return;
 
-    // Never turn a player protagonist into an AI zombie!
     {
         vise_native_ctx_v1 is_pl{};
         is_pl.arg_count = 2;
@@ -295,8 +438,14 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
 
     const ZombieTierSpec spec = ZombieOutbreakEngine::tier_spec(tier);
 
-    // Clear tasks so the newly turned zombie gets up cleanly off the ground
+    // Allow newly turned ped to get up cleanly off the ground
     {
+        vise_native_ctx_v1 ub{};
+        ub.arg_count = 2;
+        ub.args[0] = ped.lo;
+        ub.args[1] = ped.hi;
+        invoke_native_checked(vise_natives_1021::PED_UNBLOCK_GETUP, ub);
+
         vise_native_ctx_v1 clr{};
         clr.arg_count = 4;
         clr.args[0] = ped.lo;
@@ -316,10 +465,7 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         invoke_native_checked(vise_natives_1021::WEAPON_REMOVE_ALL_OF_CATEGORY, rmw);
     }
 
-    // IMPORTANT (1.0.2.1 crash fix verified at +0x1A44954):
-    // Do NOT call PED::SET_PED_MAX_HEALTH (0x04BD9830) or ENTITY::SET_ENTITY_HEALTH (0x03C13BE0) on ambient AI peds!
-    // Some ambient/low-LOD peds lack ECS component 0x145049640, causing NULL+0x20 AV inside 0x141A44954 and locking g_NativeMutex.
-    // Instead, tune zombie toughness safely via PCF_NoCriticalHits + DisableBulletReactions + ragdoll blocking flags below!
+    // Safe 1.0.2.1 speed & incoming damage toughness (100% NULL-safe; NEVER calls SET_PED_MAX_HEALTH!)
     {
         vise_native_ctx_v1 mr{};
         mr.arg_count = 3;
@@ -327,9 +473,17 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         mr.args[1] = ped.hi;
         mr.args[2] = f32_to_cell_zr(spec.move_rate);
         invoke_native_checked(vise_natives_1021::PED_SET_PED_MOVE_RATE_OVERRIDE, mr);
+
+        if (std::fabs(spec.incoming_damage_mult - 1.0f) > 0.01f) {
+            vise_native_ctx_v1 dm{};
+            dm.arg_count = 3;
+            dm.args[0] = ped.lo;
+            dm.args[1] = ped.hi;
+            dm.args[2] = f32_to_cell_zr(spec.incoming_damage_mult);
+            invoke_native_checked(vise_natives_1021::PED_SET_TOTAL_DAMAGE_MODIFIER, dm);
+        }
     }
 
-    // Verified 1.0.2.1 ePedScriptConfigFlags
     auto set_cfg = [&](int32_t flag_id, bool val) {
         vise_native_ctx_v1 c{};
         c.arg_count = 4;
@@ -346,9 +500,9 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
     set_cfg(kPcfKeepTasksAfterCleanUp, true);
     set_cfg(kPcfInfiniteStamina, true);
     set_cfg(kPcfDisableTalk, true);
-    set_cfg(kPcfNoCriticalHits, spec.resist_headshots);
+    // Heavy resists the 1st headshot; flipped to false after 1st headshot so 2nd bullet kills!
+    set_cfg(kPcfNoCriticalHits, spec.resist_first_headshot);
 
-    // Verified 1.0.2.1 eCombatAttributes (matches VISE trainer.cpp:5050 + unarmed melee)
     auto set_ca = [&](int32_t attr, bool val) {
         vise_native_ctx_v1 c{};
         c.arg_count = 4;
@@ -422,22 +576,6 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         invoke_native_checked(vise_natives_1021::PED_SET_PED_RELATIONSHIP_GROUP, rg);
     }
 
-    // Immediately engage player if nearby so newly spawned/turned zombies attack right away!
-    const EntityGuid player_ped = native_player_ped();
-    if (native_does_entity_exist(player_ped) && !native_is_entity_dead(player_ped)) {
-        vise_native_ctx_v1 tc{};
-        tc.arg_count = 8;
-        tc.args[0] = ped.lo;
-        tc.args[1] = ped.hi;
-        tc.args[2] = player_ped.lo;
-        tc.args[3] = player_ped.hi;
-        tc.args[4] = 0;      // combatFlags
-        tc.args[5] = 0;      // threatFlags (exact VISE trainer.cpp:5060!)
-        tc.args[6] = 15000u; // POSITIVE durMs (NEVER -1 — engine multiplies by 0.001f!)
-        tc.args[7] = 0;
-        invoke_native_checked(vise_natives_1021::TASK_TASK_COMBAT_PED, tc);
-    }
-
     {
         vise_native_ctx_v1 kt{};
         kt.arg_count = 3;
@@ -454,7 +592,6 @@ void ViseGameAdapter::order_zombie_combat(EntityGuid zombie_ped, EntityGuid targ
     if (!native_does_entity_exist(zombie_ped) || !native_does_entity_exist(target_ped)) return;
     if (native_is_entity_dead(zombie_ped) || native_is_ped_in_any_vehicle(zombie_ped)) return;
 
-    // Don't interrupt an active melee/combat task if zombie is already fighting this target!
     {
         vise_native_ctx_v1 ic{};
         ic.arg_count = 4;
@@ -474,7 +611,7 @@ void ViseGameAdapter::order_zombie_combat(EntityGuid zombie_ped, EntityGuid targ
     if (now_ms - last < 1800u) return;
     last = now_ms;
 
-    // Exact VISE live-verified 1.0.2.1 TASK_COMBAT_PED args (trainer.cpp:5060: positive ms!)
+    // Exact VISE live-verified 1.0.2.1 TASK_COMBAT_PED args (positive ms!)
     vise_native_ctx_v1 tc{};
     tc.arg_count = 8;
     tc.args[0] = zombie_ped.lo;
@@ -495,62 +632,12 @@ void ViseGameAdapter::order_zombie_combat(EntityGuid zombie_ped, EntityGuid targ
     invoke_native_checked(vise_natives_1021::PED_SET_PED_KEEP_TASK, kt);
 }
 
-void ViseGameAdapter::collect_zombie_screen_markers(std::vector<HudRenderSnapshot::WorldMarker>& out_markers) const {
-    out_markers.clear();
-    if (!natives_capable_ || !fsm_ || fsm_->state() != MenuState::InWorld || overlay_open_) return;
-
-    const EntityGuid player_ped = native_player_ped();
-    float px = 0.0f, py = 0.0f, pz = 0.0f;
-    if (!native_get_entity_coords(player_ped, px, py, pz)) return;
-    const Vec3f ppos{px, py, pz};
-
-    for (const auto& kv : zombie_engine_.records()) {
-        const auto& rec = kv.second;
-        if (rec.stage != PedInfectionStage::BittenTurning && rec.stage != PedInfectionStage::TurnedZombie) {
-            continue;
-        }
-        auto git = zombie_guid_map_.find(rec.entity_id);
-        if (git == zombie_guid_map_.end()) continue;
-        const EntityGuid g = git->second;
-        if (!native_does_entity_exist(g) || native_is_entity_dead(g)) continue;
-
-        float x = 0.0f, y = 0.0f, z = 0.0f;
-        if (!native_get_entity_coords(g, x, y, z)) continue;
-        const float dist = ZombieOutbreakEngine::distance_3d(ppos, {x, y, z});
-        if (dist > 48.0f) continue;
-
-        float sx = 0.0f, sy = 0.0f;
-        vise_native_ctx_v1 w2s{};
-        w2s.arg_count = 4;
-        w2s.args[0] = pack_f32_pair_zr(x, y);
-        w2s.args[1] = pack_f32_pair_zr(z + 1.12f, 0.0f);
-        w2s.args[2] = reinterpret_cast<uint64_t>(&sx);
-        w2s.args[3] = reinterpret_cast<uint64_t>(&sy);
-        if (invoke_native_checked(vise_natives_1021::GRAPHICS_WORLD_TO_SCREEN, w2s) &&
-            w2s.return_count >= 1 && w2s.returns[0] != 0 &&
-            sx >= 0.02f && sx <= 0.98f && sy >= 0.02f && sy <= 0.95f) {
-            HudRenderSnapshot::WorldMarker m{};
-            m.sx = sx;
-            m.sy = sy;
-            m.is_turning = (rec.stage == PedInfectionStage::BittenTurning);
-            m.tier = rec.tier;
-            m.progress = rec.bluing_progress;
-            m.remaining_sec = m.is_turning
-                                  ? std::max(0, static_cast<int>(std::ceil(rec.turn_duration_sec - rec.turn_elapsed_sec)))
-                                  : 0;
-            m.dist_m = dist;
-            out_markers.push_back(m);
-            if (out_markers.size() >= 24) break;
-        }
-    }
-}
-
 void ViseGameAdapter::order_zombie_move_to(EntityGuid zombie_ped, const Vec3f& coord, float move_blend_ratio) {
     if (!native_does_entity_exist(zombie_ped) || native_is_entity_dead(zombie_ped) || native_is_ped_in_any_vehicle(zombie_ped)) return;
     const uint64_t zkey = entity_guid_key(zombie_ped.lo, zombie_ped.hi);
     const uint64_t now_ms = GetTickCount64();
     auto& last = last_task_order_ms_[zkey];
-    if (now_ms - last < 1500u) return;
+    if (now_ms - last < 1600u) return;
     last = now_ms;
 
     GoStraightToCoordParams1021 params{};
@@ -571,6 +658,103 @@ void ViseGameAdapter::order_zombie_move_to(EntityGuid zombie_ped, const Vec3f& c
     invoke_native_checked(vise_natives_1021::TASK_TASK_GO_STRAIGHT_TO_COORD, go);
 }
 
+void ViseGameAdapter::order_zombie_feast(EntityGuid zombie_ped, const Vec3f& corpse_pos, float move_blend_ratio) {
+    if (!native_does_entity_exist(zombie_ped) || native_is_entity_dead(zombie_ped) || native_is_ped_in_any_vehicle(zombie_ped)) return;
+    const uint64_t zkey = entity_guid_key(zombie_ped.lo, zombie_ped.hi);
+    const uint64_t now_ms = GetTickCount64();
+    auto& last = last_task_order_ms_[zkey];
+    if (now_ms - last < 1600u) return;
+    last = now_ms;
+
+    if (move_blend_ratio > 0.1f) {
+        // Greedy rush right up to the fallen body, looking down at it!
+        GoStraightToCoordParams1021 params{};
+        params.x = corpse_pos.x;
+        params.y = corpse_pos.y;
+        params.z = corpse_pos.z;
+        params.move_blend_ratio = std::clamp(move_blend_ratio, 1.0f, 3.0f);
+        params.timeout_ms = -1;
+        params.stop_at_end = 1;
+        params.distance_to_slide = 0.4f;
+        params.target_heading_rad = 40000.0f;
+        params.look_at_x = corpse_pos.x;
+        params.look_at_y = corpse_pos.y;
+        params.look_at_z = corpse_pos.z - 0.5f;
+
+        vise_native_ctx_v1 go{};
+        go.arg_count = 12;
+        go.args[0] = zombie_ped.lo;
+        go.args[1] = zombie_ped.hi;
+        std::memcpy(&go.args[2], &params, sizeof(params));
+        invoke_native_checked(vise_natives_1021::TASK_TASK_GO_STRAIGHT_TO_COORD, go);
+    } else {
+        // Hover over the fallen body while feasting (ready for kneel/eat clip from RE Pass #3!)
+        vise_native_ctx_v1 st{};
+        st.arg_count = 3;
+        st.args[0] = zombie_ped.lo;
+        st.args[1] = zombie_ped.hi;
+        st.args[2] = 2200u;
+        invoke_native_checked(vise_natives_1021::TASK_STAND_STILL, st);
+    }
+}
+
+void ViseGameAdapter::collect_zombie_screen_markers(std::vector<HudRenderSnapshot::WorldMarker>& out_markers) const {
+    out_markers.clear();
+    if (!natives_capable_ || !fsm_ || fsm_->state() != MenuState::InWorld || overlay_open_) return;
+
+    const EntityGuid player_ped = native_player_ped();
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    if (!native_get_entity_coords(player_ped, px, py, pz)) return;
+    const Vec3f ppos{px, py, pz};
+
+    for (const auto& kv : zombie_engine_.records()) {
+        const auto& rec = kv.second;
+        const bool show = (rec.stage == PedInfectionStage::BittenTurning) ||
+                          (rec.stage == PedInfectionStage::TurnedZombie) ||
+                          (rec.stage == PedInfectionStage::WoundedSurvivor) ||
+                          (test_panel_open_ && rec.city_role == CityPedRole::Survivor && rec.stage == PedInfectionStage::Healthy);
+        if (!show) continue;
+
+        auto git = zombie_guid_map_.find(rec.entity_id);
+        if (git == zombie_guid_map_.end()) continue;
+        const EntityGuid g = git->second;
+        if (!native_does_entity_exist(g)) continue;
+        if (rec.stage != PedInfectionStage::BittenTurning && native_is_entity_dead(g)) continue;
+
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (!native_get_entity_coords(g, x, y, z)) continue;
+        const float dist = ZombieOutbreakEngine::distance_3d(ppos, {x, y, z});
+        if (dist > 45.0f) continue;
+
+        float sx = 0.0f, sy = 0.0f;
+        vise_native_ctx_v1 w2s{};
+        w2s.arg_count = 4;
+        w2s.args[0] = pack_f32_pair_zr(x, y);
+        w2s.args[1] = pack_f32_pair_zr(z + (rec.stage == PedInfectionStage::BittenTurning ? 0.65f : 1.12f), 0.0f);
+        w2s.args[2] = reinterpret_cast<uint64_t>(&sx);
+        w2s.args[3] = reinterpret_cast<uint64_t>(&sy);
+        if (invoke_native_checked(vise_natives_1021::GRAPHICS_WORLD_TO_SCREEN, w2s) &&
+            w2s.return_count >= 1 && w2s.returns[0] != 0 &&
+            sx >= 0.02f && sx <= 0.98f && sy >= 0.02f && sy <= 0.95f) {
+            HudRenderSnapshot::WorldMarker m{};
+            m.sx = sx;
+            m.sy = sy;
+            m.stage = rec.stage;
+            m.tier = rec.tier;
+            m.ai_state = rec.ai_state;
+            m.progress = rec.bluing_progress;
+            m.remaining_sec = (rec.stage == PedInfectionStage::BittenTurning)
+                                  ? std::max(0, static_cast<int>(std::ceil(rec.turn_duration_sec - rec.turn_elapsed_sec)))
+                                  : 0;
+            m.bites_taken = rec.bites_taken;
+            m.bites_needed = rec.bites_to_collapse;
+            m.dist_m = dist;
+            out_markers.push_back(m);
+            if (out_markers.size() >= 28) break;
+        }
+    }
+}
+
 void ViseGameAdapter::execute_zombie_commands(
     const std::vector<ZombieCommand>& cmds,
     const EntityGuid& active_ped,
@@ -584,7 +768,7 @@ void ViseGameAdapter::execute_zombie_commands(
         switch (cmd.kind) {
             case ZombieCommandKind::TriggerCollapseRagdoll: {
                 const EntityGuid g = find_guid(cmd.entity_id);
-                const int32_t ms = static_cast<int32_t>(std::clamp(cmd.scalar_a * 1000.0f, 3000.0f, 9000.0f));
+                const int32_t ms = static_cast<int32_t>(std::clamp(cmd.scalar_a * 1000.0f, 3500.0f, 10000.0f));
                 trigger_ped_collapse_ragdoll(g, ms, ms + 2500);
                 break;
             }
@@ -601,11 +785,11 @@ void ViseGameAdapter::execute_zombie_commands(
             case ZombieCommandKind::ConvertToZombie: {
                 const EntityGuid g = find_guid(cmd.entity_id);
                 configure_ped_as_zombie(g, cmd.tier);
-                char hbuf[48]{};
-                std::snprintf(hbuf, sizeof(hbuf), "%016llX:%016llX", g.lo, g.hi);
-                write_adapter_log("ZombieTurned: guid=" + std::string(hbuf) +
-                                  " key=0x" + ([](uint64_t v) { char b[24]{}; std::snprintf(b, sizeof(b), "%llX", v); return std::string(b); })(cmd.entity_id) +
-                                  " tier=" + std::to_string(static_cast<int>(cmd.tier)));
+                break;
+            }
+            case ZombieCommandKind::ConfigureArmedSurvivor: {
+                const EntityGuid g = find_guid(cmd.entity_id);
+                configure_ped_as_armed_survivor(g, cmd.int_param);
                 break;
             }
             case ZombieCommandKind::OrderCombatEntity: {
@@ -620,6 +804,34 @@ void ViseGameAdapter::execute_zombie_commands(
                 const EntityGuid z = find_guid(cmd.entity_id);
                 if (z.valid()) {
                     order_zombie_move_to(z, cmd.coord, cmd.scalar_a);
+                }
+                break;
+            }
+            case ZombieCommandKind::OrderFeastOnCorpse: {
+                const EntityGuid z = find_guid(cmd.entity_id);
+                if (z.valid()) {
+                    order_zombie_feast(z, cmd.coord, cmd.scalar_a);
+                }
+                break;
+            }
+            case ZombieCommandKind::KillHeavyZombieHeadshot: {
+                // Expose critical head & boost damage mult so the 2nd bullet kills Heavy cleanly!
+                const EntityGuid z = find_guid(cmd.entity_id);
+                if (native_does_entity_exist(z) && !native_is_entity_dead(z)) {
+                    vise_native_ctx_v1 cf{};
+                    cf.arg_count = 4;
+                    cf.args[0] = z.lo;
+                    cf.args[1] = z.hi;
+                    cf.args[2] = static_cast<uint64_t>(kPcfNoCriticalHits);
+                    cf.args[3] = 0; // Allow critical headshot!
+                    invoke_native_checked(vise_natives_1021::PED_SET_PED_CONFIG_FLAG, cf);
+
+                    vise_native_ctx_v1 dm{};
+                    dm.arg_count = 3;
+                    dm.args[0] = z.lo;
+                    dm.args[1] = z.hi;
+                    dm.args[2] = f32_to_cell_zr(6.0f);
+                    invoke_native_checked(vise_natives_1021::PED_SET_TOTAL_DAMAGE_MODIFIER, dm);
                 }
                 break;
             }
@@ -688,7 +900,12 @@ void ViseGameAdapter::execute_zombie_commands(
     }
 }
 
-bool ViseGameAdapter::queue_spawn_test_zombie(ZombieTier tier, float dist_m, bool infect_demo, double infect_dur_sec) {
+bool ViseGameAdapter::queue_spawn_test_zombie(
+    ZombieTier tier,
+    float dist_m,
+    bool infect_demo,
+    double infect_dur_sec,
+    bool spawn_armed_survivor) {
     if (!natives_capable_) return false;
     if (pending_zombie_spawns_.size() >= 6) {
         show_zombie_subtitle("Подождите секунду: предыдущий спавн ещё загружается", 2200);
@@ -701,41 +918,35 @@ bool ViseGameAdapter::queue_spawn_test_zombie(ZombieTier tier, float dist_m, boo
     if (!native_get_entity_coords(player_ped, px, py, pz)) return false;
     const float hdg_rad = native_get_entity_heading_rad(player_ped);
 
-    // Spawn in front of player (RAGE forward vector: -sin(hdg), +cos(hdg))
     const float sx = px - std::sin(hdg_rad) * dist_m;
     const float sy = py + std::cos(hdg_rad) * dist_m;
     const float sz = pz + 0.25f;
 
-    const uint64_t model = (tier == ZombieTier::Brute)
-                               ? kBruteModel
-                               : kWalkerRunnerModels[spawn_model_cursor_++ % kWalkerRunnerModels.size()];
+    const uint64_t model = (!spawn_armed_survivor && tier == ZombieTier::Heavy)
+                               ? kHeavyGiantModels[spawn_model_cursor_++ % kHeavyGiantModels.size()]
+                               : kDiverseHumanModels[spawn_model_cursor_++ % kDiverseHumanModels.size()];
 
-    // VISE::_CREATE_PED_TRACKED(u64 model64, Vec3(2), f32 headingRad) -> u32 reqId
     vise_native_ctx_v1 sp{};
     sp.arg_count = 4;
     sp.args[0] = model;
     sp.args[1] = pack_f32_pair_zr(sx, sy);
     sp.args[2] = pack_f32_pair_zr(sz, 0.0f);
-    sp.args[3] = f32_to_cell_zr(hdg_rad + 3.1415926f); // Face the player
+    sp.args[3] = f32_to_cell_zr(hdg_rad + 3.1415926f);
     if (!invoke_native_checked(vise_natives_1021::VISE_CREATE_PED_TRACKED, sp) || sp.return_count < 1) {
-        show_zombie_subtitle("Не удалось вызвать VISE::_CREATE_PED_TRACKED", 3000);
         return false;
     }
     const uint32_t req_id = static_cast<uint32_t>(sp.returns[0] & 0xFFFFFFFFULL);
     if (req_id == 0) {
-        show_zombie_subtitle("Спавнер VISE занят — повторите через секунду", 2500);
         return false;
     }
 
     PendingZombieSpawn p{};
     p.request_id = req_id;
     p.tier = tier;
+    p.spawn_as_armed_survivor = spawn_armed_survivor;
     p.infect_instead_of_instant_turn = infect_demo;
     p.infect_duration_sec = infect_dur_sec;
     pending_zombie_spawns_.push_back(p);
-    write_adapter_log("Queued VISE tracked zombie spawn req=" + std::to_string(req_id) +
-                      " tier=" + std::to_string(static_cast<int>(tier)) +
-                      " infect_demo=" + (infect_demo ? "1" : "0"));
     return true;
 }
 
@@ -765,16 +976,15 @@ void ViseGameAdapter::poll_pending_zombie_spawns(double dt_seconds, const Entity
                 continue;
             }
             const int32_t state = static_cast<int32_t>(res.returns[0] & 0xFFFFFFFFULL);
-            if (state == 3) { // failed
+            if (state == 3) {
                 vise_native_ctx_v1 rel{};
                 rel.arg_count = 1;
                 rel.args[0] = it->request_id;
                 invoke_native_checked(vise_natives_1021::VISE_CREATE_RELEASE, rel);
-                show_zombie_subtitle("Ошибка спавна тестового NPC", 2500);
                 it = pending_zombie_spawns_.erase(it);
                 continue;
             }
-            if (state != 2) { // still pending
+            if (state != 2) {
                 ++it;
                 continue;
             }
@@ -785,7 +995,6 @@ void ViseGameAdapter::poll_pending_zombie_spawns(double dt_seconds, const Entity
             invoke_native_checked(vise_natives_1021::VISE_CREATE_RELEASE, rel);
             it->request_id = 0;
 
-            // Ensure newly created ped is 100% visible (exact VISE set_entity_visibility_safe recipe!)
             if (native_does_entity_exist(it->spawned_ped)) {
                 vise_native_ctx_v1 ra{};
                 ra.arg_count = 2;
@@ -828,7 +1037,6 @@ void ViseGameAdapter::poll_pending_zombie_spawns(double dt_seconds, const Entity
             continue;
         }
 
-        // Wait until health component is ready (> 0) and settle 2 ticks so SET_ENTITY_HEALTH never faults!
         if (!native_does_entity_exist(it->spawned_ped) || native_get_entity_health(it->spawned_ped) <= 0) {
             ++it;
             continue;
@@ -842,9 +1050,12 @@ void ViseGameAdapter::poll_pending_zombie_spawns(double dt_seconds, const Entity
         if (native_get_entity_coords(it->spawned_ped, x, y, z)) {
             const uint64_t key = entity_guid_key(it->spawned_ped.lo, it->spawned_ped.hi);
             zombie_guid_map_[key] = it->spawned_ped;
-            if (it->infect_instead_of_instant_turn) {
+            if (it->spawn_as_armed_survivor) {
+                zombie_engine_.register_armed_survivor(key, {x, y, z}, cmds);
+                show_zombie_subtitle("Заспавнен вооружённый выживший (пистолет/бита)!", 3000);
+            } else if (it->infect_instead_of_instant_turn) {
                 zombie_engine_.infect_npc_with_duration(key, {x, y, z}, it->infect_duration_sec, cmds);
-                show_zombie_subtitle("Тест: NPC заражён — падает, стонет, превратится через ~12 с!", 4000);
+                show_zombie_subtitle("NPC повален — зомби сбегаются есть его (превратится через ~15 с)!", 4000);
             } else {
                 zombie_engine_.promote_to_zombie_now(key, {x, y, z}, it->tier, cmds);
                 const ZombieTierSpec sp = ZombieOutbreakEngine::tier_spec(it->tier);
@@ -888,7 +1099,6 @@ void ViseGameAdapter::handle_use_medkit_input() {
             "Аптечка использована: заражение полностью снято (осталось: " +
                 std::to_string(zombie_engine_.medkit_count()) + ")",
             3500);
-        write_adapter_log("Medkit used by hero: bite meter reset to 0%, HP restored to " + std::to_string(max_hp));
     } else if (zombie_engine_.medkit_count() <= 0) {
         show_zombie_subtitle("Нет аптечек!", 2500);
     } else {
@@ -897,114 +1107,7 @@ void ViseGameAdapter::handle_use_medkit_input() {
 }
 
 void ViseGameAdapter::handle_test_outbreak_input() {
-    if (!fsm_ || fsm_->state() != MenuState::InWorld || overlay_open_ || !natives_capable_) return;
-    const EntityGuid player_ped = native_player_ped();
-    if (!native_does_entity_exist(player_ped)) return;
-    float px = 0.0f, py = 0.0f, pz = 0.0f;
-    if (!native_get_entity_coords(player_ped, px, py, pz)) return;
-    const Vec3f ppos{px, py, pz};
-    const EntityGuid partner_ped = native_partner_ped();
-
-    {
-        vise_native_ctx_v1 prg{};
-        prg.arg_count = 2;
-        prg.args[0] = player_ped.lo;
-        prg.args[1] = player_ped.hi;
-        if (invoke_native_checked(vise_natives_1021::PED_GET_PED_RELATIONSHIP_GROUP, prg) && prg.return_count >= 1) {
-            ensure_zombie_relationship_group(static_cast<uint32_t>(prg.returns[0] & 0xFFFFFFFFULL));
-        }
-    }
-
-    vise_native_ctx_v1 snap{};
-    snap.arg_count = 1;
-    snap.args[0] = 0;
-    if (!invoke_native_checked(vise_natives_1021::VISE_POOL_SNAPSHOT, snap) || snap.return_count < 1) {
-        show_zombie_subtitle("Пул NPC недоступен — спавним тестовых зомби напрямую", 3000);
-        queue_spawn_test_zombie(ZombieTier::Walker, 10.0f, false, 12.0);
-        return;
-    }
-    const int32_t count = static_cast<int32_t>(snap.returns[0] & 0xFFFFFFFFULL);
-
-    struct Cand {
-        EntityGuid g;
-        uint64_t key;
-        Vec3f pos;
-        float dist;
-    };
-    std::vector<Cand> cands;
-    for (int32_t i = 0; i < count && i < 256; ++i) {
-        vise_native_ctx_v1 at{};
-        at.arg_count = 2;
-        at.args[0] = 0;
-        at.args[1] = static_cast<uint64_t>(i);
-        if (!invoke_native_checked(vise_natives_1021::VISE_POOL_SNAPSHOT_AT, at) || at.return_count < 2) continue;
-        const EntityGuid g{at.returns[0], at.returns[1]};
-        if (!g.valid() || g == player_ped || g == partner_ped) continue;
-        const uint64_t key = entity_guid_key(g.lo, g.hi);
-        if (zombie_engine_.is_zombie(key) || zombie_engine_.is_turning(key)) continue;
-        if (!native_does_entity_exist(g) || native_is_entity_dead(g) || native_is_ped_in_any_vehicle(g)) continue;
-
-        vise_native_ctx_v1 is_pl{};
-        is_pl.arg_count = 2;
-        is_pl.args[0] = g.lo;
-        is_pl.args[1] = g.hi;
-        if (invoke_native_checked(vise_natives_1021::PED_IS_PED_A_PLAYER, is_pl) &&
-            is_pl.return_count >= 1 && is_pl.returns[0] != 0) continue;
-
-        vise_native_ctx_v1 hum{};
-        hum.arg_count = 2;
-        hum.args[0] = g.lo;
-        hum.args[1] = g.hi;
-        if (!invoke_native_checked(vise_natives_1021::PED_IS_PED_HUMAN, hum) || hum.return_count < 1 || hum.returns[0] == 0) continue;
-
-        float x = 0.0f, y = 0.0f, z = 0.0f;
-        if (!native_get_entity_coords(g, x, y, z)) continue;
-        const float d = ZombieOutbreakEngine::distance_2d(ppos, {x, y, z});
-        if (d >= 3.0f && d <= 85.0f) {
-            cands.push_back({g, key, {x, y, z}, d});
-        }
-    }
-
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.dist < b.dist; });
-
-    std::vector<ZombieCommand> cmds;
-    int spawned_z = 0;
-    int infected_n = 0;
-    for (const auto& c : cands) {
-        zombie_guid_map_[c.key] = c.g;
-        if (infected_n == 0 && c.dist <= 40.0f) {
-            if (zombie_engine_.infect_npc_with_duration(c.key, c.pos, 12.0, cmds)) {
-                ++infected_n;
-                continue;
-            }
-        }
-        if (spawned_z < 3) {
-            const ZombieTier t = (spawned_z == 0) ? ZombieTier::Walker
-                               : (spawned_z == 1) ? ZombieTier::Runner
-                                                  : ZombieTier::Brute;
-            if (zombie_engine_.promote_to_zombie_now(c.key, c.pos, t, cmds)) {
-                ++spawned_z;
-            }
-        }
-        if (spawned_z >= 3 && infected_n >= 1) break;
-    }
-
-    const HeroId active_hero = (native_get_player_character_hash() == vise_natives_1021::PERSCHAR_PLAYER_LUCIA)
-                                   ? HeroId::Lucia
-                                   : HeroId::Jason;
-    execute_zombie_commands(cmds, player_ped, active_hero);
-
-    if (spawned_z > 0 || infected_n > 0) {
-        show_zombie_subtitle(
-            "Вспышка: превращено зомби +" + std::to_string(spawned_z) + ", заражено NPC +" + std::to_string(infected_n),
-            3800);
-        write_adapter_log("TestOutbreak: zombies=" + std::to_string(spawned_z) + " turning=" + std::to_string(infected_n) +
-                          " pool_cands=" + std::to_string(cands.size()));
-    } else {
-        // Fallback: automatically spawn 1 zombie right in front of the player via VISE spawner!
-        queue_spawn_test_zombie(ZombieTier::Walker, 10.0f, false, 12.0);
-        show_zombie_subtitle("Пешеходов рядом мало — спавним тестового зомби перед тобой!", 3200);
-    }
+    execute_test_panel_action(5); // Down nearest NPC / spawn bleeding bait for feast test
 }
 
 void ViseGameAdapter::execute_test_panel_action(int index) {
@@ -1015,7 +1118,6 @@ void ViseGameAdapter::execute_test_panel_action(int index) {
                                    ? HeroId::Lucia
                                    : HeroId::Jason;
 
-    // Make sure ZOMBIE relationship group is ready before any test spawn
     {
         vise_native_ctx_v1 prg{};
         prg.arg_count = 2;
@@ -1027,103 +1129,52 @@ void ViseGameAdapter::execute_test_panel_action(int index) {
     }
 
     switch (index) {
-        case 0: // Spawn Tier 1 Walker
-            queue_spawn_test_zombie(ZombieTier::Walker, 10.0f, false, 12.0);
+        case 0: // Tier 1 Shambler (еле плетётся)
+            queue_spawn_test_zombie(ZombieTier::Shambler, 10.0f, false, 15.0, false);
             break;
-        case 1: // Spawn Tier 2 Runner
-            queue_spawn_test_zombie(ZombieTier::Runner, 12.0f, false, 12.0);
+        case 1: // Tier 2 Fast (бегает)
+            queue_spawn_test_zombie(ZombieTier::Fast, 12.0f, false, 15.0, false);
             break;
-        case 2: // Spawn Tier 3 Brute
-            queue_spawn_test_zombie(ZombieTier::Brute, 12.0f, false, 12.0);
+        case 2: // Tier 3 Sprinter (бегунок — спринт!)
+            queue_spawn_test_zombie(ZombieTier::Sprinter, 13.0f, false, 15.0, false);
             break;
-        case 3: { // Infect nearest NPC (or spawn one 7m away) -> fall, groan, 12s -> zombie
-            float px = 0.0f, py = 0.0f, pz = 0.0f;
-            if (!native_get_entity_coords(player_ped, px, py, pz)) break;
-            const Vec3f ppos{px, py, pz};
-            const EntityGuid partner_ped = native_partner_ped();
-
-            EntityGuid best_g{};
-            uint64_t best_key = 0;
-            Vec3f best_pos{};
-            float best_d = 35.0f;
-
-            vise_native_ctx_v1 snap{};
-            snap.arg_count = 1;
-            snap.args[0] = 0;
-            if (invoke_native_checked(vise_natives_1021::VISE_POOL_SNAPSHOT, snap) && snap.return_count >= 1) {
-                const int32_t count = static_cast<int32_t>(snap.returns[0] & 0xFFFFFFFFULL);
-                for (int32_t i = 0; i < count && i < 256; ++i) {
-                    vise_native_ctx_v1 at{};
-                    at.arg_count = 2;
-                    at.args[0] = 0;
-                    at.args[1] = static_cast<uint64_t>(i);
-                    if (!invoke_native_checked(vise_natives_1021::VISE_POOL_SNAPSHOT_AT, at) || at.return_count < 2) continue;
-                    const EntityGuid g{at.returns[0], at.returns[1]};
-                    if (!g.valid() || g == player_ped || g == partner_ped) continue;
-                    const uint64_t key = entity_guid_key(g.lo, g.hi);
-                    if (zombie_engine_.is_zombie(key) || zombie_engine_.is_turning(key)) continue;
-                    if (!native_does_entity_exist(g) || native_is_entity_dead(g) || native_is_ped_in_any_vehicle(g)) continue;
-
-                    vise_native_ctx_v1 hum{};
-                    hum.arg_count = 2;
-                    hum.args[0] = g.lo;
-                    hum.args[1] = g.hi;
-                    if (!invoke_native_checked(vise_natives_1021::PED_IS_PED_HUMAN, hum) || hum.return_count < 1 || hum.returns[0] == 0) continue;
-
-                    float x = 0.0f, y = 0.0f, z = 0.0f;
-                    if (!native_get_entity_coords(g, x, y, z)) continue;
-                    const float d = ZombieOutbreakEngine::distance_2d(ppos, {x, y, z});
-                    if (d >= 2.0f && d < best_d) {
-                        best_d = d;
-                        best_g = g;
-                        best_key = key;
-                        best_pos = {x, y, z};
-                    }
-                }
-            }
-
-            if (best_g.valid()) {
-                std::vector<ZombieCommand> cmds;
-                zombie_guid_map_[best_key] = best_g;
-                if (zombie_engine_.infect_npc_with_duration(best_key, best_pos, 12.0, cmds)) {
-                    execute_zombie_commands(cmds, player_ped, active_hero);
-                    show_zombie_subtitle("Ближайший NPC заражён: падение → стоны → зомби через 12 с!", 4000);
-                }
-            } else {
-                queue_spawn_test_zombie(ZombieTier::Walker, 7.0f, true, 12.0);
-            }
+        case 3: // Tier 4 Heavy (огромный толстый скин, 2 пули в голову!)
+            queue_spawn_test_zombie(ZombieTier::Heavy, 12.0f, false, 15.0, false);
+            break;
+        case 4: // Armed Survivor (20% защитник с пистолетом/битой)
+            queue_spawn_test_zombie(ZombieTier::Shambler, 8.0f, false, 15.0, true);
+            break;
+        case 5: { // Down an NPC right in front to test greedy meat-eating swarm + 15s turn
+            queue_spawn_test_zombie(ZombieTier::Shambler, 8.0f, true, 15.0, false);
             break;
         }
-        case 4: // Convert up to 3 nearby civilians into zombies
-            handle_test_outbreak_input();
-            break;
-        case 5: { // Simulate bite on active hero
+        case 6: { // Simulate bite on hero
             std::vector<ZombieCommand> cmds;
-            zombie_engine_.simulate_hero_bite(active_hero, ZombieTier::Runner, cmds);
+            zombie_engine_.simulate_hero_bite(active_hero, ZombieTier::Fast, cmds);
             execute_zombie_commands(cmds, player_ped, active_hero);
             break;
         }
-        case 6: // Use medkit (reset green bar to 0%)
+        case 7: // Use medkit
             handle_use_medkit_input();
             break;
-        case 7: // Give +3 medkits
+        case 8: // Give +3 medkits
             zombie_engine_.add_medkits(3);
             show_zombie_subtitle("Выдано +3 аптечки (всего: " + std::to_string(zombie_engine_.medkit_count()) + ")", 2800);
             break;
-        case 8: { // Emit loud gunshot noise (85m)
+        case 9: { // Loud gunshot noise 85m
             float px = 0.0f, py = 0.0f, pz = 0.0f;
             if (native_get_entity_coords(player_ped, px, py, pz)) {
                 zombie_engine_.emit_noise({{px, py, pz}, 85.0f, 1.0f});
-                show_zombie_subtitle("Тест шума: громкий выстрел (85 м) — зомби идут на звук!", 3200);
+                show_zombie_subtitle("Громкий выстрел (85 м) — ближайшие зомби бегут на звук!", 3200);
             }
             break;
         }
-        case 9: // Reset outbreak & cure hero
+        case 10: // Reset outbreak & cure hero
             zombie_engine_.clear_outbreak_and_infection();
             zombie_guid_map_.clear();
             last_task_order_ms_.clear();
             bite_flash_alpha_ = 0.0f;
-            show_zombie_subtitle("Заражение сброшено, список тестовых зомби очищен", 3000);
+            show_zombie_subtitle("Заражение сброшено, тестовый список очищен", 3000);
             break;
         default:
             break;
@@ -1140,6 +1191,10 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
     if (zombie_alert_timer_sec_ > 0.0f) {
         zombie_alert_timer_sec_ = std::max(0.0f, zombie_alert_timer_sec_ - static_cast<float>(dt_seconds));
     }
+
+    // Apply sparse post-outbreak vehicle traffic EVERY frame while in Zombie DLC!
+    apply_sparse_apocalypse_traffic();
+
     if (overlay_open_) {
         return;
     }
@@ -1152,10 +1207,9 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                                    ? HeroId::Lucia
                                    : HeroId::Jason;
 
-    // Always poll async VISE tracked spawns promptly
     poll_pending_zombie_spawns(dt_seconds, player_ped, active_hero);
 
-    // Every-tick real melee hit detection on the active hero (ONLY triggers on actual zombie strike, NEVER proximity!)
+    // Every-tick real melee hit detection on the active hero (ONLY on actual zombie strike, NEVER proximity!)
     {
         vise_native_ctx_v1 ld{};
         ld.arg_count = 2;
@@ -1179,9 +1233,12 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
     }
 
     in_world_elapsed_sec_ += dt_seconds;
+    if (heavy_spawn_cooldown_sec_ > 0.0) {
+        heavy_spawn_cooldown_sec_ = std::max(0.0, heavy_spawn_cooldown_sec_ - dt_seconds);
+    }
     zombie_scan_accum_sec_ += dt_seconds;
     if (zombie_scan_accum_sec_ < 0.25) {
-        return; // Run pool scan & zombie AI cleanly at 4 Hz (zero FPS impact)
+        return; // 4 Hz AI & 80/20 city director scan
     }
     const double step_dt = zombie_scan_accum_sec_;
     zombie_scan_accum_sec_ = 0.0;
@@ -1196,7 +1253,6 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
     const uint64_t player_key = entity_guid_key(player_ped.lo, player_ped.hi);
     zombie_guid_map_[player_key] = player_ped;
 
-    // Disable vanilla passive HP regen & register ZOMBIE relationship group against player's live rel group
     {
         vise_native_ctx_v1 hrm{};
         hrm.arg_count = 2;
@@ -1213,7 +1269,7 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
         }
     }
 
-    // Measure player noise (safe both on foot and in vehicle — no unsafe speed queries on vehicle seats)
+    // Measure player noise
     float noise_level = 0.05f;
     {
         vise_native_ctx_v1 sh{};
@@ -1253,10 +1309,10 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
         }
     }
 
-    // Build nearby PedSample snapshot via VISE's fault-guarded entity pool API
     std::vector<PedSample> samples;
-    samples.reserve(64);
-    samples.push_back({player_key, player_pos, true, true, active_hero, player_in_interior, player_in_vehicle});
+    samples.reserve(80);
+    samples.push_back({player_key, player_pos, true, true, active_hero, player_in_interior, player_in_vehicle,
+                       native_get_entity_health(player_ped), native_get_ped_max_health(player_ped)});
 
     const EntityGuid partner_ped = native_partner_ped();
     const HeroId partner_hero = (active_hero == HeroId::Jason) ? HeroId::Lucia : HeroId::Jason;
@@ -1273,45 +1329,21 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                 partner_hero,
                 native_is_valid_interior(native_get_interior_from_entity(partner_ped)),
                 native_is_ped_in_any_vehicle(partner_ped),
+                native_get_entity_health(partner_ped),
+                native_get_ped_max_health(partner_ped),
             });
         }
     }
 
     std::vector<ZombieCommand> cmds;
-
-    // Check direct engine damage attribution on active player (instant bite detection on melee hit!)
-    {
-        vise_native_ctx_v1 ld{};
-        ld.arg_count = 2;
-        ld.args[0] = player_ped.lo;
-        ld.args[1] = player_ped.hi;
-        if (invoke_native_checked(vise_natives_1021::ENTITY_GET_LAST_DAMAGE_ENTITY, ld) && ld.return_count >= 2) {
-            const EntityGuid dmg{ld.returns[0], ld.returns[1]};
-            const uint64_t dkey = entity_guid_key(dmg.lo, dmg.hi);
-            if (dmg.valid() && zombie_engine_.is_zombie(dkey)) {
-                zombie_engine_.register_zombie_bite_on_hero(dkey, active_hero, cmds);
-                vise_native_ctx_v1 clr{};
-                clr.arg_count = 2;
-                clr.args[0] = player_ped.lo;
-                clr.args[1] = player_ped.hi;
-                invoke_native_checked(vise_natives_1021::ENTITY_CLEAR_LAST_DAMAGE_ENTITY, clr);
-            }
-        }
-    }
-
-    // Enumerate nearby ambient & tracked peds from RAGE9 ped pool using FULL 128-bit EntityGuid keys!
-    struct SeedCand {
-        EntityGuid g;
-        uint64_t key;
-        Vec3f pos;
-    };
-    std::vector<SeedCand> outdoor_seed_candidates;
     int pool_total = 0;
     int living_near = 0;
+    int classified_this_tick = 0;
+    int heavy_count_now = 0;
 
     vise_native_ctx_v1 snap{};
     snap.arg_count = 1;
-    snap.args[0] = 0; // ped pool
+    snap.args[0] = 0;
     if (invoke_native_checked(vise_natives_1021::VISE_POOL_SNAPSHOT, snap) && snap.return_count >= 1) {
         pool_total = static_cast<int>(snap.returns[0] & 0xFFFFFFFFULL);
         for (int32_t i = 0; i < pool_total && i < 256; ++i) {
@@ -1325,7 +1357,8 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
             if (!native_does_entity_exist(g)) continue;
 
             const uint64_t key = entity_guid_key(g.lo, g.hi);
-            const bool tracked = (zombie_engine_.find_record(key) != nullptr);
+            const TrackedPedRecord* rec = zombie_engine_.find_record(key);
+            const bool tracked = (rec != nullptr);
             const bool dead = native_is_entity_dead(g);
             if (dead && !tracked) continue;
 
@@ -1359,11 +1392,57 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
             const bool in_int = native_is_valid_interior(native_get_interior_from_entity(g));
             const bool in_veh = native_is_ped_in_any_vehicle(g);
 
-            if (!tracked && !dead) {
-                if (!in_veh && dist2d <= 85.0f) {
-                    ++living_near;
-                }
+            // Check Tier 4 Heavy 2-headshot rule when a Heavy zombie takes a hit!
+            if (tracked && !dead && rec->stage == PedInfectionStage::TurnedZombie && rec->tier == ZombieTier::Heavy) {
+                ++heavy_count_now;
+                vise_native_ctx_v1 ld{};
+                ld.arg_count = 2;
+                ld.args[0] = g.lo;
+                ld.args[1] = g.hi;
+                if (invoke_native_checked(vise_natives_1021::ENTITY_GET_LAST_DAMAGE_ENTITY, ld) && ld.return_count >= 2) {
+                    const EntityGuid dmg{ld.returns[0], ld.returns[1]};
+                    if (dmg.valid()) {
+                        uint32_t bone = 0;
+                        vise_native_ctx_v1 gb{};
+                        gb.arg_count = 3;
+                        gb.args[0] = g.lo;
+                        gb.args[1] = g.hi;
+                        gb.args[2] = reinterpret_cast<uint64_t>(&bone);
+                        if (invoke_native_checked(vise_natives_1021::PED_GET_LAST_DAMAGE_BONE, gb) &&
+                            gb.return_count >= 1 && gb.returns[0] != 0 && is_head_or_neck_bone(bone)) {
+                            // 1st headshot unlocks critical head so 2nd bullet to head kills Heavy cleanly!
+                            if (rec->headshots_taken == 0) {
+                                vise_native_ctx_v1 cf{};
+                                cf.arg_count = 4;
+                                cf.args[0] = g.lo;
+                                cf.args[1] = g.hi;
+                                cf.args[2] = static_cast<uint64_t>(kPcfNoCriticalHits);
+                                cf.args[3] = 0;
+                                invoke_native_checked(vise_natives_1021::PED_SET_PED_CONFIG_FLAG, cf);
 
+                                vise_native_ctx_v1 dm{};
+                                dm.arg_count = 3;
+                                dm.args[0] = g.lo;
+                                dm.args[1] = g.hi;
+                                dm.args[2] = f32_to_cell_zr(3.5f);
+                                invoke_native_checked(vise_natives_1021::PED_SET_TOTAL_DAMAGE_MODIFIER, dm);
+                            }
+                            zombie_engine_.register_headshot_on_zombie(key, cmds);
+                        }
+                        vise_native_ctx_v1 clr{};
+                        clr.arg_count = 2;
+                        clr.args[0] = g.lo;
+                        clr.args[1] = g.hi;
+                        invoke_native_checked(vise_natives_1021::ENTITY_CLEAR_LAST_DAMAGE_ENTITY, clr);
+                    }
+                }
+            }
+
+            // 80/20 City Population Director: classify newly seen outdoor ambient peds!
+            // Throttle to max 4 new conversions per 0.25s tick so frame pacing stays silky smooth.
+            if (!dead && !in_int && !zombie_engine_.is_classified(key) &&
+                in_world_elapsed_sec_ >= 2.5 && dist2d >= 10.0f && dist2d <= 115.0f &&
+                classified_this_tick < 4) {
                 vise_native_ctx_v1 rg{};
                 rg.arg_count = 2;
                 rg.args[0] = g.lo;
@@ -1371,8 +1450,18 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                 if (invoke_native_checked(vise_natives_1021::PED_GET_PED_RELATIONSHIP_GROUP, rg) && rg.return_count >= 1) {
                     ensure_zombie_relationship_group(static_cast<uint32_t>(rg.returns[0] & 0xFFFFFFFFULL));
                 }
+                zombie_engine_.classify_city_ped(key, pos, in_veh, cmds);
+                ++classified_this_tick;
+                rec = zombie_engine_.find_record(key);
+            }
 
-                // Detect direct zombie -> civilian hit for instant fall/groan/blue/5..120s chain
+            // Detect direct zombie -> living NPC hits (contributes 1 bite toward 3..6 collapse threshold!)
+            const bool is_living_npc = (!dead && (!rec || rec->stage == PedInfectionStage::Healthy ||
+                                                  rec->stage == PedInfectionStage::WoundedSurvivor));
+            if (is_living_npc) {
+                if (!in_veh && dist2d <= 85.0f) {
+                    ++living_near;
+                }
                 if (!in_veh) {
                     vise_native_ctx_v1 ld{};
                     ld.arg_count = 2;
@@ -1382,7 +1471,10 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                         const EntityGuid dmg{ld.returns[0], ld.returns[1]};
                         const uint64_t dkey = entity_guid_key(dmg.lo, dmg.hi);
                         if (dmg.valid() && zombie_engine_.is_zombie(dkey)) {
-                            zombie_engine_.register_zombie_bite_on_npc(dkey, key, pos, cmds);
+                            const int32_t nhp = native_get_entity_health(g);
+                            const int32_t nmhp = native_get_ped_max_health(g);
+                            const bool low_hp = (nmhp > 0 && nhp > 0 && nhp * 100 <= nmhp * 35);
+                            zombie_engine_.register_zombie_bite_on_npc(dkey, key, pos, low_hp, cmds);
                             vise_native_ctx_v1 clr{};
                             clr.arg_count = 2;
                             clr.args[0] = g.lo;
@@ -1391,36 +1483,24 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                         }
                     }
                 }
-
-                if (!in_int && !in_veh && dist2d >= 18.0f && dist2d <= 78.0f && native_get_entity_health(g) > 0) {
-                    outdoor_seed_candidates.push_back({g, key, pos});
-                }
             }
 
-            samples.push_back({key, pos, !dead, false, HeroId::Jason, in_int, in_veh});
+            const int32_t cur_hp = dead ? 0 : native_get_entity_health(g);
+            const int32_t max_hp = dead ? 100 : native_get_ped_max_health(g);
+            samples.push_back({key, pos, !dead, false, HeroId::Jason, in_int, in_veh, cur_hp, max_hp});
         }
     }
 
     last_pool_ped_count_ = pool_total;
     last_nearby_living_npcs_ = living_near;
 
-    // Automatic ambient Patient Zero seeder once player steps outdoors on foot (never inside safe house!)
-    const ZombieWorldStats cur_stats = zombie_engine_.stats(active_hero);
-    if (!player_in_interior && !player_in_vehicle && in_world_elapsed_sec_ >= 5.0 &&
-        cur_stats.active_zombies == 0 && cur_stats.turning_npcs == 0 &&
-        !outdoor_seed_candidates.empty()) {
-        int seeded = 0;
-        for (const auto& sc : outdoor_seed_candidates) {
-            const ZombieTier tier = (seeded == 2) ? ZombieTier::Runner : ZombieTier::Walker;
-            if (zombie_engine_.promote_to_zombie_now(sc.key, sc.pos, tier, cmds)) {
-                ++seeded;
-                if (seeded >= 3) break;
-            }
-        }
-        if (seeded > 0 && !ambient_outbreak_seeded_) {
-            ambient_outbreak_seeded_ = true;
-            show_zombie_subtitle("На улицах замечены заражённые... Держитесь начеку!", 4200);
-            write_adapter_log("AmbientOutbreak seeded Patient Zero zombies=" + std::to_string(seeded));
+    // Occasionally spawn a giant Tier 4 Heavy Zombie (~10% presence) outdoors at 32..48m when none nearby!
+    if (!player_in_interior && !player_in_vehicle && in_world_elapsed_sec_ >= 10.0 &&
+        heavy_spawn_cooldown_sec_ <= 0.0 && heavy_count_now < 2 &&
+        zombie_engine_.stats(active_hero).active_zombies < zombie_engine_.config().max_active_zombies &&
+        pending_zombie_spawns_.empty()) {
+        if (queue_spawn_test_zombie(ZombieTier::Heavy, 36.0f, false, 15.0, false)) {
+            heavy_spawn_cooldown_sec_ = 45.0;
         }
     }
 

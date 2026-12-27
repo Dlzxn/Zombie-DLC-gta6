@@ -19,28 +19,46 @@ ZombieOutbreakEngine::ZombieOutbreakEngine(uint64_t rng_seed, ZombieEngineConfig
 
 ZombieTierSpec ZombieOutbreakEngine::tier_spec(ZombieTier tier) {
     switch (tier) {
-        case ZombieTier::Runner:
+        case ZombieTier::Fast:
             return ZombieTierSpec{
-                ZombieTier::Runner,
-                "Бегун",
-                90,
-                1.30f,
-                2.75f, // Fast sprint
-                42.0f,
-                1.35f,
-                2.25f,
-                1.55f,
-                18.0f,
-                28.0f,
+                ZombieTier::Fast,
+                "Быстрый",
+                1.0f,
+                1.15f,
+                2.05f, // Jog / run
+                34.0f,
+                1.15f,
+                2.15f,
+                1.70f,
+                15.0f,
+                24.0f,
+                1,
                 false,
                 false,
             };
-        case ZombieTier::Brute:
+        case ZombieTier::Sprinter:
             return ZombieTierSpec{
-                ZombieTier::Brute,
+                ZombieTier::Sprinter,
+                "Бегунок",
+                1.10f,
+                1.48f,
+                3.00f, // Full frantic sprint!
+                44.0f,
+                1.45f,
+                2.25f,
+                1.40f,
+                18.0f,
+                30.0f,
+                1,
+                false,
+                false,
+            };
+        case ZombieTier::Heavy:
+            return ZombieTierSpec{
+                ZombieTier::Heavy,
                 "Тяжёлый",
-                260,
-                0.88f,
+                0.18f, // ~5.5x tougher vs body shots; 2nd headshot kills!
+                0.80f,
                 1.25f,
                 32.0f,
                 0.95f,
@@ -48,23 +66,25 @@ ZombieTierSpec ZombieOutbreakEngine::tier_spec(ZombieTier tier) {
                 2.25f,
                 30.0f,
                 42.0f,
+                2,
                 true,
                 true,
             };
-        case ZombieTier::Walker:
+        case ZombieTier::Shambler:
         default:
             return ZombieTierSpec{
-                ZombieTier::Walker,
+                ZombieTier::Shambler,
                 "Обычный",
-                110,
-                0.92f,
-                1.35f,
-                28.0f,
                 1.0f,
-                2.15f,
-                1.95f,
-                12.0f,
-                18.0f,
+                0.62f, // Barely shambles!
+                1.00f,
+                26.0f,
+                0.95f,
+                2.10f,
+                2.10f,
+                10.0f,
+                16.0f,
+                1,
                 false,
                 false,
             };
@@ -85,7 +105,6 @@ float ZombieOutbreakEngine::distance_2d(const Vec3f& a, const Vec3f& b) {
 }
 
 uint64_t ZombieOutbreakEngine::next_u64() {
-    // SplitMix64 deterministic PRNG
     uint64_t z = (rng_state_ += 0x9E3779B97F4A7C15ULL);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
@@ -98,17 +117,37 @@ double ZombieOutbreakEngine::rand_uniform(double lo, double hi) {
     return lo + u * (hi - lo);
 }
 
-ZombieTier ZombieOutbreakEngine::roll_zombie_tier() {
+int ZombieOutbreakEngine::rand_int(int lo, int hi) {
+    if (hi <= lo) return lo;
+    const uint64_t span = static_cast<uint64_t>(hi - lo + 1);
+    return lo + static_cast<int>(next_u64() % span);
+}
+
+ZombieTier ZombieOutbreakEngine::roll_zombie_tier(bool allow_heavy) {
     const double r = rand_uniform(0.0, 1.0);
-    if (r < 0.70) return ZombieTier::Walker;
-    if (r < 0.90) return ZombieTier::Runner;
-    return ZombieTier::Brute;
+    if (!allow_heavy) {
+        if (r < 0.54) return ZombieTier::Shambler;
+        if (r < 0.84) return ZombieTier::Fast;
+        return ZombieTier::Sprinter;
+    }
+    if (r < 0.48) return ZombieTier::Shambler;
+    if (r < 0.75) return ZombieTier::Fast;
+    if (r < 0.90) return ZombieTier::Sprinter;
+    return ZombieTier::Heavy;
 }
 
 int ZombieOutbreakEngine::count_stage(PedInfectionStage st) const {
     int n = 0;
     for (const auto& kv : records_) {
         if (kv.second.stage == st) ++n;
+    }
+    return n;
+}
+
+int ZombieOutbreakEngine::count_role(CityPedRole role) const {
+    int n = 0;
+    for (const auto& kv : records_) {
+        if (kv.second.city_role == role && kv.second.stage != PedInfectionStage::Dead) ++n;
     }
     return n;
 }
@@ -164,50 +203,123 @@ void ZombieOutbreakEngine::emit_noise(const NoiseEvent& noise) {
     pending_noises_.push_back(noise);
 }
 
-bool ZombieOutbreakEngine::infect_npc(uint64_t entity_id, const Vec3f& pos, std::vector<ZombieCommand>& out_cmds) {
-    return infect_npc_with_duration(entity_id, pos, rand_uniform(cfg_.min_turn_sec, cfg_.max_turn_sec), out_cmds);
+CityPedRole ZombieOutbreakEngine::classify_city_ped(
+    uint64_t entity_id,
+    const Vec3f& pos,
+    bool in_vehicle,
+    std::vector<ZombieCommand>& out_cmds) {
+    if (entity_id == 0) return CityPedRole::Unassigned;
+    auto it = records_.find(entity_id);
+    if (it != records_.end() && it->second.city_role != CityPedRole::Unassigned) {
+        return it->second.city_role;
+    }
+
+    // Vehicle drivers are ALWAYS living survivors (driving sparse traffic cars!)
+    if (in_vehicle) {
+        register_armed_survivor(entity_id, pos, out_cmds);
+        return CityPedRole::Survivor;
+    }
+
+    const int cur_z = count_stage(PedInfectionStage::TurnedZombie);
+    const int cur_s = count_role(CityPedRole::Survivor);
+    const bool want_zombie = (rand_uniform(0.0, 1.0) < static_cast<double>(cfg_.zombie_city_ratio));
+
+    if (want_zombie && cur_z < cfg_.max_active_zombies) {
+        // City street peds become Tiers 1..3 directly (Tier 4 Heavy uses dedicated huge skins via spawner!)
+        const ZombieTier t = roll_zombie_tier(/*allow_heavy=*/false);
+        promote_to_zombie_now(entity_id, pos, t, out_cmds);
+        return CityPedRole::Zombie;
+    }
+
+    if (cur_s < cfg_.max_armed_survivors) {
+        register_armed_survivor(entity_id, pos, out_cmds);
+        return CityPedRole::Survivor;
+    }
+
+    // Track as living survivor without over-arming past budget
+    TrackedPedRecord rec{};
+    rec.entity_id = entity_id;
+    rec.stage = PedInfectionStage::Healthy;
+    rec.city_role = CityPedRole::Survivor;
+    rec.last_pos = pos;
+    rec.bites_to_collapse = rand_int(cfg_.min_npc_bites_to_collapse, cfg_.max_npc_bites_to_collapse);
+    rec.last_seen_sec = sim_time_sec_;
+    records_[entity_id] = rec;
+    return CityPedRole::Survivor;
 }
 
-bool ZombieOutbreakEngine::infect_npc_with_duration(
+bool ZombieOutbreakEngine::register_armed_survivor(
+    uint64_t entity_id,
+    const Vec3f& pos,
+    std::vector<ZombieCommand>& out_cmds) {
+    if (entity_id == 0) return false;
+    auto it = records_.find(entity_id);
+    if (it != records_.end() &&
+        (it->second.stage == PedInfectionStage::TurnedZombie || it->second.stage == PedInfectionStage::BittenTurning)) {
+        return false;
+    }
+
+    TrackedPedRecord rec{};
+    rec.entity_id = entity_id;
+    rec.stage = PedInfectionStage::Healthy;
+    rec.city_role = CityPedRole::Survivor;
+    rec.last_pos = pos;
+    rec.bites_taken = 0;
+    rec.bites_to_collapse = rand_int(cfg_.min_npc_bites_to_collapse, cfg_.max_npc_bites_to_collapse);
+    rec.survivor_armed = true;
+    rec.last_seen_sec = sim_time_sec_;
+    records_[entity_id] = rec;
+
+    ZombieCommand arm{};
+    arm.kind = ZombieCommandKind::ConfigureArmedSurvivor;
+    arm.entity_id = entity_id;
+    arm.coord = pos;
+    arm.int_param = rand_int(0, 999);
+    out_cmds.push_back(arm);
+    return true;
+}
+
+bool ZombieOutbreakEngine::collapse_npc_to_meat(
     uint64_t entity_id,
     const Vec3f& pos,
     double duration_sec,
     std::vector<ZombieCommand>& out_cmds) {
     if (entity_id == 0) return false;
     auto it = records_.find(entity_id);
-    if (it != records_.end() && it->second.stage != PedInfectionStage::Healthy) {
-        return false; // Already infected, turned, or dead
+    if (it != records_.end() &&
+        (it->second.stage == PedInfectionStage::BittenTurning || it->second.stage == PedInfectionStage::TurnedZombie)) {
+        return false;
     }
     if (count_stage(PedInfectionStage::BittenTurning) >= cfg_.max_turning_npcs) {
         return false;
     }
 
-    TrackedPedRecord rec{};
+    TrackedPedRecord rec = (it != records_.end()) ? it->second : TrackedPedRecord{};
     rec.entity_id = entity_id;
     rec.stage = PedInfectionStage::BittenTurning;
-    rec.tier = roll_zombie_tier();
+    rec.city_role = CityPedRole::Zombie;
+    rec.tier = roll_zombie_tier(/*allow_heavy=*/false);
     rec.last_pos = pos;
     rec.turn_elapsed_sec = 0.0;
     rec.turn_duration_sec = std::clamp(duration_sec, cfg_.min_turn_sec, cfg_.max_turn_sec);
     rec.bluing_progress = 0.05f;
     rec.next_groan_sec = 0.15;
-    rec.next_ragdoll_refresh_sec = 3.5;
+    rec.next_ragdoll_refresh_sec = 4.5;
     rec.last_visual_stage = 0;
     rec.last_seen_sec = sim_time_sec_;
     records_[entity_id] = rec;
 
-    // Immediate reaction: NPC collapses to ground and cries out in pain
     ZombieCommand fall{};
     fall.kind = ZombieCommandKind::TriggerCollapseRagdoll;
     fall.entity_id = entity_id;
     fall.coord = pos;
-    fall.scalar_a = static_cast<float>(std::min(rec.turn_duration_sec, 8.0));
+    fall.scalar_a = static_cast<float>(rec.turn_duration_sec);
     out_cmds.push_back(fall);
 
     ZombieCommand groan{};
     groan.kind = ZombieCommandKind::PlayPainGroan;
     groan.entity_id = entity_id;
-    groan.int_param = 7; // Pain scream / groan
+    groan.int_param = 7;
     out_cmds.push_back(groan);
 
     ZombieCommand tint{};
@@ -216,8 +328,19 @@ bool ZombieOutbreakEngine::infect_npc_with_duration(
     tint.scalar_a = rec.bluing_progress;
     tint.int_param = 1;
     out_cmds.push_back(tint);
-
     return true;
+}
+
+bool ZombieOutbreakEngine::infect_npc(uint64_t entity_id, const Vec3f& pos, std::vector<ZombieCommand>& out_cmds) {
+    return collapse_npc_to_meat(entity_id, pos, rand_uniform(cfg_.min_turn_sec, cfg_.max_turn_sec), out_cmds);
+}
+
+bool ZombieOutbreakEngine::infect_npc_with_duration(
+    uint64_t entity_id,
+    const Vec3f& pos,
+    double duration_sec,
+    std::vector<ZombieCommand>& out_cmds) {
+    return collapse_npc_to_meat(entity_id, pos, duration_sec, out_cmds);
 }
 
 bool ZombieOutbreakEngine::promote_to_zombie_now(
@@ -237,6 +360,7 @@ bool ZombieOutbreakEngine::promote_to_zombie_now(
     TrackedPedRecord rec{};
     rec.entity_id = entity_id;
     rec.stage = PedInfectionStage::TurnedZombie;
+    rec.city_role = CityPedRole::Zombie;
     rec.tier = tier;
     rec.ai_state = ZombieAiState::Wander;
     rec.last_pos = pos;
@@ -322,15 +446,68 @@ bool ZombieOutbreakEngine::register_zombie_bite_on_npc(
     uint64_t zombie_id,
     uint64_t npc_id,
     const Vec3f& npc_pos,
+    bool force_down_from_low_hp,
     std::vector<ZombieCommand>& out_cmds) {
+    auto zit = records_.find(zombie_id);
+    if (zit == records_.end() || zit->second.stage != PedInfectionStage::TurnedZombie) {
+        return false;
+    }
+    if (npc_id == 0 || npc_id == zombie_id) return false;
+
+    auto nit = records_.find(npc_id);
+    if (nit != records_.end() &&
+        (nit->second.stage == PedInfectionStage::TurnedZombie || nit->second.stage == PedInfectionStage::BittenTurning)) {
+        return false;
+    }
+
+    // Create/update living survivor record with 3..6 bite collapse threshold
+    TrackedPedRecord& victim = records_[npc_id];
+    if (victim.entity_id == 0) {
+        victim.entity_id = npc_id;
+        victim.stage = PedInfectionStage::WoundedSurvivor;
+        victim.city_role = CityPedRole::Survivor;
+        victim.bites_to_collapse = rand_int(cfg_.min_npc_bites_to_collapse, cfg_.max_npc_bites_to_collapse);
+    }
+    victim.last_pos = npc_pos;
+    victim.last_seen_sec = sim_time_sec_;
+    if (victim.stage == PedInfectionStage::Healthy) {
+        victim.stage = PedInfectionStage::WoundedSurvivor;
+    }
+    if (victim.bites_to_collapse < cfg_.min_npc_bites_to_collapse) {
+        victim.bites_to_collapse = rand_int(cfg_.min_npc_bites_to_collapse, cfg_.max_npc_bites_to_collapse);
+    }
+
+    const ZombieTierSpec spec = tier_spec(zit->second.tier);
+    zit->second.bite_cooldown_sec = spec.bite_cooldown_sec;
+    // Heavy zombie bite counts as 2 bites against a regular human!
+    victim.bites_taken += (zit->second.tier == ZombieTier::Heavy) ? 2 : 1;
+
+    if (force_down_from_low_hp || victim.bites_taken >= victim.bites_to_collapse) {
+        return collapse_npc_to_meat(npc_id, npc_pos, rand_uniform(cfg_.min_turn_sec, cfg_.max_turn_sec), out_cmds);
+    }
+
+    // Still standing & fighting back — just emit pain groan!
+    ZombieCommand groan{};
+    groan.kind = ZombieCommandKind::PlayPainGroan;
+    groan.entity_id = npc_id;
+    groan.int_param = 6;
+    out_cmds.push_back(groan);
+    return true;
+}
+
+bool ZombieOutbreakEngine::register_headshot_on_zombie(uint64_t zombie_id, std::vector<ZombieCommand>& out_cmds) {
     auto it = records_.find(zombie_id);
     if (it == records_.end() || it->second.stage != PedInfectionStage::TurnedZombie) {
         return false;
     }
-    if (npc_id == 0 || npc_id == zombie_id) return false;
     const ZombieTierSpec spec = tier_spec(it->second.tier);
-    if (infect_npc(npc_id, npc_pos, out_cmds)) {
-        it->second.bite_cooldown_sec = spec.bite_cooldown_sec;
+    it->second.headshots_taken += 1;
+    if (spec.headshots_to_kill > 1 && it->second.headshots_taken >= spec.headshots_to_kill) {
+        ZombieCommand kill{};
+        kill.kind = ZombieCommandKind::KillHeavyZombieHeadshot;
+        kill.entity_id = zombie_id;
+        kill.tier = it->second.tier;
+        out_cmds.push_back(kill);
         return true;
     }
     return false;
@@ -353,28 +530,49 @@ void ZombieOutbreakEngine::tick(
         }
     }
 
-    // Index live ped samples for O(1) lookup
+    // Index live samples & separate living meat vs downed bleeding corpses!
     std::unordered_map<uint64_t, const PedSample*> sample_map;
     sample_map.reserve(nearby_peds.size() + 8);
     std::vector<const PedSample*> living_targets;
     living_targets.reserve(nearby_peds.size());
 
+    struct FeastCorpse {
+        uint64_t entity_id;
+        Vec3f pos;
+    };
+    std::vector<FeastCorpse> feast_corpses;
+
     for (const auto& s : nearby_peds) {
         if (s.entity_id == 0) continue;
         sample_map[s.entity_id] = &s;
-        if (!s.alive) continue;
         const auto rec_it = records_.find(s.entity_id);
-        const bool is_infected_or_zombie =
-            (rec_it != records_.end() && rec_it->second.stage != PedInfectionStage::Healthy);
-        if (!is_infected_or_zombie) {
+
+        // If a wounded survivor got killed by zombies, turn their fresh corpse into feastable meat!
+        if (!s.alive) {
+            if (rec_it != records_.end() && rec_it->second.stage == PedInfectionStage::WoundedSurvivor) {
+                collapse_npc_to_meat(s.entity_id, s.pos, rand_uniform(cfg_.min_turn_sec, cfg_.max_turn_sec), out_cmds);
+            }
+            continue;
+        }
+
+        const bool is_zombie_or_downed =
+            (rec_it != records_.end() &&
+             (rec_it->second.stage == PedInfectionStage::TurnedZombie ||
+              rec_it->second.stage == PedInfectionStage::BittenTurning));
+        if (!is_zombie_or_downed) {
             living_targets.push_back(&s);
         }
     }
 
-    // Collect records to remove after iteration
+    // Gather all downed bleeding corpses (BittenTurning) available for greedy feasting!
+    for (const auto& kv : records_) {
+        if (kv.second.stage == PedInfectionStage::BittenTurning) {
+            feast_corpses.push_back({kv.second.entity_id, kv.second.last_pos});
+        }
+    }
+
     std::vector<uint64_t> to_erase;
 
-    // Step 1: Update all tracked NPCs (turning & zombies)
     for (auto& kv : records_) {
         auto& rec = kv.second;
         const auto sit = sample_map.find(rec.entity_id);
@@ -387,8 +585,11 @@ void ZombieOutbreakEngine::tick(
                 to_erase.push_back(rec.entity_id);
                 continue;
             }
+            if (!ps.alive && rec.stage == PedInfectionStage::Healthy) {
+                to_erase.push_back(rec.entity_id);
+                continue;
+            }
         } else {
-            // Ped disappeared from pool or drifted outside despawn radius
             if ((sim_time_sec_ - rec.last_seen_sec) > 8.0 ||
                 distance_2d(rec.last_pos, active_hero_pos) > cfg_.despawn_radius_m) {
                 ZombieCommand rel{};
@@ -409,13 +610,17 @@ void ZombieOutbreakEngine::tick(
             continue;
         }
 
-        // --- Stage A: Bitten NPC writhing in pain, turning blue, counting down 5..120s ---
+        // Healthy / Wounded living survivors: handled by native combat vs ZOMBIE relationship group
+        if (rec.stage == PedInfectionStage::Healthy || rec.stage == PedInfectionStage::WoundedSurvivor) {
+            continue;
+        }
+
+        // --- Stage A: Downed bleeding body / corpse being eaten (5..120s -> turns into zombie!) ---
         if (rec.stage == PedInfectionStage::BittenTurning) {
             rec.turn_elapsed_sec += dt;
             const double dur = std::max(cfg_.min_turn_sec, rec.turn_duration_sec);
             rec.bluing_progress = static_cast<float>(std::clamp(rec.turn_elapsed_sec / dur, 0.0, 1.0));
 
-            // Progressive cyanosis milestones (1..4 at 25%, 50%, 75%, 95%)
             const int vstage = (rec.bluing_progress >= 0.95f) ? 4
                              : (rec.bluing_progress >= 0.68f) ? 3
                              : (rec.bluing_progress >= 0.35f) ? 2
@@ -430,21 +635,19 @@ void ZombieOutbreakEngine::tick(
                 out_cmds.push_back(tint);
             }
 
-            // Periodic pain groans while on the ground
             rec.next_groan_sec -= dt;
             if (rec.next_groan_sec <= 0.0) {
                 rec.next_groan_sec = rand_uniform(2.2, 4.0);
                 ZombieCommand groan{};
                 groan.kind = ZombieCommandKind::PlayPainGroan;
                 groan.entity_id = rec.entity_id;
-                groan.int_param = (rec.bluing_progress > 0.6f) ? 11 : 6; // Verified 1.0.2.1 PLAY_PAIN range 0..13
+                groan.int_param = (rec.bluing_progress > 0.6f) ? 11 : 6;
                 out_cmds.push_back(groan);
             }
 
-            // Keep bitten NPC collapsed on the ground until transformation finishes
             rec.next_ragdoll_refresh_sec -= dt;
             if (rec.next_ragdoll_refresh_sec <= 0.0 && (dur - rec.turn_elapsed_sec) > 1.5) {
-                rec.next_ragdoll_refresh_sec = 4.0;
+                rec.next_ragdoll_refresh_sec = 4.5;
                 ZombieCommand fall{};
                 fall.kind = ZombieCommandKind::TriggerCollapseRagdoll;
                 fall.entity_id = rec.entity_id;
@@ -453,7 +656,6 @@ void ZombieOutbreakEngine::tick(
                 out_cmds.push_back(fall);
             }
 
-            // Transformation complete -> rise as a zombie!
             if (rec.turn_elapsed_sec >= dur) {
                 if (count_stage(PedInfectionStage::TurnedZombie) < cfg_.max_active_zombies) {
                     rec.stage = PedInfectionStage::TurnedZombie;
@@ -470,78 +672,123 @@ void ZombieOutbreakEngine::tick(
                     conv.scalar_a = 1.0f;
                     out_cmds.push_back(conv);
                 } else {
-                    // Pool cap hit; hold until a slot frees up
                     rec.turn_elapsed_sec = dur;
                 }
             }
             continue;
         }
 
-        // --- Stage B: Active Zombie AI ---
+        // --- Stage B: Greedy Meat-Eating Zombie AI («тупой жадный алгоритм на мясо») ---
         if (rec.stage == PedInfectionStage::TurnedZombie) {
             const ZombieTierSpec spec = tier_spec(rec.tier);
             if (rec.bite_cooldown_sec > 0.0) {
                 rec.bite_cooldown_sec = std::max(0.0, rec.bite_cooldown_sec - dt);
             }
+            if (rec.feast_sound_timer_sec > 0.0) {
+                rec.feast_sound_timer_sec = std::max(0.0, rec.feast_sound_timer_sec - dt);
+            }
 
-            // 1. Check for nearest visible living target (hero or non-infected NPC)
-            const PedSample* best_target = nullptr;
-            float best_dist = std::numeric_limits<float>::max();
+            // 1. Find nearest living target (player or standing survivor)
+            const PedSample* best_living = nullptr;
+            float best_living_dist = std::numeric_limits<float>::max();
             for (const PedSample* cand : living_targets) {
                 if (cand->entity_id == rec.entity_id) continue;
-                // Don't aggro targets hidden inside an interior from far outside
                 const float d = distance_3d(rec.last_pos, cand->pos);
                 const float eff_sight = cand->in_interior ? (spec.sight_range_m * 0.45f) : spec.sight_range_m;
-                if (d <= eff_sight && d < best_dist) {
-                    best_dist = d;
-                    best_target = cand;
+                if (d <= eff_sight && d < best_living_dist) {
+                    best_living_dist = d;
+                    best_living = cand;
                 }
             }
 
-            if (best_target != nullptr) {
-                rec.target_entity_id = best_target->entity_id;
-                rec.target_pos = best_target->pos;
+            // 2. Find nearest downed bleeding corpse («свежее мясо» before it turns!)
+            const FeastCorpse* best_corpse = nullptr;
+            float best_corpse_dist = std::numeric_limits<float>::max();
+            for (const auto& fc : feast_corpses) {
+                if (fc.entity_id == rec.entity_id) continue;
+                const float d = distance_3d(rec.last_pos, fc.pos);
+                if (d <= cfg_.feast_detect_radius_m && d < best_corpse_dist) {
+                    best_corpse_dist = d;
+                    best_corpse = &fc;
+                }
+            }
+
+            // 3. Pure greedy meat choice:
+            //    - If a downed bleeding corpse is CLOSER than any living target (and nobody living is right
+            //      in our face < 4.5m), rush to the corpse and FEAST on it!
+            //    - Otherwise, if a living target is closer (e.g., player walks nearer!), chase the living target!
+            const bool choose_feast =
+                (best_corpse != nullptr) &&
+                (best_living == nullptr || (best_corpse_dist < best_living_dist && best_living_dist > 4.5f));
+
+            if (choose_feast) {
+                rec.ai_state = ZombieAiState::Feasting;
+                rec.target_entity_id = best_corpse->entity_id;
+                rec.target_pos = best_corpse->pos;
+
+                ZombieCommand feast{};
+                feast.kind = ZombieCommandKind::OrderFeastOnCorpse;
+                feast.entity_id = rec.entity_id;
+                feast.target_entity_id = best_corpse->entity_id;
+                feast.tier = rec.tier;
+                feast.coord = best_corpse->pos;
+                feast.scalar_a = (best_corpse_dist <= 1.8f) ? 0.0f : spec.chase_blend_ratio;
+                out_cmds.push_back(feast);
+
+                if (best_corpse_dist <= 2.2f && rec.feast_sound_timer_sec <= 0.0) {
+                    rec.feast_sound_timer_sec = rand_uniform(2.0, 3.8);
+                    ZombieCommand chomp{};
+                    chomp.kind = ZombieCommandKind::PlayPainGroan;
+                    chomp.entity_id = rec.entity_id;
+                    chomp.int_param = 9;
+                    out_cmds.push_back(chomp);
+                }
+                continue;
+            }
+
+            if (best_living != nullptr) {
+                rec.target_entity_id = best_living->entity_id;
+                rec.target_pos = best_living->pos;
                 rec.search_timer_sec = 8.0;
 
-                if (best_dist <= spec.bite_range_m) {
+                if (best_living_dist <= spec.bite_range_m) {
                     rec.ai_state = ZombieAiState::AttackBite;
-                    // IMPORTANT: Hero bites MUST come from real melee hit contact (register_zombie_bite_on_hero via
-                    // ENTITY::GET_LAST_ENTITY_TO_DAMAGE_ENTITY), NEVER from proximity alone!
-                    // For zombie -> NPC, real hit attribution is preferred; close-range fallback (<1.35m) covers
-                    // off-screen melee scuffles when both peds are engaged.
-                    if (!best_target->is_hero && best_dist <= 1.35f &&
-                        rec.bite_cooldown_sec <= 0.0 && !best_target->in_vehicle) {
-                        rec.bite_cooldown_sec = spec.bite_cooldown_sec;
-                        infect_npc(best_target->entity_id, best_target->pos, out_cmds);
+                    // Hero bites ONLY from real melee hit attribution (never proximity!).
+                    // Close-range melee scuffle against standing NPC contributes 1 bite toward their 3..6 collapse.
+                    if (!best_living->is_hero && best_living_dist <= 1.45f &&
+                        rec.bite_cooldown_sec <= 0.0 && !best_living->in_vehicle) {
+                        const bool low_hp = (best_living->max_health > 0 &&
+                                             best_living->health > 0 &&
+                                             best_living->health * 100 <= best_living->max_health * 35);
+                        register_zombie_bite_on_npc(rec.entity_id, best_living->entity_id, best_living->pos, low_hp, out_cmds);
                     }
                     ZombieCommand combat{};
                     combat.kind = ZombieCommandKind::OrderCombatEntity;
                     combat.entity_id = rec.entity_id;
-                    combat.target_entity_id = best_target->entity_id;
+                    combat.target_entity_id = best_living->entity_id;
                     combat.tier = rec.tier;
-                    combat.coord = best_target->pos;
+                    combat.coord = best_living->pos;
                     combat.scalar_a = spec.chase_blend_ratio;
                     out_cmds.push_back(combat);
                 } else {
                     rec.ai_state = ZombieAiState::Chase;
                     ZombieCommand chase{};
-                    // Close-to-medium chase uses combat ped so melee seamlessly engages
-                    if (best_dist <= 16.0f) {
+                    if (best_living_dist <= 18.0f) {
                         chase.kind = ZombieCommandKind::OrderCombatEntity;
-                        chase.target_entity_id = best_target->entity_id;
+                        chase.target_entity_id = best_living->entity_id;
                     } else {
                         chase.kind = ZombieCommandKind::OrderMoveToCoord;
                     }
                     chase.entity_id = rec.entity_id;
                     chase.tier = rec.tier;
-                    chase.coord = best_target->pos;
+                    chase.coord = best_living->pos;
                     chase.scalar_a = spec.chase_blend_ratio;
                     out_cmds.push_back(chase);
                 }
                 continue;
             }
 
-            // 2. No direct living target in sight -> react to loudest audible noise event
+            // 4. React to loudest audible noise event (gunshot / car / sprint)
             bool heard_noise = false;
             for (const auto& ne : pending_noises_) {
                 const float d = distance_2d(rec.last_pos, ne.pos);
@@ -565,9 +812,10 @@ void ZombieOutbreakEngine::tick(
                 continue;
             }
 
-            // 3. Continue searching last known target / noise coord
+            // 5. Search last known position
             if (rec.ai_state == ZombieAiState::Chase ||
                 rec.ai_state == ZombieAiState::AttackBite ||
+                rec.ai_state == ZombieAiState::Feasting ||
                 rec.ai_state == ZombieAiState::InvestigateNoise ||
                 rec.ai_state == ZombieAiState::SearchLastKnown) {
                 rec.ai_state = ZombieAiState::SearchLastKnown;
@@ -587,7 +835,7 @@ void ZombieOutbreakEngine::tick(
                 rec.wander_timer_sec = 0.0;
             }
 
-            // 4. Slow ambient wander
+            // 6. Slow ambient wander
             rec.wander_timer_sec -= dt;
             if (rec.wander_timer_sec <= 0.0) {
                 rec.wander_timer_sec = rand_uniform(5.0, 11.0);
@@ -603,7 +851,7 @@ void ZombieOutbreakEngine::tick(
                 wander.entity_id = rec.entity_id;
                 wander.tier = rec.tier;
                 wander.coord = rec.target_pos;
-                wander.scalar_a = 1.0f; // Slow shamble
+                wander.scalar_a = std::min(spec.chase_blend_ratio, 1.0f);
                 out_cmds.push_back(wander);
             }
         }
@@ -625,6 +873,17 @@ bool ZombieOutbreakEngine::is_turning(uint64_t entity_id) const {
     return it != records_.end() && it->second.stage == PedInfectionStage::BittenTurning;
 }
 
+bool ZombieOutbreakEngine::is_survivor(uint64_t entity_id) const {
+    const auto it = records_.find(entity_id);
+    return it != records_.end() && it->second.city_role == CityPedRole::Survivor &&
+           (it->second.stage == PedInfectionStage::Healthy || it->second.stage == PedInfectionStage::WoundedSurvivor);
+}
+
+bool ZombieOutbreakEngine::is_classified(uint64_t entity_id) const {
+    const auto it = records_.find(entity_id);
+    return it != records_.end() && it->second.city_role != CityPedRole::Unassigned;
+}
+
 const TrackedPedRecord* ZombieOutbreakEngine::find_record(uint64_t entity_id) const {
     const auto it = records_.find(entity_id);
     return (it != records_.end()) ? &it->second : nullptr;
@@ -632,8 +891,17 @@ const TrackedPedRecord* ZombieOutbreakEngine::find_record(uint64_t entity_id) co
 
 ZombieWorldStats ZombieOutbreakEngine::stats(HeroId active_hero) const {
     ZombieWorldStats st{};
-    st.active_zombies = count_stage(PedInfectionStage::TurnedZombie);
-    st.turning_npcs = count_stage(PedInfectionStage::BittenTurning);
+    for (const auto& kv : records_) {
+        if (kv.second.stage == PedInfectionStage::TurnedZombie) {
+            ++st.active_zombies;
+            if (kv.second.ai_state == ZombieAiState::Feasting) ++st.feasting_zombies;
+        } else if (kv.second.stage == PedInfectionStage::BittenTurning) {
+            ++st.turning_npcs;
+        } else if (kv.second.city_role == CityPedRole::Survivor &&
+                   (kv.second.stage == PedInfectionStage::Healthy || kv.second.stage == PedInfectionStage::WoundedSurvivor)) {
+            ++st.armed_survivors;
+        }
+    }
     st.total_turned_session = total_turned_session_;
     st.total_bites_taken = total_bites_taken_;
     st.active_hero_bite_pct = heroes_[hero_index(active_hero)].bite_meter_pct;

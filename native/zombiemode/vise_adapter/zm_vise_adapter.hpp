@@ -53,14 +53,17 @@ struct HudRenderSnapshot {
     int nearby_living_npcs = 0;
     int pending_spawns = 0;
 
-    // 3D->2D projected overhead status tags for nearby zombies & turning NPCs
+    // 3D->2D projected overhead status tags for nearby zombies, turning corpses & wounded survivors
     struct WorldMarker {
         float sx = 0.0f; // normalized 0..1
         float sy = 0.0f; // normalized 0..1
-        bool is_turning = false;
-        ZombieTier tier = ZombieTier::Walker;
+        PedInfectionStage stage = PedInfectionStage::TurnedZombie;
+        ZombieTier tier = ZombieTier::Shambler;
+        ZombieAiState ai_state = ZombieAiState::Wander;
         float progress = 0.0f; // bluing_progress 0..1 when turning
         int remaining_sec = 0;
+        int bites_taken = 0;
+        int bites_needed = 4;
         float dist_m = 0.0f;
     };
     std::vector<WorldMarker> zombie_markers;
@@ -191,7 +194,8 @@ private:
     // v0.1.0 Zombie Outbreak runtime state (ADR-001 core engine + 1.0.2.1 entity bridge)
     struct PendingZombieSpawn {
         uint32_t request_id = 0;
-        ZombieTier tier = ZombieTier::Walker;
+        ZombieTier tier = ZombieTier::Shambler;
+        bool spawn_as_armed_survivor = false;
         bool infect_instead_of_instant_turn = false;
         double infect_duration_sec = 12.0;
         double elapsed_sec = 0.0;
@@ -205,8 +209,10 @@ private:
     std::vector<PendingZombieSpawn> pending_zombie_spawns_;
     uint32_t spawn_model_cursor_ = 0;
     uint32_t zombie_rel_group_hash_ = 0;
+    uint32_t survivor_rel_group_hash_ = 0;
     bool zombie_rel_group_ready_ = false;
     double zombie_scan_accum_sec_ = 0.0;
+    double heavy_spawn_cooldown_sec_ = 0.0;
     double in_world_elapsed_sec_ = 0.0;
     bool ambient_outbreak_seeded_ = false;
     float bite_flash_alpha_ = 0.0f;
@@ -277,10 +283,14 @@ private:
     void handle_use_medkit_input();
     void handle_test_outbreak_input();
     void execute_test_panel_action(int index);
-    bool queue_spawn_test_zombie(ZombieTier tier, float dist_m, bool infect_demo, double infect_dur_sec);
+    bool queue_spawn_test_zombie(ZombieTier tier, float dist_m, bool infect_demo, double infect_dur_sec,
+                                 bool spawn_armed_survivor = false);
     void poll_pending_zombie_spawns(double dt_seconds, const EntityGuid& active_ped, HeroId active_hero);
     void collect_zombie_screen_markers(std::vector<HudRenderSnapshot::WorldMarker>& out_markers) const;
     void configure_ped_as_zombie(EntityGuid ped, ZombieTier tier);
+    void configure_ped_as_armed_survivor(EntityGuid ped, int32_t weapon_roll);
+    void order_zombie_feast(EntityGuid zombie_ped, const Vec3f& corpse_pos, float move_blend_ratio);
+    void apply_sparse_apocalypse_traffic() const;
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);
     void trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms);
     void play_ped_pain_groan(EntityGuid ped, int32_t pain_id);

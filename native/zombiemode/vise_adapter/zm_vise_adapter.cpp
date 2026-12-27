@@ -2547,6 +2547,11 @@ ExitResult ViseGameAdapter::exit_zombie_world() {
         hrm.args[0] = 0;
         hrm.args[1] = f32_to_cell(1.0f); // restore default health recharge multiplier
         invoke_native_checked(vise_natives_1021::PLAYER_SET_HEALTH_RECHARGE_MULT, hrm);
+
+        vise_native_ctx_v1 cap{};
+        cap.arg_count = 1;
+        cap.args[0] = f32_to_cell(1.0f); // restore default vehicle traffic density cap
+        invoke_native_checked(vise_natives_1021::VEH_SET_DENSITY_MULT_CAP, cap);
     }
 
     if (pause_page_owned_ && host_ && host_->set_pause_page_active && pause_handle_.id != 0) {
@@ -2751,7 +2756,7 @@ void ViseGameAdapter::process_ui_inputs() {
         }
         // Interactive F5 Zombie Test Panel navigation (when main menu overlay is closed)
         if (!overlay_open_ && test_panel_open_) {
-            constexpr int kTestPanelCount = 10;
+            constexpr int kTestPanelCount = 11;
             if (ev == UiInput::Up) {
                 test_panel_cursor_ = (test_panel_cursor_ > 0) ? (test_panel_cursor_ - 1) : (kTestPanelCount - 1);
             } else if (ev == UiInput::Down) {
@@ -3450,42 +3455,63 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
 
     // 1b. Live v0.1.0 Zombie Survival HUD (3D overhead markers + green bite meter + medkit/noise pill + bite flash)
     if (snap.state == MenuState::InWorld && !snap.overlay_visible && snap.curtain_alpha <= 0.10f) {
-        // 3D->2D overhead status badges above nearby zombies & turning NPCs
+        // 3D->2D overhead status badges above nearby zombies, feasting horde, downed corpses & survivors
         for (const auto& m : snap.zombie_markers) {
             const float mx = m.sx * vw;
             const float my = m.sy * vh;
-            if (m.is_turning) {
-                const float mw = 148.0f * sc;
+            if (m.stage == PedInfectionStage::BittenTurning) {
+                const float mw = 166.0f * sc;
                 const float mh = 34.0f * sc;
                 const float bx = mx - mw * 0.5f;
                 const float by = my - mh;
-                // Background shifts progressively deeper cyan-blue as bluing_progress climbs 0 -> 1
                 const float p = std::clamp(m.progress, 0.0f, 1.0f);
                 draw->draw_rect(draw->ctx, bx, by, mw, mh, 0.05f, 0.10f + 0.12f * p, 0.22f + 0.30f * p, 0.86f, 4.0f * sc);
                 char txt[48]{};
-                std::snprintf(txt, sizeof(txt), "ЗАРАЖЁН • %dс", m.remaining_sec);
+                std::snprintf(txt, sizeof(txt), "ПОВАЛЕН • %dс", m.remaining_sec);
                 draw_str(mx, by + 4.0f * sc, txt, 13.0f * sc, VISE_TEXT_WEIGHT_BOLD,
                          0.55f, 0.86f, 1.0f, 1.0f, VISE_TEXT_ALIGN_CENTER);
                 draw->draw_rect(draw->ctx, bx + 8.0f * sc, by + 23.0f * sc, mw - 16.0f * sc, 5.0f * sc,
                                 0.08f, 0.12f, 0.20f, 0.90f, 2.0f * sc);
                 draw->draw_rect(draw->ctx, bx + 8.0f * sc, by + 23.0f * sc, (mw - 16.0f * sc) * p, 5.0f * sc,
                                 0.25f, 0.72f, 1.0f, 0.98f, 2.0f * sc);
-            } else {
-                const char* lbl = (m.tier == ZombieTier::Brute)  ? "ЗОМБИ • ТЯЖЁЛЫЙ"
-                                : (m.tier == ZombieTier::Runner) ? "ЗОМБИ • БЕГУН"
-                                                                 : "ЗОМБИ";
-                const float mw = (m.tier == ZombieTier::Walker ? 86.0f : 146.0f) * sc;
+            } else if (m.stage == PedInfectionStage::WoundedSurvivor || m.stage == PedInfectionStage::Healthy) {
+                char txt[48]{};
+                if (m.stage == PedInfectionStage::WoundedSurvivor) {
+                    std::snprintf(txt, sizeof(txt), "ВЫЖИВШИЙ (%d/%d ук.)", m.bites_taken, m.bites_needed);
+                } else {
+                    std::snprintf(txt, sizeof(txt), "ВЫЖИВШИЙ");
+                }
+                const float mw = (m.stage == PedInfectionStage::WoundedSurvivor ? 168.0f : 104.0f) * sc;
                 const float mh = 22.0f * sc;
                 const float bx = mx - mw * 0.5f;
                 const float by = my - mh;
-                const float r = (m.tier == ZombieTier::Brute) ? 0.85f : (m.tier == ZombieTier::Runner ? 0.78f : 0.22f);
-                const float g = (m.tier == ZombieTier::Brute) ? 0.22f : (m.tier == ZombieTier::Runner ? 0.94f : 0.82f);
-                const float b = (m.tier == ZombieTier::Brute) ? 0.36f : (m.tier == ZombieTier::Runner ? 0.24f : 0.32f);
+                draw->draw_rect(draw->ctx, bx, by, mw, mh, 0.06f, 0.09f, 0.14f, 0.80f, 4.0f * sc);
+                draw_str(mx, by + 3.0f * sc, txt, 12.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
+                         0.52f, 0.82f, 1.0f, 0.95f, VISE_TEXT_ALIGN_CENTER);
+            } else {
+                const char* base_lbl = (m.tier == ZombieTier::Heavy)    ? "ТЯЖЁЛЫЙ"
+                                     : (m.tier == ZombieTier::Sprinter) ? "БЕГУНОК"
+                                     : (m.tier == ZombieTier::Fast)     ? "БЫСТРЫЙ"
+                                                                        : "ОБЫЧНЫЙ";
+                std::string lbl = (m.ai_state == ZombieAiState::Feasting)
+                                      ? (std::string(base_lbl) + " • ЕСТ ТРУП")
+                                      : (std::string("ЗОМБИ • ") + base_lbl);
+                const float mw = (m.ai_state == ZombieAiState::Feasting ? 186.0f : 148.0f) * sc;
+                const float mh = 22.0f * sc;
+                const float bx = mx - mw * 0.5f;
+                const float by = my - mh;
+                const float r = (m.tier == ZombieTier::Heavy) ? 0.92f
+                              : (m.tier == ZombieTier::Sprinter ? 0.96f
+                              : (m.tier == ZombieTier::Fast ? 0.78f : 0.24f));
+                const float g = (m.tier == ZombieTier::Heavy) ? 0.24f
+                              : (m.tier == ZombieTier::Sprinter ? 0.62f
+                              : (m.tier == ZombieTier::Fast ? 0.94f : 0.84f));
+                const float b = (m.tier == ZombieTier::Heavy) ? 0.36f : 0.28f;
                 draw->draw_rect(draw->ctx, bx, by, mw, mh, 0.06f, 0.08f, 0.08f, 0.82f, 4.0f * sc);
                 if (draw->draw_rect_outline) {
                     draw->draw_rect_outline(draw->ctx, bx, by, mw, mh, r, g, b, 0.92f, 4.0f * sc, 1.2f * sc);
                 }
-                draw_str(mx, by + 3.0f * sc, lbl, 12.5f * sc, VISE_TEXT_WEIGHT_BOLD, r, g, b, 1.0f, VISE_TEXT_ALIGN_CENTER);
+                draw_str(mx, by + 3.0f * sc, lbl, 12.0f * sc, VISE_TEXT_WEIGHT_BOLD, r, g, b, 1.0f, VISE_TEXT_ALIGN_CENTER);
             }
         }
 
@@ -3558,22 +3584,23 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
 
         // Interactive [F5] Zombie Test Panel (right side — keeps street view completely clear!)
         if (snap.test_panel_open) {
-            static constexpr const char* kTestItems[10] = {
-                "1. Заспавнить зомби — Обычный (Tier 1)",
-                "2. Заспавнить зомби — Бегун (Tier 2)",
-                "3. Заспавнить зомби — Тяжёлый (Tier 3)",
-                "4. Заразить NPC (падение -> стоны -> 12 с -> зомби)",
-                "5. Превратить 3 ближайших прохожих в зомби",
-                "6. Тест укуса по герою (+28% шкалы и -18 HP)",
-                "7. Использовать аптечку (обнулить шкалу до 0%)",
-                "8. Выдать +3 аптечки",
-                "9. Тест шума (выстрел 85 м — привлечь зомби)",
-                "10. Сбросить заражение и очистить тестовых зомби",
+            static constexpr const char* kTestItems[11] = {
+                "1. Спавн зомби — Обычный (еле плетётся)",
+                "2. Спавн зомби — Быстрый (бегает)",
+                "3. Спавн зомби — Бегунок (спринт!)",
+                "4. Спавн зомби — Тяжёлый (огромный, 2 в голову)",
+                "5. Спавн мирного выжившего (пистолет / бита)",
+                "6. Повалить NPC перед собой (едят труп -> 15с)",
+                "7. Тест укуса по герою (+24% шкалы и -15 HP)",
+                "8. Использовать аптечку (обнулить шкалу до 0%)",
+                "9. Выдать +3 аптечки",
+                "10. Тест шума (выстрел 85 м — привлечь орду)",
+                "11. Сбросить заражение и очистить список",
             };
-            const float tw = 470.0f * sc;
-            const float th = 515.0f * sc;
+            const float tw = 490.0f * sc;
+            const float th = 552.0f * sc;
             const float tx = vw - tw - 28.0f * sc;
-            const float ty = 110.0f * sc;
+            const float ty = 92.0f * sc;
             draw->draw_rect(draw->ctx, tx, ty, tw, th, 0.07f, 0.08f, 0.11f, 0.92f, 8.0f * sc);
             if (draw->draw_rect_outline) {
                 draw->draw_rect_outline(draw->ctx, tx, ty, tw, th, 0.28f, 0.84f, 0.42f, 0.85f, 8.0f * sc, 1.5f * sc);
@@ -3584,11 +3611,11 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                      0.42f, 0.96f, 0.52f, 1.0f);
             ry += 28.0f * sc;
 
-            char stats_line[160]{};
+            char stats_line[180]{};
             std::snprintf(stats_line, sizeof(stats_line),
-                          "Пул NPC: %d • Живых рядом: %d • Зомби: %d • Превращ.: %d • Зараж.: %.0f%%",
-                          snap.pool_ped_count, snap.nearby_living_npcs,
-                          snap.zombie_stats.active_zombies, snap.zombie_stats.turning_npcs,
+                          "Зомби: %d (едят: %d) • Выживших: %d • Повалено: %d • Зараж.: %.0f%%",
+                          snap.zombie_stats.active_zombies, snap.zombie_stats.feasting_zombies,
+                          snap.zombie_stats.armed_survivors, snap.zombie_stats.turning_npcs,
                           snap.zombie_stats.active_hero_bite_pct);
             draw_str(tx + 16.0f * sc, ry, stats_line, 13.5f * sc, VISE_TEXT_WEIGHT_REGULAR,
                      0.78f, 0.84f, 0.90f, 0.96f);
@@ -3597,20 +3624,20 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             ry += 10.0f * sc;
 
             const float item_h = 37.0f * sc;
-            for (int i = 0; i < 10; ++i) {
+            for (int i = 0; i < 11; ++i) {
                 const bool sel = (snap.test_panel_cursor == i);
                 if (sel) {
                     draw->draw_rect(draw->ctx, tx + 12.0f * sc, ry, tw - 24.0f * sc, item_h - 3.0f * sc,
                                     0.94f, 0.97f, 0.95f, 0.95f, 4.0f * sc);
                 }
-                draw_str(tx + 22.0f * sc, ry + 8.0f * sc, kTestItems[i], 15.5f * sc,
+                draw_str(tx + 22.0f * sc, ry + 8.0f * sc, kTestItems[i], 15.0f * sc,
                          sel ? VISE_TEXT_WEIGHT_SEMIBOLD : VISE_TEXT_WEIGHT_REGULAR,
                          sel ? 0.06f : 0.90f, sel ? 0.10f : 0.92f, sel ? 0.08f : 0.95f, 1.0f);
                 ry += item_h;
             }
 
             ry += 8.0f * sc;
-            draw_str(tx + 16.0f * sc, ry, "↑/↓ выбор • Enter/A запуск • Esc/F5 закрыть (можно ходить с WASD!)",
+            draw_str(tx + 16.0f * sc, ry, "↑/↓ выбор • Enter запуск • Esc/F5 закрыть (можно ходить WASD!)",
                      13.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.64f, 0.70f, 0.78f, 0.92f);
         }
 

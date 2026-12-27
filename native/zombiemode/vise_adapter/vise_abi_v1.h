@@ -327,6 +327,19 @@ inline constexpr uint64_t VISE_POOL_SNAPSHOT_AT              = 0x56495345504C534
 inline constexpr uint64_t VISE_CREATE_PED_TRACKED            = 0x5649534554525031ULL; // (u64 model64, Vec3(2), f32 hdgRad) -> u32 reqId
 inline constexpr uint64_t VISE_CREATE_RESULT                 = 0x5649534554525231ULL; // (u32 reqId) -> (i32 state, Entity(2))
 inline constexpr uint64_t VISE_CREATE_RELEASE                = 0x5649534554525831ULL; // (u32 reqId) -> b
+inline constexpr uint64_t VISE_GIVE_ITEM_TO_PED              = 0x5649534547495631ULL; // (Ped(2), u32 itemHash, i32 count, i32 fit) -> b
+
+// Verified GTA VI 1.0.2.1 Traffic / Ped Density & Combat Damage / Bone / Getup natives
+inline constexpr uint64_t VEH_SET_DENSITY_MULT_FRAME         = 0x03D84ECC9F9C8B14ULL; // (f32) -> void
+inline constexpr uint64_t VEH_SET_RANDOM_DENSITY_MULT_FRAME  = 0x6F1E15F3E06E2BBBULL; // (f32) -> void
+inline constexpr uint64_t VEH_SET_PARKED_DENSITY_MULT_FRAME  = 0xC729E2B501205689ULL; // (f32) -> void
+inline constexpr uint64_t VEH_SET_DENSITY_ON_ROADS_FRAME     = 0x48E24B3273B0167DULL; // (f32) -> void
+inline constexpr uint64_t VEH_SET_DENSITY_MULT_CAP           = 0x5500241FDEFFE663ULL; // (f32) -> void
+inline constexpr uint64_t PED_SET_DENSITY_MULT_FRAME         = 0x20E10293D13ADD21ULL; // (f32) -> void
+inline constexpr uint64_t PED_SET_TOTAL_DAMAGE_MODIFIER      = 0xF14EF1058EFF53D6ULL; // (Ped(2), f32 incomingMult) -> void (NULL-safe!)
+inline constexpr uint64_t PED_GET_LAST_DAMAGE_BONE           = 0x42615B6328A69F09ULL; // (Ped(2), u32* outBone) -> b (NULL-safe!)
+inline constexpr uint64_t PED_UNBLOCK_GETUP                  = 0x6D7347397E589D74ULL; // (Ped(2)) -> void
+inline constexpr uint64_t TASK_STAND_STILL                   = 0x126CE6A66E641EC1ULL; // (Ped(2), i32 ms) -> void
 
 // Binary-verified GTA VI 1.0.2.1 Zombie / Ped / Combat / Ragdoll / Audio / Damage natives
 inline constexpr uint64_t AUDIO_PLAY_PAIN                    = 0xFC75A31343651E99ULL; // (Ped(2), i32 painId, f32 p2, b p3) -> void

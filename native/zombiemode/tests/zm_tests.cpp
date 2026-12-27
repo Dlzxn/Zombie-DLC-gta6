@@ -363,14 +363,14 @@ void test_16_zombie_infection_chain_and_medkit(const fs::path& dir) {
     CHECK(saw_convert);
     CHECK(eng.is_zombie(5001ULL));
 
-    // 3) Zombie tier scaling (Walker < Runner < Brute bite severity) + 1 medkit COMPLETELY zeroes green bar
+    // 3) 4 Zombie tiers (Shambler < Fast < Sprinter < Heavy) + 1 medkit COMPLETELY zeroes green bar
     eng.reset(777ULL);
     cmds.clear();
-    CHECK(eng.promote_to_zombie_now(6001ULL, {1.0f, 0.0f, 1.0f}, zm::ZombieTier::Walker, cmds));
-    CHECK(eng.promote_to_zombie_now(6002ULL, {1.0f, 0.0f, 1.0f}, zm::ZombieTier::Brute, cmds));
+    CHECK(eng.promote_to_zombie_now(6001ULL, {1.0f, 0.0f, 1.0f}, zm::ZombieTier::Shambler, cmds));
+    CHECK(eng.promote_to_zombie_now(6002ULL, {1.0f, 0.0f, 1.0f}, zm::ZombieTier::Heavy, cmds));
     cmds.clear();
     CHECK(eng.register_zombie_bite_on_hero(6001ULL, zm::HeroId::Jason, cmds));
-    CHECK(eng.hero_infection_pct(zm::HeroId::Jason) == 18.0f);
+    CHECK(eng.hero_infection_pct(zm::HeroId::Jason) == 16.0f);
     // Advance past bite grace window (1.4s) using normal 0.5s ticks (engine clamps single dt to 0.5s)
     for (int t = 0; t < 4; ++t) {
         eng.tick(0.5, zm::HeroId::Jason, {0.0f, 0.0f, 1.0f}, 0.0f,
@@ -379,7 +379,12 @@ void test_16_zombie_infection_chain_and_medkit(const fs::path& dir) {
     }
     cmds.clear();
     CHECK(eng.register_zombie_bite_on_hero(6002ULL, zm::HeroId::Jason, cmds));
-    CHECK(eng.hero_infection_pct(zm::HeroId::Jason) == 60.0f); // 18 + 42
+    CHECK(eng.hero_infection_pct(zm::HeroId::Jason) == 58.0f); // 16 + 42
+
+    // Heavy zombie takes 2 headshots to kill
+    cmds.clear();
+    CHECK(!eng.register_headshot_on_zombie(6002ULL, cmds)); // 1st headshot survived
+    CHECK(eng.register_headshot_on_zombie(6002ULL, cmds));  // 2nd headshot lethal!
 
     // Single medkit fully resets green bite bar to 0%
     CHECK(eng.medkit_count() == 2);
@@ -403,10 +408,56 @@ void test_16_zombie_infection_chain_and_medkit(const fs::path& dir) {
     CHECK(succumbed_cmd);
     CHECK(eng.hero_infection_pct(zm::HeroId::Jason) >= 100.0f);
 
-    // 5) Noise attraction: gunshot 60m away pulls distant zombie into InvestigateNoise
+    // 5) Multi-bite NPC collapse (3..6 bites required, NOT 1 bite!) + greedy meat-eating swarm!
+    eng.reset(999ULL);
+    cmds.clear();
+    CHECK(eng.promote_to_zombie_now(8001ULL, {5.0f, 0.0f, 1.0f}, zm::ZombieTier::Shambler, cmds));
+    CHECK(eng.promote_to_zombie_now(8002ULL, {8.0f, 0.0f, 1.0f}, zm::ZombieTier::Fast, cmds));
+    cmds.clear();
+    // 1st bite does NOT collapse survivor!
+    CHECK(eng.register_zombie_bite_on_npc(8001ULL, 8100ULL, {6.0f, 0.0f, 1.0f}, false, cmds));
+    CHECK(!eng.is_turning(8100ULL));
+    // Keep biting until survivor hits their 3..6 bite collapse threshold
+    int bites = 1;
+    while (!eng.is_turning(8100ULL) && bites < 10) {
+        cmds.clear();
+        eng.register_zombie_bite_on_npc(8001ULL, 8100ULL, {6.0f, 0.0f, 1.0f}, false, cmds);
+        ++bites;
+    }
+    CHECK(bites >= 3 && bites <= 6);
+    CHECK(eng.is_turning(8100ULL));
+
+    // Greedy meat-eating test: zombie 8002 is 2m from downed corpse 8100, while player is 18m away -> FEASTS!
+    cmds.clear();
+    eng.tick(0.25, zm::HeroId::Jason, {26.0f, 0.0f, 1.0f}, 0.0f,
+             {{9999ULL, {26.0f, 0.0f, 1.0f}, true, true, zm::HeroId::Jason, false, false},
+              {8002ULL, {8.0f, 0.0f, 1.0f}, true, false, zm::HeroId::Jason, false, false},
+              {8100ULL, {6.0f, 0.0f, 1.0f}, true, false, zm::HeroId::Jason, false, false}}, cmds);
+    CHECK(eng.find_record(8002ULL)->ai_state == zm::ZombieAiState::Feasting);
+    // Now player walks closer (9.0f -> 1m from zombie 8002!) -> zombie abandons corpse and chases player!
+    cmds.clear();
+    eng.tick(0.25, zm::HeroId::Jason, {9.0f, 0.0f, 1.0f}, 0.0f,
+             {{9999ULL, {9.0f, 0.0f, 1.0f}, true, true, zm::HeroId::Jason, false, false},
+              {8002ULL, {8.0f, 0.0f, 1.0f}, true, false, zm::HeroId::Jason, false, false},
+              {8100ULL, {6.0f, 0.0f, 1.0f}, true, false, zm::HeroId::Jason, false, false}}, cmds);
+    CHECK(eng.find_record(8002ULL)->ai_state == zm::ZombieAiState::AttackBite ||
+          eng.find_record(8002ULL)->ai_state == zm::ZombieAiState::Chase);
+
+    // 6) 80/20 City Director ratio check (~80% zombies, ~20% armed survivors)
+    eng.reset(12345ULL);
+    int z_roles = 0, s_roles = 0;
+    for (uint64_t i = 1; i <= 40; ++i) {
+        cmds.clear();
+        auto r = eng.classify_city_ped(20000ULL + i, {static_cast<float>(i), 0.0f, 1.0f}, false, cmds);
+        if (r == zm::CityPedRole::Zombie) ++z_roles;
+        else if (r == zm::CityPedRole::Survivor) ++s_roles;
+    }
+    CHECK(z_roles >= 24 && s_roles >= 4);
+
+    // 7) Noise attraction: gunshot 60m away pulls distant Sprinter into InvestigateNoise
     eng.reset(888ULL);
     cmds.clear();
-    CHECK(eng.promote_to_zombie_now(7001ULL, {60.0f, 0.0f, 1.0f}, zm::ZombieTier::Runner, cmds));
+    CHECK(eng.promote_to_zombie_now(7001ULL, {60.0f, 0.0f, 1.0f}, zm::ZombieTier::Sprinter, cmds));
     eng.emit_noise({{0.0f, 0.0f, 1.0f}, 85.0f, 1.0f});
     cmds.clear();
     eng.tick(0.25, zm::HeroId::Jason, {0.0f, 0.0f, 1.0f}, 1.0f,
