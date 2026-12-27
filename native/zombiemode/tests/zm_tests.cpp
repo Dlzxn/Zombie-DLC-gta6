@@ -1,13 +1,17 @@
 #include "zm_game_adapter.hpp"
 #include "zm_menu_fsm.hpp"
 #include "zm_save_engine.hpp"
+#include "zm_zombie_engine.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <optional>
 #include <string>
+
+#define CHECK(expr) assert(expr)
 
 namespace fs = std::filesystem;
 
@@ -308,6 +312,129 @@ void test_12_15_profile_switch_guard_loss_late_response_and_reentry(const fs::pa
     std::cout << "[PASS] test_12_15_profile_switch_guard_loss_late_response_and_reentry\n";
 }
 
+void test_16_zombie_infection_chain_and_medkit(const fs::path& dir) {
+    zm::ZombieOutbreakEngine eng(1337ULL);
+    std::vector<zm::ZombieCommand> cmds;
+
+    // 1) Verify random NPC turn delay strictly lies in [5.0, 120.0] seconds and triggers fall + groan + bluing
+    for (uint64_t i = 1; i <= 12; ++i) {
+        cmds.clear();
+        const bool ok = eng.infect_npc(1000ULL + i, {10.0f * static_cast<float>(i), 0.0f, 1.0f}, cmds);
+        CHECK(ok);
+        const auto* rec = eng.find_record(1000ULL + i);
+        CHECK(rec != nullptr);
+        CHECK(rec->stage == zm::PedInfectionStage::BittenTurning);
+        CHECK(rec->turn_duration_sec >= 5.0 && rec->turn_duration_sec <= 120.0);
+        bool saw_fall = false, saw_groan = false, saw_blue = false;
+        for (const auto& c : cmds) {
+            if (c.kind == zm::ZombieCommandKind::TriggerCollapseRagdoll) saw_fall = true;
+            if (c.kind == zm::ZombieCommandKind::PlayPainGroan) saw_groan = true;
+            if (c.kind == zm::ZombieCommandKind::UpdateBluingVisual) saw_blue = true;
+        }
+        CHECK(saw_fall && saw_groan && saw_blue);
+    }
+
+    // 2) Step simulation 125 seconds with one turning NPC present -> bluing ramps 0..1 and NPC converts to active zombie
+    eng.reset(4242ULL);
+    cmds.clear();
+    CHECK(eng.infect_npc(5001ULL, {15.0f, 0.0f, 1.0f}, cmds));
+    const double target_dur = eng.find_record(5001ULL)->turn_duration_sec;
+    CHECK(target_dur >= 5.0 && target_dur <= 120.0);
+
+    bool saw_convert = false;
+    bool saw_groans_during_turn = false;
+    bool saw_higher_bluing = false;
+    std::vector<zm::PedSample> peds{
+        {9001ULL, {0.0f, 0.0f, 1.0f}, true, true, zm::HeroId::Jason, false, false},
+        {5001ULL, {15.0f, 0.0f, 1.0f}, true, false, zm::HeroId::Jason, false, false},
+    };
+    for (int step = 0; step < 300; ++step) {
+        cmds.clear();
+        eng.tick(0.5, zm::HeroId::Jason, {0.0f, 0.0f, 1.0f}, 0.0f, peds, cmds);
+        for (const auto& c : cmds) {
+            if (c.kind == zm::ZombieCommandKind::PlayPainGroan) saw_groans_during_turn = true;
+            if (c.kind == zm::ZombieCommandKind::UpdateBluingVisual && c.int_param >= 3) saw_higher_bluing = true;
+            if (c.kind == zm::ZombieCommandKind::ConvertToZombie && c.entity_id == 5001ULL) saw_convert = true;
+        }
+        if (saw_convert) break;
+    }
+    CHECK(saw_groans_during_turn);
+    CHECK(saw_higher_bluing);
+    CHECK(saw_convert);
+    CHECK(eng.is_zombie(5001ULL));
+
+    // 3) Zombie tier scaling (Walker < Runner < Brute bite severity) + 1 medkit COMPLETELY zeroes green bar
+    eng.reset(777ULL);
+    cmds.clear();
+    CHECK(eng.promote_to_zombie_now(6001ULL, {1.0f, 0.0f, 1.0f}, zm::ZombieTier::Walker, cmds));
+    CHECK(eng.promote_to_zombie_now(6002ULL, {1.0f, 0.0f, 1.0f}, zm::ZombieTier::Brute, cmds));
+    cmds.clear();
+    CHECK(eng.register_zombie_bite_on_hero(6001ULL, zm::HeroId::Jason, cmds));
+    CHECK(eng.hero_infection_pct(zm::HeroId::Jason) == 18.0f);
+    // Advance past bite grace window (1.4s) using normal 0.5s ticks (engine clamps single dt to 0.5s)
+    for (int t = 0; t < 4; ++t) {
+        eng.tick(0.5, zm::HeroId::Jason, {0.0f, 0.0f, 1.0f}, 0.0f,
+                 {{6001ULL, {10.0f, 0.0f, 1.0f}, true, false, zm::HeroId::Jason, false, false},
+                  {6002ULL, {10.0f, 0.0f, 1.0f}, true, false, zm::HeroId::Jason, false, false}}, cmds);
+    }
+    cmds.clear();
+    CHECK(eng.register_zombie_bite_on_hero(6002ULL, zm::HeroId::Jason, cmds));
+    CHECK(eng.hero_infection_pct(zm::HeroId::Jason) == 60.0f); // 18 + 42
+
+    // Single medkit fully resets green bite bar to 0%
+    CHECK(eng.medkit_count() == 2);
+    CHECK(eng.use_medkit(zm::HeroId::Jason, false));
+    CHECK(eng.hero_infection_pct(zm::HeroId::Jason) == 0.0f);
+    CHECK(eng.medkit_count() == 1);
+
+    // 4) Reaching 100% green bite meter triggers HeroSuccumbedToInfection
+    bool succumbed_cmd = false;
+    for (int i = 0; i < 4; ++i) {
+        for (int t = 0; t < 4; ++t) {
+            eng.tick(0.5, zm::HeroId::Jason, {0.0f, 0.0f, 1.0f}, 0.0f,
+                     {{6002ULL, {20.0f, 0.0f, 1.0f}, true, false, zm::HeroId::Jason, false, false}}, cmds);
+        }
+        cmds.clear();
+        eng.register_zombie_bite_on_hero(6002ULL, zm::HeroId::Jason, cmds);
+        for (const auto& c : cmds) {
+            if (c.kind == zm::ZombieCommandKind::HeroSuccumbedToInfection) succumbed_cmd = true;
+        }
+    }
+    CHECK(succumbed_cmd);
+    CHECK(eng.hero_infection_pct(zm::HeroId::Jason) >= 100.0f);
+
+    // 5) Noise attraction: gunshot 60m away pulls distant zombie into InvestigateNoise
+    eng.reset(888ULL);
+    cmds.clear();
+    CHECK(eng.promote_to_zombie_now(7001ULL, {60.0f, 0.0f, 1.0f}, zm::ZombieTier::Runner, cmds));
+    eng.emit_noise({{0.0f, 0.0f, 1.0f}, 85.0f, 1.0f});
+    cmds.clear();
+    eng.tick(0.25, zm::HeroId::Jason, {0.0f, 0.0f, 1.0f}, 1.0f,
+             {{7001ULL, {60.0f, 0.0f, 1.0f}, true, false, zm::HeroId::Jason, false, false}}, cmds);
+    CHECK(eng.find_record(7001ULL)->ai_state == zm::ZombieAiState::InvestigateNoise);
+    bool saw_move = false;
+    for (const auto& c : cmds) {
+        if (c.kind == zm::ZombieCommandKind::OrderMoveToCoord && c.entity_id == 7001ULL) saw_move = true;
+    }
+    CHECK(saw_move);
+
+    // 6) SaveEngine persistence of hero infection_pct & medkits
+    zm::SaveEngine saves(dir);
+    zm::WorldSaveData wd{};
+    wd.world_id = "zm-zombie-test";
+    wd.jason.infection_pct = 46.5f;
+    wd.lucia.infection_pct = 18.0f;
+    wd.medkits = 3;
+    CHECK(saves.save_slot("prof_z", 1, wd) == zm::SaveError::Ok);
+    auto lr = saves.load_slot("prof_z", 1);
+    CHECK(lr.status == zm::SaveError::Ok && lr.data.has_value());
+    CHECK(std::fabs(lr.data->jason.infection_pct - 46.5f) < 0.01f);
+    CHECK(std::fabs(lr.data->lucia.infection_pct - 18.0f) < 0.01f);
+    CHECK(lr.data->medkits == 3);
+
+    std::cout << "[PASS] Test 16: ZombieOutbreakEngine 5..120s chain, bluing, 3 tiers, green bar, medkit reset, noise & save\n";
+}
+
 } // namespace
 
 int main() {
@@ -321,8 +448,9 @@ int main() {
     test_09_manual_load_and_death_in_older_world(tmp / "t09");
     test_10_11_double_input_and_failed_overwrite_preserves_old(tmp / "t10_11");
     test_12_15_profile_switch_guard_loss_late_response_and_reentry(tmp / "t12_15");
+    test_16_zombie_infection_chain_and_medkit(tmp / "t16");
 
     fs::remove_all(tmp, ec);
-    std::cout << "ALL C++ ADR-001 / SAVEENGINE / FSM TESTS PASSED\n";
+    std::cout << "ALL C++ ADR-001 / SAVEENGINE / FSM / ZOMBIE ENGINE TESTS PASSED\n";
     return 0;
 }

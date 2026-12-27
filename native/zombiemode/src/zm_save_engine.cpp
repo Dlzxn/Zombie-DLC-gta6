@@ -1,5 +1,8 @@
 #include "zm_save_engine.hpp"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -160,6 +163,7 @@ std::string SaveEngine::serialize_record(const WorldSaveData& data) {
     body << "jason_z=" << data.jason.z << "\n";
     body << "jason_heading=" << data.jason.heading << "\n";
     body << "jason_in_interior=" << (data.jason.in_interior ? "1" : "0") << "\n";
+    body << "jason_infection_pct=" << data.jason.infection_pct << "\n";
 
     body << "lucia_health=" << data.lucia.health << "\n";
     body << "lucia_x=" << data.lucia.x << "\n";
@@ -167,6 +171,8 @@ std::string SaveEngine::serialize_record(const WorldSaveData& data) {
     body << "lucia_z=" << data.lucia.z << "\n";
     body << "lucia_heading=" << data.lucia.heading << "\n";
     body << "lucia_in_interior=" << (data.lucia.in_interior ? "1" : "0") << "\n";
+    body << "lucia_infection_pct=" << data.lucia.infection_pct << "\n";
+    body << "medkits=" << data.medkits << "\n";
 
     const std::string payload = body.str();
     const uint32_t crc = compute_crc32(payload);
@@ -248,6 +254,8 @@ SaveError SaveEngine::deserialize_record(const std::string& raw, WorldSaveData& 
                 parsed.jason.heading = std::stof(v);
             } else if (k == "jason_in_interior") {
                 parsed.jason.in_interior = (v == "1");
+            } else if (k == "jason_infection_pct") {
+                parsed.jason.infection_pct = std::clamp(std::stof(v), 0.0f, 100.0f);
             } else if (k == "lucia_health") {
                 parsed.lucia.health = std::stof(v);
             } else if (k == "lucia_x") {
@@ -260,6 +268,10 @@ SaveError SaveEngine::deserialize_record(const std::string& raw, WorldSaveData& 
                 parsed.lucia.heading = std::stof(v);
             } else if (k == "lucia_in_interior") {
                 parsed.lucia.in_interior = (v == "1");
+            } else if (k == "lucia_infection_pct") {
+                parsed.lucia.infection_pct = std::clamp(std::stof(v), 0.0f, 100.0f);
+            } else if (k == "medkits") {
+                parsed.medkits = std::max(0, std::stoi(v));
             }
         }
     } catch (...) {

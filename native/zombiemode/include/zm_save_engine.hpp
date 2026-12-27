@@ -24,6 +24,7 @@ struct CharacterSnapshot {
     double z = 0.0;
     float heading = 0.0f;
     bool in_interior = true;
+    float infection_pct = 0.0f; // Hero green bite meter (0..100)
 };
 
 struct WorldSaveData {
@@ -36,6 +37,7 @@ struct WorldSaveData {
     CharacterSnapshot lucia;
     std::string district = "Key Lento";
     bool saved_from_vehicle = false;
+    int32_t medkits = 2; // Starter survival medkits (1 medkit fully zeroes bite meter)
 };
 
 enum class SaveError {

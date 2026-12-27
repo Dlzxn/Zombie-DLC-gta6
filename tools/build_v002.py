@@ -84,7 +84,9 @@ def main() -> int:
     src_asi = [
         NATIVE_DIR / "src" / "zm_save_engine.cpp",
         NATIVE_DIR / "src" / "zm_menu_fsm.cpp",
+        NATIVE_DIR / "src" / "zm_zombie_engine.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_vise_adapter.cpp",
+        NATIVE_DIR / "vise_adapter" / "zm_zombie_runtime.cpp",
         NATIVE_DIR / "vise_adapter" / "vise_plugin_main.cpp",
     ]
     asi_out = OUT_DIR / "ZombieMode.asi"
@@ -119,6 +121,7 @@ def main() -> int:
     src_tests = [
         NATIVE_DIR / "src" / "zm_save_engine.cpp",
         NATIVE_DIR / "src" / "zm_menu_fsm.cpp",
+        NATIVE_DIR / "src" / "zm_zombie_engine.cpp",
         NATIVE_DIR / "tests" / "zm_tests.cpp",
     ]
     tests_out = OUT_DIR / "zm_tests.exe"

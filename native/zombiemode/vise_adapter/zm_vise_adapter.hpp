@@ -3,6 +3,7 @@
 #include "vise_abi_v1.h"
 #include "zm_game_adapter.hpp"
 #include "zm_menu_fsm.hpp"
+#include "zm_zombie_engine.hpp"
 
 #include <atomic>
 #include <filesystem>
@@ -10,6 +11,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace zm {
@@ -36,6 +39,12 @@ struct HudRenderSnapshot {
     uint64_t blocked_plm_saves = 0;
     uint64_t blocked_script_saves = 0;
     std::string live_telemetry;
+
+    // Live v0.1.0 Zombie Survival HUD snapshot
+    ZombieWorldStats zombie_stats{};
+    float bite_flash_alpha = 0.0f;
+    std::string zombie_alert_text;
+    float zombie_alert_alpha = 0.0f;
 };
 
 class ViseGameAdapter final : public IGameAdapter {
@@ -154,11 +163,25 @@ private:
     bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, OpenEntry, ToggleDiagnostic, Up, Down, Accept, Back, CleanExitGame };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, Up, Down, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak };
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
     uint16_t prev_pad_buttons_ = 0;
     int prev_stick_y_ = 0;
+
+    // v0.1.0 Zombie Outbreak runtime state (ADR-001 core engine + 1.0.2.1 entity bridge)
+    ZombieOutbreakEngine zombie_engine_{};
+    std::unordered_map<uint64_t, EntityGuid> zombie_guid_map_;
+    std::unordered_map<uint64_t, uint64_t> last_task_order_ms_;
+    std::unordered_set<uint32_t> hostile_rel_groups_;
+    uint32_t zombie_rel_group_hash_ = 0;
+    bool zombie_rel_group_ready_ = false;
+    double zombie_scan_accum_sec_ = 0.0;
+    double in_world_elapsed_sec_ = 0.0;
+    bool ambient_outbreak_seeded_ = false;
+    float bite_flash_alpha_ = 0.0f;
+    std::string zombie_alert_text_;
+    float zombie_alert_timer_sec_ = 0.0f;
 
     std::mutex hud_mu_;
     HudRenderSnapshot hud_snap_;
@@ -210,6 +233,21 @@ private:
     void advance_world_load(double dt_seconds);
     void monitor_in_world_events();
     void publish_hud_snapshot();
+
+    // v0.1.0 Zombie Outbreak runtime bridge (implemented in zm_zombie_runtime.cpp)
+    void reset_zombie_runtime_for_world(const std::optional<WorldSaveData>& snap);
+    void ensure_zombie_relationship_group(uint32_t live_rel_hash);
+    void show_zombie_subtitle(const std::string& utf8_text, int32_t duration_ms = 3800);
+    void tick_zombie_outbreak(double dt_seconds);
+    void execute_zombie_commands(const std::vector<ZombieCommand>& cmds, const EntityGuid& active_ped, HeroId active_hero);
+    void handle_use_medkit_input();
+    void handle_test_outbreak_input();
+    void configure_ped_as_zombie(EntityGuid ped, ZombieTier tier);
+    void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);
+    void trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms);
+    void play_ped_pain_groan(EntityGuid ped, int32_t pain_id);
+    void order_zombie_combat(EntityGuid zombie_ped, EntityGuid target_ped);
+    void order_zombie_move_to(EntityGuid zombie_ped, const Vec3f& coord, float move_blend_ratio);
 };
 
 } // namespace zm

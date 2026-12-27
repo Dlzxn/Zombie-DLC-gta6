@@ -312,11 +312,59 @@ inline constexpr uint64_t STOP_SCRIPTED_CONVERSATION         = 0xACBAA1452862110
 inline constexpr uint64_t SET_PLAYER_MOBILE_PHONE_MODE       = 0xFB2F78A04FC0C8EEULL; // (i32) -> void
 inline constexpr uint64_t IS_CUTSCENE_PLAYING                = 0x5729033625EDA6F2ULL; // () -> b
 
-// VISE built-in story/save natives (docs/story-flow.md)
+// VISE built-in story/save/pool/subtitle natives (VISE v1.1.0 sdk/include/vise_builtins.hpp)
 inline constexpr uint64_t VISE_IS_MISSION_ACTIVE             = 0x5649534553544F02ULL;
 inline constexpr uint64_t VISE_STORY_SAVE_WRITES             = 0x5649534553544F04ULL;
 inline constexpr uint64_t VISE_FLOW_IS_RUNNING               = 0x5649534553544F05ULL;
 inline constexpr uint64_t VISE_FLOW_ACTIVE_COUNT             = 0x5649534553544F06ULL;
+inline constexpr uint64_t VISE_SHOW_SUBTITLE                 = 0x5649534553554231ULL; // (const char*, i32 ms) -> u32
+inline constexpr uint64_t VISE_CLEAR_SUBTITLE                = 0x5649534553554230ULL; // (u32 handle) -> b
+inline constexpr uint64_t VISE_POOL_SNAPSHOT                 = 0x56495345504C534EULL; // (i32 kind: 0=ped) -> i32 count
+inline constexpr uint64_t VISE_POOL_SNAPSHOT_AT              = 0x56495345504C5341ULL; // (i32 kind, i32 idx) -> Entity(2)
+
+// Binary-verified GTA VI 1.0.2.1 Zombie / Ped / Combat / Ragdoll / Audio / Damage natives
+inline constexpr uint64_t AUDIO_PLAY_PAIN                    = 0xFC75A31343651E99ULL; // (Ped(2), i32 painId, f32 p2, b p3) -> void
+inline constexpr uint64_t AUDIO_STOP_PED_SPEAKING            = 0xAADF1C2C629B28BFULL; // (Ped(2), b mute) -> void
+inline constexpr uint64_t AUDIO_SET_PED_IS_DRUNK             = 0xFB20B8A5825E7177ULL; // (Ped(2), b drunk) -> void
+inline constexpr uint64_t ENTITY_CLEAR_LAST_DAMAGE_ENTITY    = 0xB23102F044E65382ULL; // (Ent(2)) -> void
+inline constexpr uint64_t ENTITY_GET_LAST_DAMAGE_ENTITY      = 0x8F9A393434BD93EFULL; // (Ent(2)) -> Ent(2)
+inline constexpr uint64_t ENTITY_HAS_BEEN_DAMAGED_BY_ENTITY  = 0xEEBC537984918413ULL; // (Ent(2), Ent(2), b, b) -> b
+inline constexpr uint64_t ENTITY_GET_ENTITY_SPEED            = 0x5ACC207E04945AEFULL; // (Ent(2)) -> f32
+inline constexpr uint64_t ENTITY_SET_LIQUID_TINT_INDEX       = 0x65813967860DE210ULL; // (Ent(2), i32 idx) -> void
+inline constexpr uint64_t PED_SET_PED_MAX_HEALTH             = 0xB0CBE62C0A09C873ULL; // (Ped(2), i32 maxHp) -> void
+inline constexpr uint64_t PED_SET_PED_MOVE_RATE_OVERRIDE     = 0x5AF5C62EF7A407F0ULL; // (Ped(2), f32 rate) -> void
+inline constexpr uint64_t PED_REQUEST_RAGDOLL_FOR_PED        = 0x54B629567F80CD9AULL; // (Ped(2), const RagdollParams*) -> b
+inline constexpr uint64_t PED_SET_PED_CAN_RAGDOLL            = 0xA95AB1D54ED7C88FULL; // (Ped(2), b toggle) -> void
+inline constexpr uint64_t PED_SET_RAGDOLL_BLOCKING_FLAGS     = 0x988D727BD996A138ULL; // (Ped(2), u32 mask) -> void
+inline constexpr uint64_t PED_CLEAR_RAGDOLL_BLOCKING_FLAGS   = 0x302FF5B42792EFE0ULL; // (Ped(2), u32 mask) -> void
+inline constexpr uint64_t PED_IS_PED_SHOOTING                = 0x32F80E5ECB9E97D7ULL; // (Ped(2)) -> b
+inline constexpr uint64_t PED_IS_PED_HUMAN                   = 0x566D8862467FF9E2ULL; // (Ped(2)) -> b
+inline constexpr uint64_t PED_IS_PED_A_PLAYER                = 0x73934974EDACB3CBULL; // (Ped(2)) -> b
+inline constexpr uint64_t PED_SET_PED_CONFIG_FLAG            = 0x40BE3B9CE6EC01B3ULL; // (Ped(2), i32 flagId, b val) -> void
+inline constexpr uint64_t PED_SET_PED_COMBAT_ATTRIBUTES      = 0xF86A1FE660886B8CULL; // (Ped(2), i32 attr, b val) -> void
+inline constexpr uint64_t PED_SET_PED_COMBAT_ABILITY         = 0xC94D0257389DD3F2ULL; // (Ped(2), i32 ability) -> void
+inline constexpr uint64_t PED_SET_PED_COMBAT_MOVEMENT        = 0x65042FA8B2635EFFULL; // (Ped(2), i32 movement) -> void
+inline constexpr uint64_t PED_SET_PED_COMBAT_RANGE           = 0x4DC1B684C39F98B8ULL; // (Ped(2), i32 range) -> void
+inline constexpr uint64_t PED_SET_PED_KEEP_TASK              = 0xF043FD1068E2C789ULL; // (Ped(2), b toggle) -> void
+inline constexpr uint64_t PED_SET_PED_FLEE_ATTRIBUTES        = 0x837128368F5D2EECULL; // (Ped(2), i32 flags, b toggle) -> void
+inline constexpr uint64_t PED_ADD_RELATIONSHIP_GROUP         = 0xD6A6DBC9C781CF9AULL; // (u32 hash, u32* outHash) -> b
+inline constexpr uint64_t PED_SET_RELATIONSHIP_BETWEEN       = 0xC8A5C85240DA1476ULL; // (i32 rel 0..5, u32 g1, u32 g2) -> void
+inline constexpr uint64_t PED_SET_PED_RELATIONSHIP_GROUP     = 0x7D62226D37F58B53ULL; // (Ped(2), u32 groupHash) -> void
+inline constexpr uint64_t PED_GET_PED_RELATIONSHIP_GROUP     = 0x9D26A0FB82422FB7ULL; // (Ped(2)) -> u32
+inline constexpr uint64_t TASK_TASK_COMBAT_PED               = 0xF8453B7B0E991B7BULL; // (Ped(2), Target(2), i32, i32, i32, i32) -> void
+inline constexpr uint64_t TASK_TASK_GO_STRAIGHT_TO_COORD     = 0xB0E190742894A84BULL; // (Ped(2), GoStraightToCoordParams[10]) -> void
+inline constexpr uint64_t TASK_SET_BLOCK_NON_TEMP_EVENTS     = 0x677CE2966F2DEA9EULL; // (Ped(2), b toggle) -> void
+inline constexpr uint64_t TASK_IS_PED_SPRINTING              = 0xD3F03E97A81BA832ULL; // (Ped(2)) -> b
+inline constexpr uint64_t TASK_IS_PED_RUNNING                = 0xE890D75D3AD79003ULL; // (Ped(2)) -> b
+inline constexpr uint64_t WEAPON_REMOVE_ALL_OF_CATEGORY      = 0xB6BD7F776A5B4AECULL; // (Ped(2), i32 carryClass 1..3) -> void
+inline constexpr uint64_t PLAYER_SET_HEALTH_RECHARGE_MULT    = 0x14308F2177663DBBULL; // (i32 playerIdx, f32 mult) -> void
+
+// Verified 1.0.2.1 ragdoll type hashes & relationship constants
+inline constexpr uint32_t RAGDOLL_TYPE_RELAX                 = 0x4349E22Bu;
+inline constexpr uint32_t RAGDOLL_TYPE_SCRIPT                = 0xE7A8CDF1u;
+inline constexpr uint32_t REL_GROUP_ZOMBIE_HASH              = 0x5A4D4249u; // "ZMBI" custom script rel group
+inline constexpr int32_t  ACQUAINTANCE_RESPECT               = 1;
+inline constexpr int32_t  ACQUAINTANCE_HATE                  = 5;
 
 // Verified GTA VI 1.0.2.1 SCRIPT thread management natives (vise_game.hpp)
 inline constexpr uint64_t GET_ID_OF_THIS_THREAD              = 0x9410969FAAADA3CBULL; // () -> i32

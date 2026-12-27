@@ -2369,6 +2369,7 @@ bool ViseGameAdapter::begin_world_load(const LoadRequest& req, std::string* err_
     curtain_fading_out_ = false;
     overlay_open_ = false;
     pending_clean_exit_confirm_ = false;
+    reset_zombie_runtime_for_world(req.restore_snapshot);
     write_adapter_log(
         "begin_world_load req=" + std::to_string(req.request_id) +
         " profile=" + req.profile_id +
@@ -2524,6 +2525,9 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
 
     snap.district = classify_district_1021(ax, ay);
     snap.saved_from_vehicle = native_is_ped_in_any_vehicle(active_ped);
+    snap.jason.infection_pct = zombie_engine_.hero_infection_pct(HeroId::Jason);
+    snap.lucia.infection_pct = zombie_engine_.hero_infection_pct(HeroId::Lucia);
+    snap.medkits = zombie_engine_.medkit_count();
     return snap;
 }
 
@@ -2537,6 +2541,12 @@ ExitResult ViseGameAdapter::exit_zombie_world() {
         mw.arg_count = 1;
         mw.args[0] = 6; // restore default max wanted level
         invoke_native_checked(vise_natives_1021::SET_MAX_WANTED_LEVEL, mw);
+
+        vise_native_ctx_v1 hrm{};
+        hrm.arg_count = 2;
+        hrm.args[0] = 0;
+        hrm.args[1] = f32_to_cell(1.0f); // restore default health recharge multiplier
+        invoke_native_checked(vise_natives_1021::PLAYER_SET_HEALTH_RECHARGE_MULT, hrm);
     }
 
     if (pause_page_owned_ && host_ && host_->set_pause_page_active && pause_handle_.id != 0) {
@@ -2574,10 +2584,16 @@ void ViseGameAdapter::poll_xinput_gamepad() {
     const bool lb_rb_combo = ((cur & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) ==
                               (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) &&
                              ((pressed & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) != 0);
+    // LB + X uses a medkit in-world (placeholder until full bag UI)
+    const bool lb_x_combo = ((cur & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0) && ((pressed & XINPUT_GAMEPAD_X) != 0);
 
     std::lock_guard<std::mutex> lk(input_mu_);
     if (lb_rb_combo && !overlay_open_) {
         pending_inputs_.push_back(UiInput::OpenEntry);
+        return;
+    }
+    if (lb_x_combo && !overlay_open_) {
+        pending_inputs_.push_back(UiInput::UseMedkit);
         return;
     }
     if (!overlay_open_) return;
@@ -2601,6 +2617,18 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
     // Z opens the visible "Зомби-режим" entry directly when menu overlay is closed
     if (!overlay_open_ && vk_code == 'Z') {
         pending_inputs_.push_back(UiInput::OpenEntry);
+        return;
+    }
+
+    // H uses 1 medkit in-world (completely zeroes green bite meter + heals HP)
+    if (!overlay_open_ && vk_code == 'H') {
+        pending_inputs_.push_back(UiInput::UseMedkit);
+        return;
+    }
+
+    // F9 triggers an on-demand nearby outbreak wave for live playtesting
+    if (!overlay_open_ && vk_code == VK_F9) {
+        pending_inputs_.push_back(UiInput::TriggerTestOutbreak);
         return;
     }
 
@@ -2685,6 +2713,14 @@ void ViseGameAdapter::process_ui_inputs() {
     for (UiInput ev : batch) {
         if (ev == UiInput::ToggleDiagnostic) {
             diagnostic_open_ = !diagnostic_open_;
+            continue;
+        }
+        if (ev == UiInput::UseMedkit) {
+            handle_use_medkit_input();
+            continue;
+        }
+        if (ev == UiInput::TriggerTestOutbreak) {
+            handle_test_outbreak_input();
             continue;
         }
         if (ev == UiInput::OpenEntry) {
@@ -3220,6 +3256,7 @@ void ViseGameAdapter::on_tick(double dt_seconds) {
     process_ui_inputs();
     advance_world_load(dt_seconds);
     monitor_in_world_events();
+    tick_zombie_outbreak(dt_seconds);
 
     // Smooth 1.2s cubic ease-out fade-in transition once world is fully loaded
     if (curtain_fading_out_ && curtain_alpha_ > 0.0f) {
@@ -3287,15 +3324,27 @@ void ViseGameAdapter::publish_hud_snapshot() {
     const float lin = std::clamp(curtain_alpha_, 0.0f, 1.0f);
     s.curtain_alpha = lin * lin * (3.0f - 2.0f * lin);
 
+    const HeroId cur_hero = (natives_capable_ &&
+                             native_get_player_character_hash() == vise_natives_1021::PERSCHAR_PLAYER_LUCIA)
+                                ? HeroId::Lucia
+                                : HeroId::Jason;
+    s.zombie_stats = zombie_engine_.stats(cur_hero);
+    s.bite_flash_alpha = bite_flash_alpha_;
+    s.zombie_alert_text = zombie_alert_text_;
+    s.zombie_alert_alpha = std::clamp(zombie_alert_timer_sec_, 0.0f, 1.0f);
+
     if (diagnostic_open_ && natives_capable_) {
         const EntityGuid ped = native_player_ped();
         float x = 0, y = 0, z = 0;
         if (native_get_entity_coords(ped, x, y, z)) {
-            char buf[160]{};
+            char buf[220]{};
             const uint32_t ch = native_get_player_character_hash();
             const char* who = (ch == vise_natives_1021::PERSCHAR_PLAYER_LUCIA) ? "Lucia" : "Jason";
-            std::snprintf(buf, sizeof(buf), "%s | HP:%d | (%.1f, %.1f, %.1f) | %s",
-                          who, native_get_entity_health(ped), x, y, z, classify_district_1021(x, y).c_str());
+            std::snprintf(buf, sizeof(buf), "%s | HP:%d | Z:%d Turn:%d Inf:%.0f%% Med:%d | %s",
+                          who, native_get_entity_health(ped),
+                          s.zombie_stats.active_zombies, s.zombie_stats.turning_npcs,
+                          s.zombie_stats.active_hero_bite_pct, s.zombie_stats.medkits,
+                          classify_district_1021(x, y).c_str());
             s.live_telemetry = buf;
         }
     }
@@ -3364,6 +3413,88 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
         draw_str(bx + 16.0f * sc, by + 12.0f * sc, "ЗОМБИ-РЕЖИМ", 24.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.98f, 0.98f, 1.0f, 1.0f);
         draw_str(bx + 16.0f * sc, by + 44.0f * sc, "Нажмите [Z] или [LB+RB] (также в меню паузы)", 16.0f * sc,
                  VISE_TEXT_WEIGHT_REGULAR, 0.80f, 0.82f, 0.88f, 0.95f);
+    }
+
+    // 1b. Live v0.1.0 Zombie Survival HUD (green bite meter + medkit/noise pill + bite flash)
+    if (snap.state == MenuState::InWorld && !snap.overlay_visible && snap.curtain_alpha <= 0.10f) {
+        // Brief bite screen-edge warning vignette when bitten
+        if (snap.bite_flash_alpha > 0.01f) {
+            const float a = snap.bite_flash_alpha * 0.28f;
+            const float t = 18.0f * sc;
+            draw->draw_rect(draw->ctx, 0.0f, 0.0f, vw, t, 0.18f, 0.85f, 0.30f, a, 0.0f);
+            draw->draw_rect(draw->ctx, 0.0f, vh - t, vw, t, 0.18f, 0.85f, 0.30f, a, 0.0f);
+            draw->draw_rect(draw->ctx, 0.0f, 0.0f, t, vh, 0.18f, 0.85f, 0.30f, a, 0.0f);
+            draw->draw_rect(draw->ctx, vw - t, 0.0f, t, vh, 0.18f, 0.85f, 0.30f, a, 0.0f);
+        }
+
+        // Green Bite Meter (appears whenever hero is infected > 0%)
+        const float inf_pct = std::clamp(snap.zombie_stats.active_hero_bite_pct, 0.0f, 100.0f);
+        if (inf_pct > 0.01f) {
+            const float bx = 32.0f * sc;
+            const float bw = 310.0f * sc;
+            const float bh = 66.0f * sc;
+            const float by = vh - 295.0f * sc;
+            draw->draw_rect(draw->ctx, bx, by, bw, bh, 0.06f, 0.09f, 0.07f, 0.88f, 6.0f * sc);
+            if (draw->draw_rect_outline) {
+                const bool critical = (inf_pct >= 70.0f);
+                draw->draw_rect_outline(draw->ctx, bx, by, bw, bh,
+                                        critical ? 0.95f : 0.22f, critical ? 0.32f : 0.86f,
+                                        critical ? 0.20f : 0.34f, 0.95f, 6.0f * sc, 1.8f * sc);
+            }
+            char lbl[64]{};
+            std::snprintf(lbl, sizeof(lbl), "ЗАРАЖЕНИЕ (УКУСЫ): %.0f%%", inf_pct);
+            draw_str(bx + 14.0f * sc, by + 10.0f * sc, lbl, 16.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                     0.42f, 0.96f, 0.48f, 1.0f);
+
+            const float bar_x = bx + 14.0f * sc;
+            const float bar_y = by + 35.0f * sc;
+            const float bar_w = bw - 28.0f * sc;
+            const float bar_h = 10.0f * sc;
+            draw->draw_rect(draw->ctx, bar_x, bar_y, bar_w, bar_h, 0.15f, 0.22f, 0.17f, 0.90f, 3.0f * sc);
+            draw->draw_rect(draw->ctx, bar_x, bar_y, bar_w * (inf_pct / 100.0f), bar_h,
+                            0.18f, 0.88f, 0.32f, 0.98f, 3.0f * sc);
+            draw_str(bx + 14.0f * sc, by + 48.0f * sc,
+                     "[H] Аптечка — полностью обнуляет шкалу (" + std::to_string(snap.zombie_stats.medkits) + ")",
+                     12.5f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.82f, 0.90f, 0.84f, 0.92f);
+        }
+
+        // Compact survival status pill (bottom-right)
+        {
+            const float pw = 290.0f * sc;
+            const float ph = 54.0f * sc;
+            const float px = vw - pw - 28.0f * sc;
+            const float py = vh - ph - 28.0f * sc;
+            draw->draw_rect(draw->ctx, px, py, pw, ph, 0.08f, 0.09f, 0.12f, 0.82f, 6.0f * sc);
+            char stbuf[96]{};
+            std::snprintf(stbuf, sizeof(stbuf), "Аптечки: %d [H]  •  Зомби: %d",
+                          snap.zombie_stats.medkits, snap.zombie_stats.active_zombies);
+            draw_str(px + 12.0f * sc, py + 9.0f * sc, stbuf, 15.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
+                     0.92f, 0.94f, 0.97f, 0.96f);
+
+            // Subtle noise bar + test hotkey hint
+            const float nx = px + 12.0f * sc;
+            const float ny = py + 34.0f * sc;
+            const float nw = 96.0f * sc;
+            const float nh = 6.0f * sc;
+            draw->draw_rect(draw->ctx, nx, ny, nw, nh, 1.0f, 1.0f, 1.0f, 0.16f, 2.0f * sc);
+            const float nl = std::clamp(snap.zombie_stats.player_noise_level, 0.05f, 1.0f);
+            draw->draw_rect(draw->ctx, nx, ny, nw * nl, nh,
+                            nl > 0.7f ? 0.95f : 0.85f, nl > 0.7f ? 0.35f : 0.78f, 0.30f, 0.92f, 2.0f * sc);
+            draw_str(nx + nw + 10.0f * sc, py + 29.0f * sc, "Шум • [F9] Вспышка",
+                     13.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.72f, 0.80f, 0.88f);
+        }
+
+        // Top-center subtle alert banner (mirrors VISE subtitle for guaranteed visibility)
+        if (snap.zombie_alert_alpha > 0.02f && !snap.zombie_alert_text.empty()) {
+            const float a = snap.zombie_alert_alpha;
+            const float aw = 560.0f * sc;
+            const float ah = 40.0f * sc;
+            const float ax = (vw - aw) * 0.5f;
+            const float ay = 34.0f * sc;
+            draw->draw_rect(draw->ctx, ax, ay, aw, ah, 0.06f, 0.08f, 0.10f, 0.84f * a, 6.0f * sc);
+            draw_str(vw * 0.5f, ay + 10.0f * sc, snap.zombie_alert_text, 16.5f * sc,
+                     VISE_TEXT_WEIGHT_SEMIBOLD, 0.95f, 0.97f, 0.98f, a, VISE_TEXT_ALIGN_CENTER);
+        }
     }
 
     // 2. Compact diagnostic panel toggled ONLY by F8
