@@ -88,12 +88,12 @@ def main() -> int:
         NATIVE_DIR / "vise_adapter" / "vise_plugin_main.cpp",
     ]
     asi_out = OUT_DIR / "ZombieMode.asi"
-    print("1) Compiling ZombieMode.asi (VISE ABI 1.6+ plugin, x64, static CRT /MT)...")
+    print("1) Compiling ZombieMode.asi (VISE ABI 1.6+ plugin, x64, static CRT /MT, UTF-8)...")
     cl_asi = (
-        f'cl.exe /nologo /std:c++17 /O2 /MT /EHsc /W4 /LD '
+        f'cl.exe /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W4 /LD '
         f'/I"{inc}" /I"{vise_inc}" '
         + " ".join(f'"{s}"' for s in src_asi)
-        + f' /Fo"{obj_dir}\\\\" /Fe"{asi_out}" /link xinput.lib'
+        + f' /Fo"{obj_dir}\\\\" /Fe"{asi_out}" /link xinput.lib user32.lib'
     )
     run_with_vcvars(vcvars, cl_asi, REPO_ROOT)
 
@@ -106,7 +106,7 @@ def main() -> int:
     tests_out = OUT_DIR / "zm_tests.exe"
     print("2) Compiling and running C++ ADR-001 core unit tests (zm_tests.exe)...")
     cl_tests = (
-        f'cl.exe /nologo /std:c++17 /O2 /MT /EHsc /W4 '
+        f'cl.exe /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W4 '
         f'/I"{inc}" '
         + " ".join(f'"{s}"' for s in src_tests)
         + f' /Fo"{obj_dir}\\\\" /Fe"{tests_out}"'

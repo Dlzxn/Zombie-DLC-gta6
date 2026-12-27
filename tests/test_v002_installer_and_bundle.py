@@ -58,6 +58,7 @@ class V002Adr001Tests(unittest.TestCase):
             "native/zombiemode/vise_adapter/zm_vise_adapter.cpp",
             "native/zombiemode/vise_adapter/vise_plugin_main.cpp",
             "installer/ZombieMode.iss",
+            "installer/vise_helper.ps1",
             "tools/build_v002.py",
         ):
             self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing file: {rel}")
@@ -143,22 +144,87 @@ class V002Adr001Tests(unittest.TestCase):
                 self.assertNotEqual(r_novise.returncode, 0, "Installer must refuse when VISE is absent")
                 self.assertFalse((plugins_dir / "ZombieMode.asi").exists())
 
-                # Test 13b: Incompatible VISE target_build MUST block install cleanly
+                # Test 13a2: Tampered/wrong ZIP passed via /VISEZIP MUST be rejected by pinned SHA-256!
+                bad_zip = Path(td) / "tampered-vise.zip"
+                bad_zip.write_bytes(b"PK\x03\x04NOT_THE_OFFICIAL_VISE_BUNDLE")
+                r_badzip = subprocess.run(
+                    [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={vodka_exe}", f"/VISEZIP={bad_zip}"],
+                    capture_output=True, text=True, timeout=45,
+                )
+                self.assertNotEqual(r_badzip.returncode, 0, "Installer MUST reject ZIP with mismatched SHA-256")
+                self.assertFalse((dummy_vodka / "vise_core.dll").exists())
+                self.assertFalse((plugins_dir / "ZombieMode.asi").exists())
+
+                # Test 13b1: Two DLLs WITHOUT vise-bundle.json MUST NOT pass as OK!
                 (dummy_vodka / "vise_core.dll").write_bytes(b"VISE_CORE")
                 (dummy_vodka / "xinput1_4.dll").write_bytes(b"VISE_PROXY")
+                r_nomanifest = subprocess.run(
+                    [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={vodka_exe}"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(r_nomanifest.returncode, 0, "Two DLLs without vise-bundle.json MUST be rejected")
+
+                # Test 13b2: Incomplete VISE (missing profiles\1.0.2.1.json) MUST be rejected
                 (dummy_vodka / "vise-bundle.json").write_text(
-                    json.dumps({"schema": "vise.bundle_manifest.v1", "version": "0.1.0", "target_build": "0.9.9.9"}),
+                    json.dumps({
+                        "schema": "vise.bundle_manifest.v1",
+                        "version": "1.1.0",
+                        "platform": "windows-x64",
+                        "target_build": "1.0.2.1",
+                        "abi": "1.1",
+                        "entry_proxy": "xinput1_4.dll",
+                        "core_library": "vise_core.dll",
+                    }),
+                    encoding="utf-8",
+                )
+                r_incomplete = subprocess.run(
+                    [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={vodka_exe}"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(r_incomplete.returncode, 0, "Incomplete VISE missing profiles\\1.0.2.1.json MUST fail")
+
+                # Add required profile file
+                (dummy_vodka / "profiles").mkdir(exist_ok=True)
+                (dummy_vodka / "profiles" / "1.0.2.1.json").write_text('{"build":"1.0.2.1"}', encoding="utf-8")
+
+                # Test 13b3: Corrupted/unreadable JSON manifest MUST be rejected
+                (dummy_vodka / "vise-bundle.json").write_text("{corrupt json", encoding="utf-8")
+                r_corrupt = subprocess.run(
+                    [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={vodka_exe}"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(r_corrupt.returncode, 0, "Corrupted vise-bundle.json MUST be rejected")
+
+                # Test 13b4: Incompatible VISE version / target_build MUST block install cleanly
+                (dummy_vodka / "vise-bundle.json").write_text(
+                    json.dumps({
+                        "schema": "vise.bundle_manifest.v1",
+                        "version": "1.0.0",
+                        "platform": "windows-x64",
+                        "target_build": "1.0.2.1",
+                        "abi": "1.1",
+                        "entry_proxy": "xinput1_4.dll",
+                        "core_library": "vise_core.dll",
+                    }),
                     encoding="utf-8",
                 )
                 r_badvise = subprocess.run(
                     [str(SETUP_EXE), "/VERYSILENT", "/NORESTART", f"/VODKAEXE={vodka_exe}"],
                     capture_output=True, text=True, timeout=30,
                 )
-                self.assertNotEqual(r_badvise.returncode, 0, "Installer must reject incompatible VISE target_build")
+                self.assertNotEqual(r_badvise.returncode, 0, "Installer must reject VISE < 1.1.0")
 
-                # Compatible VISE v1.1.0 (target_build 1.0.2.1)
+                # Full compatible VISE v1.1.0 manifest (matches real vise-bundle.json schema)
                 (dummy_vodka / "vise-bundle.json").write_text(
-                    json.dumps({"schema": "vise.bundle_manifest.v1", "version": "1.1.0", "target_build": "1.0.2.1"}),
+                    json.dumps({
+                        "schema": "vise.bundle_manifest.v1",
+                        "version": "1.1.0",
+                        "platform": "windows-x64",
+                        "target_build": "1.0.2.1",
+                        "abi": "1.1",
+                        "entry_proxy": "xinput1_4.dll",
+                        "core_library": "vise_core.dll",
+                    }),
                     encoding="utf-8",
                 )
 

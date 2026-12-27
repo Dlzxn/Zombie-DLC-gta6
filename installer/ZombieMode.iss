@@ -1,14 +1,19 @@
-; ZombieMode v0.0.2-vise Windows Installer (Inno Setup 6, Unicode, ADR-001 VISE-aware)
-; - Selects ONLY vodka.exe (accepts vodka-launcher.exe with adjacent vodka.exe)
-; - Detects compatible VISE installation (vise-bundle.json + vise_core.dll + xinput1_4.dll)
-; - Guides user with "Проверить снова" button if VISE is missing (never bundles VISE binaries)
+; ZombieMode v0.0.2-vise Windows Installer (Inno Setup 6, Unicode, ADR-001 / ZM-06)
+; - Auto-discovers VODKA installations (launcher-config.json, %LOCALAPPDATA%\VODKA, remembered path)
+; - Strictly parses vise-bundle.json as JSON and validates schema, version (>=1.1.0), platform, target_build (1.0.2.1), ABI, and required files
+; - Never approves compatibility from 2 DLLs alone or unreadable manifests
+; - When VISE is absent: offers "Скачать и установить VISE 1.1.0" with pinned SHA-256 verification and official Install-VISE.cmd /install
+; - Offline fallback: select previously downloaded ZIP (same pinned SHA-256 check) or open official GitHub release page + "Проверить снова"
+; - Never bundles VISE binaries in ZombieMode-Setup.exe; never silently overwrites broken/incompatible existing VISE installs
 ; - Safely disables legacy mods\ZombieMode.dll (v0.0.2-probe) to prevent double loading
-; - Installs plugins\ZombieMode.asi without modifying VODKA, game files, or other VISE mods
-; - Preserves VISE and %LOCALAPPDATA%\ZombieMode\Saves\ on uninstall
+; - Installs only plugins\ZombieMode.asi (+ README); preserves VISE, other mods, and %LOCALAPPDATA%\ZombieMode\Saves\ on update/uninstall
 
 #define MyAppName "ZombieMode (GTA VI · VISE Plugin)"
 #define MyAppVersion "0.0.2-vise"
 #define MyAppPublisher "Zombie-DLC-gta6"
+#define ViseReleaseUrl "https://github.com/letilav0/VISE/releases/tag/v1.1.0"
+#define ViseDownloadUrl "https://github.com/letilav0/VISE/releases/download/v1.1.0/VISE-Runner-Bundle-1.1.0-windows-x64.zip"
+#define VisePinnedSha256 "332fa77015bf4265c0bed805743c5cc403760ab1f9b37d01b5d8a366fb8755df"
 
 [Setup]
 AppId={{7E4B6C1D-8B4E-4C12-9F53-0A6D5C9B0002}
@@ -34,6 +39,7 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
+Source: "vise_helper.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\build\v0.0.2-candidate\ZombieMode.asi"; DestDir: "{code:GetPluginsDir}"; Flags: ignoreversion
 Source: "ZombieMode-README.txt"; DestDir: "{code:GetPluginsDir}"; Flags: ignoreversion
 
@@ -47,15 +53,28 @@ var
   VodkaPage: TInputFileWizardPage;
   VisePage: TWizardPage;
   ViseStatusLabel: TNewStaticText;
+  ViseDownloadBtn: TNewButton;
+  ViseLocalZipBtn: TNewButton;
+  ViseOpenReleaseBtn: TNewButton;
   ViseRecheckBtn: TNewButton;
+
+  HelperExtracted: Boolean;
+  HelperScriptPath: string;
 
   ResolvedVodkaDir: string;
   ResolvedPluginsDir: string;
   ResolvedModsDir: string;
+  DetectedVodkaVersion: string;
+  DetectedViseVersion: string;
+  DetectedTargetBuild: string;
+  DetectedViseAbi: string;
+  DetectedMultipleNotice: string;
 
   ViseCompatible: Boolean;
-  ViseStateCode: string; // 'OK' | 'MISSING' | 'INCOMPATIBLE' | 'BROKEN'
+  ViseStateCode: string; // 'OK' | 'MISSING' | 'INCOMPLETE' | 'UNREADABLE_MANIFEST' | 'INCOMPATIBLE' | 'ERROR'
+  ViseDetailMsg: string;
   ViseStatusText: string;
+  HasLegacyProbeDll: Boolean;
 
   HadPreviousAsi: Boolean;
   BackupAsiPath: string;
@@ -72,6 +91,98 @@ begin
   CmdArgs := '/C tasklist /FI "IMAGENAME eq ' + ExeName + '" /NH | find /I "' + ExeName + '" >nul';
   if Exec(ExpandConstant('{cmd}'), CmdArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Result := (ResultCode = 0);
+end;
+
+function EnsureGameAndVodkaClosed(const PromptContext: string): Boolean;
+var
+  RunningList: string;
+  Resp: Integer;
+begin
+  Result := True;
+  while True do
+  begin
+    RunningList := '';
+    if IsProcessRunning('vodka.exe') then RunningList := RunningList + 'vodka.exe ';
+    if IsProcessRunning('vodka-launcher.exe') then RunningList := RunningList + 'vodka-launcher.exe ';
+    if IsProcessRunning('game_scarlett_master.exe') then RunningList := RunningList + 'game_scarlett_master.exe ';
+    RunningList := Trim(RunningList);
+    if RunningList = '' then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if WizardSilent() then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Resp := MsgBox(
+      PromptContext + #13#10 + #13#10 +
+      'Обнаружены запущенные процессы: ' + RunningList + #13#10 +
+      'Закройте VODKA и GTA VI, затем нажмите «Повтор».',
+      mbError, MB_RETRYCANCEL);
+    if Resp <> IDRETRY then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+procedure EnsureHelperExtracted;
+begin
+  if not HelperExtracted then
+  begin
+    ExtractTemporaryFile('vise_helper.ps1');
+    HelperScriptPath := ExpandConstant('{tmp}\vise_helper.ps1');
+    HelperExtracted := True;
+  end;
+end;
+
+function ReadKeyFromResultFile(const FilePath, KeyName: string): string;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+  Prefix, Line: string;
+begin
+  Result := '';
+  if not LoadStringsFromFile(FilePath, Lines) then Exit;
+  Prefix := KeyName + '=';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Lines[I];
+    if Copy(Line, 1, Length(Prefix)) = Prefix then
+    begin
+      Result := Copy(Line, Length(Prefix) + 1, MaxInt);
+      StringChangeEx(Result, '\n', #13#10, True);
+      Exit;
+    end;
+  end;
+end;
+
+function RunViseHelper(const ActionName, VodkaDirArg, ZipPathArg: string; out ResultFile: string): Boolean;
+var
+  PsExe, Args: string;
+  ExitCode: Integer;
+begin
+  EnsureHelperExtracted();
+  ResultFile := ExpandConstant('{tmp}\vise_helper_out.txt');
+  if FileExists(ResultFile) then
+    DeleteFile(ResultFile);
+
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PsExe) then
+    PsExe := 'powershell.exe';
+
+  Args := '-NoProfile -ExecutionPolicy Bypass -File "' + HelperScriptPath +
+          '" -Action "' + ActionName +
+          '" -OutFile "' + ResultFile + '"';
+  if VodkaDirArg <> '' then
+    Args := Args + ' -VodkaDir "' + VodkaDirArg + '"';
+  if ZipPathArg <> '' then
+    Args := Args + ' -ZipPath "' + ZipPathArg + '"';
+
+  Result := Exec(PsExe, Args, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) and FileExists(ResultFile);
 end;
 
 function ResolveAndValidateVodkaExe(const SelectedPath: string; out VodkaDir: string; out PluginsDir: string; out ModsDir: string; out ErrMsg: string): Boolean;
@@ -134,83 +245,177 @@ end;
 
 procedure InspectViseEnvironment;
 var
-  BundlePath, CoreDll, ProxyDll, ProbeDll: string;
-  RawText: AnsiString;
-  JsonText: string;
-  HasCore, HasProxy, HasBundle, HasProbe: Boolean;
+  ResFile: string;
 begin
   ViseCompatible := False;
-  ViseStateCode := 'MISSING';
+  ViseStateCode := 'ERROR';
+  ViseDetailMsg := '';
   ViseStatusText := '';
+  DetectedViseVersion := '';
+  DetectedTargetBuild := '';
+  DetectedViseAbi := '';
+  DetectedVodkaVersion := 'unknown';
+  HasLegacyProbeDll := False;
 
-  BundlePath := AddBackslash(ResolvedVodkaDir) + 'vise-bundle.json';
-  CoreDll := AddBackslash(ResolvedVodkaDir) + 'vise_core.dll';
-  ProxyDll := AddBackslash(ResolvedVodkaDir) + 'xinput1_4.dll';
-  ProbeDll := AddBackslash(ResolvedModsDir) + 'ZombieMode.dll';
-
-  HasBundle := FileExists(BundlePath);
-  HasCore := FileExists(CoreDll);
-  HasProxy := FileExists(ProxyDll);
-  HasProbe := FileExists(ProbeDll);
-
-  if (not HasBundle) and (not HasCore) then
+  if not RunViseHelper('inspect', ResolvedVodkaDir, '', ResFile) then
   begin
-    ViseStateCode := 'MISSING';
-    ViseStatusText :=
-      'VISE не обнаружен в каталоге: ' + ResolvedVodkaDir + #13#10 + #13#10 +
-      'Для работы ZombieMode (ADR-001) требуется VISE v1.1.0+ для GTA VI 1.0.2.1.' + #13#10 +
-      'Как установить VISE:' + #13#10 +
-      '  1. Откройте VODKA → Mods → VISE и установите VISE, либо' + #13#10 +
-      '  2. Распакуйте официальный релиз github.com/letilav0/VISE (v1.1.0) рядом с vodka.exe.' + #13#10 +
-      'После установки нажмите «Проверить снова».';
+    ViseStateCode := 'ERROR';
+    ViseStatusText := 'Не удалось выполнить строгую проверку vise-bundle.json. Нажмите «Проверить снова».';
     Exit;
   end;
 
-  if (not HasCore) or (not HasProxy) then
-  begin
-    ViseStateCode := 'BROKEN';
-    ViseStatusText :=
-      'Обнаружена неполная или повреждённая установка VISE (отсутствует vise_core.dll или xinput1_4.dll).' + #13#10 +
-      'Установщик не перезаписывает чужую установку автоматически. Восстановите VISE и нажмите «Проверить снова».';
-    Exit;
-  end;
+  ViseStateCode := ReadKeyFromResultFile(ResFile, 'STATE');
+  ViseDetailMsg := ReadKeyFromResultFile(ResFile, 'DETAIL');
+  DetectedViseVersion := ReadKeyFromResultFile(ResFile, 'VISE_VERSION');
+  DetectedTargetBuild := ReadKeyFromResultFile(ResFile, 'TARGET_BUILD');
+  DetectedViseAbi := ReadKeyFromResultFile(ResFile, 'ABI');
+  DetectedVodkaVersion := ReadKeyFromResultFile(ResFile, 'VODKA_VERSION');
+  HasLegacyProbeDll := (ReadKeyFromResultFile(ResFile, 'HAS_PROBE_DLL') = '1');
 
-  if HasBundle and LoadStringFromFile(BundlePath, RawText) then
+  if ViseStateCode = 'OK' then
   begin
-    JsonText := String(RawText);
-    if Pos('"1.0.2.1"', JsonText) = 0 then
+    ViseCompatible := True;
+    ViseStatusText :=
+      'Среда проверена — совместимый VISE установлен:' + #13#10 +
+      '  • VODKA: ' + DetectedVodkaVersion + ' (' + ResolvedVodkaDir + ')' + #13#10 +
+      '  • VISE: ' + DetectedViseVersion + ' (target_build ' + DetectedTargetBuild + ', ABI ' + DetectedViseAbi + ')' + #13#10 +
+      '  • Целевой плагин: ' + ResolvedPluginsDir + '\ZombieMode.asi' + #13#10 +
+      '  • Настройки VISE, другие моды и сохранения не изменяются.';
+    if HasLegacyProbeDll then
     begin
-      ViseStateCode := 'INCOMPATIBLE';
-      ViseStatusText :=
-        'Найденная версия VISE несовместима с целевой сборкой GTA VI 1.0.2.1 (проверен vise-bundle.json).' + #13#10 +
-        'Обновите VISE до v1.1.0 (target_build 1.0.2.1) и нажмите «Проверить снова».';
-      Exit;
+      ViseStatusText := ViseStatusText + #13#10 + #13#10 +
+        'Обнаружена старая сборка mods\ZombieMode.dll (v0.0.2-probe) — будет переименована в ZombieMode.dll.probe-disabled.';
     end;
-  end;
-
-  ViseCompatible := True;
-  ViseStateCode := 'OK';
-  ViseStatusText :=
-    'Совместимый VISE найден (GTA VI 1.0.2.1):' + #13#10 +
-    '  • Каталог VODKA: ' + ResolvedVodkaDir + #13#10 +
-    '  • Каталог плагина: ' + ResolvedPluginsDir + '\ZombieMode.asi' + #13#10 +
-    '  • Существующие настройки VISE и другие моды останутся без изменений.';
-
-  if HasProbe then
+  end
+  else if ViseStateCode = 'MISSING' then
   begin
-    ViseStatusText := ViseStatusText + #13#10 + #13#10 +
-      'Обнаружена старая диагностическая сборка mods\ZombieMode.dll (v0.0.2-probe).' + #13#10 +
-      'Она будет автоматически переименована в ZombieMode.dll.probe-disabled, чтобы исключить двойную загрузку.';
+    ViseStatusText :=
+      'VISE 1.1.0 не обнаружен в каталоге VODKA (' + DetectedVodkaVersion + '):' + #13#10 +
+      '  • Назначение: ' + ResolvedVodkaDir + #13#10 +
+      '  • Источник: github.com/letilav0/VISE (v1.1.0 Windows Runner Bundle)' + #13#10 +
+      '  • Закреплённый SHA-256: ' + Copy('{#VisePinnedSha256}', 1, 16) + '...' + Copy('{#VisePinnedSha256}', 57, 8) + #13#10 + #13#10 +
+      'Нажмите «Скачать и установить VISE 1.1.0» или выберите ранее скачанный ZIP (с той же проверкой SHA-256).';
+  end
+  else if ViseStateCode = 'UNREADABLE_MANIFEST' then
+  begin
+    ViseStatusText :=
+      'Ошибка манифеста VISE (UNREADABLE_MANIFEST):' + #13#10 + ViseDetailMsg + #13#10 + #13#10 +
+      'Установщик не подтверждает совместимость по наличию DLL и не перезаписывает чужую установку молча. Восстановите VISE 1.1.0 и нажмите «Проверить снова».';
+  end
+  else if ViseStateCode = 'INCOMPLETE' then
+  begin
+    ViseStatusText :=
+      'Неполная установка VISE (INCOMPLETE):' + #13#10 + ViseDetailMsg + #13#10 + #13#10 +
+      'Установщик не перезаписывает повреждённую установку автоматически. Восстановите VISE 1.1.0 и нажмите «Проверить снова».';
+  end
+  else if ViseStateCode = 'INCOMPATIBLE' then
+  begin
+    ViseStatusText :=
+      'Несовместимая версия VISE (INCOMPATIBLE):' + #13#10 + ViseDetailMsg + #13#10 + #13#10 +
+      'Обновите VISE до v1.1.0 (target_build 1.0.2.1, ABI 1.1) вручную и нажмите «Проверить снова».';
+  end
+  else
+  begin
+    ViseStatusText := 'Ошибка проверки VISE: ' + ViseDetailMsg;
   end;
 end;
 
 procedure RefreshVisePageUI;
+var
+  CanAutoInstall: Boolean;
 begin
   InspectViseEnvironment();
   if ViseStatusLabel <> nil then
     ViseStatusLabel.Caption := ViseStatusText;
+
+  CanAutoInstall := (ViseStateCode = 'MISSING');
+  if ViseDownloadBtn <> nil then
+    ViseDownloadBtn.Enabled := CanAutoInstall;
+  if ViseLocalZipBtn <> nil then
+    ViseLocalZipBtn.Enabled := CanAutoInstall;
+
   if WizardForm.CurPageID = VisePage.ID then
     WizardForm.NextButton.Enabled := ViseCompatible;
+end;
+
+function RunViseInstallFlow(const LocalZipPath: string; const Interactive: Boolean): Boolean;
+var
+  ResFile, Status, Detail: string;
+begin
+  Result := False;
+  if not EnsureGameAndVodkaClosed('Для установки VISE 1.1.0 необходимо закрыть VODKA и GTA VI.') then
+    Exit;
+
+  if Interactive then
+  begin
+    if ViseStatusLabel <> nil then
+      ViseStatusLabel.Caption := 'Выполняется проверка SHA-256 и установка VISE 1.1.0 (Install-VISE.cmd /install)... Пожалуйста, подождите.';
+    WizardForm.Update;
+  end;
+
+  if not RunViseHelper('install-vise', ResolvedVodkaDir, LocalZipPath, ResFile) then
+  begin
+    if Interactive then
+      MsgBox('Не удалось запустить установку VISE 1.1.0.', mbError, MB_OK);
+    RefreshVisePageUI();
+    Exit;
+  end;
+
+  Status := ReadKeyFromResultFile(ResFile, 'STATUS');
+  Detail := ReadKeyFromResultFile(ResFile, 'DETAIL');
+
+  if Status = 'INSTALLED' then
+  begin
+    Result := True;
+    if Interactive then
+    begin
+      MsgBox(Detail, mbInformation, MB_OK);
+      RefreshVisePageUI();
+    end
+    else
+      InspectViseEnvironment();
+    Exit;
+  end;
+
+  if Interactive then
+  begin
+    if Status = 'DOWNLOAD_FAILED' then
+      MsgBox(Detail + #13#10 + #13#10 + 'Если нет доступа к сети, нажмите «Установить из ZIP...» или «Открыть релиз», затем «Проверить снова».', mbError, MB_OK)
+    else
+      MsgBox(Detail, mbError, MB_OK);
+    RefreshVisePageUI();
+  end;
+end;
+
+procedure OnViseDownloadClick(Sender: TObject);
+var
+  Resp: Integer;
+begin
+  Resp := MsgBox(
+    'Скачать и установить официальный пакет VISE 1.1.0?' + #13#10 + #13#10 +
+    'Источник: {#ViseDownloadUrl}' + #13#10 +
+    'Проверка SHA-256: {#VisePinnedSha256}' + #13#10 +
+    'Каталог установки: ' + ResolvedVodkaDir + #13#10 +
+    'Команда: Install-VISE.cmd /install "<каталог VODKA>"',
+    mbConfirmation, MB_YESNO);
+  if Resp = IDYES then
+    RunViseInstallFlow('', True);
+end;
+
+procedure OnViseLocalZipClick(Sender: TObject);
+var
+  SelectedZip: string;
+begin
+  SelectedZip := '';
+  if GetOpenFileName('Выберите архив VISE-Runner-Bundle-1.1.0-windows-x64.zip', SelectedZip, '', 'ZIP архивы (*.zip)|*.zip|Все файлы (*.*)|*.*', '.zip') then
+    RunViseInstallFlow(SelectedZip, True);
+end;
+
+procedure OnViseOpenReleaseClick(Sender: TObject);
+var
+  ErrCode: Integer;
+begin
+  ShellExec('open', '{#ViseReleaseUrl}', '', '', SW_SHOWNORMAL, ewNoWait, ErrCode);
 end;
 
 procedure OnViseRecheckClick(Sender: TObject);
@@ -225,9 +430,10 @@ end;
 
 function InitializeSetup(): Boolean;
 var
-  ParamVodka, ErrMsg: string;
+  ParamVodka, ParamViseZip, ErrMsg: string;
 begin
   Result := True;
+  HelperExtracted := False;
   ResolvedVodkaDir := '';
   ResolvedPluginsDir := '';
   ResolvedModsDir := '';
@@ -238,15 +444,15 @@ begin
   LegacyProbePath := '';
   LegacyProbeBackupPath := '';
 
-  if IsProcessRunning('vodka.exe') or IsProcessRunning('vodka-launcher.exe') then
+  if not EnsureGameAndVodkaClosed('Перед установкой ZombieMode необходимо закрыть VODKA и игру.') then
   begin
-    if not WizardSilent() then
-      MsgBox('Закройте VODKA (vodka.exe / vodka-launcher.exe) и игру перед установкой.', mbError, MB_OK);
     Result := False;
     Exit;
   end;
 
   ParamVodka := ExpandConstant('{param:VODKAEXE|}');
+  ParamViseZip := ExpandConstant('{param:VISEZIP|}');
+
   if ParamVodka <> '' then
   begin
     if not ResolveAndValidateVodkaExe(ParamVodka, ResolvedVodkaDir, ResolvedPluginsDir, ResolvedModsDir, ErrMsg) then
@@ -257,6 +463,17 @@ begin
       Exit;
     end;
     InspectViseEnvironment();
+
+    // Optional silent/scripted VISE installation from local verified ZIP (for automated Test 08 / offline setup)
+    if (not ViseCompatible) and (ViseStateCode = 'MISSING') and (ParamViseZip <> '') then
+    begin
+      if not RunViseInstallFlow(ParamViseZip, False) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+
     if not ViseCompatible then
     begin
       if not WizardSilent() then
@@ -270,10 +487,10 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   Result := True;
-  if IsProcessRunning('vodka.exe') or IsProcessRunning('vodka-launcher.exe') then
+  if IsProcessRunning('vodka.exe') or IsProcessRunning('vodka-launcher.exe') or IsProcessRunning('game_scarlett_master.exe') then
   begin
     if not UninstallSilent() then
-      MsgBox('Закройте VODKA (vodka.exe / vodka-launcher.exe) перед удалением ZombieMode.', mbError, MB_OK);
+      MsgBox('Закройте VODKA и GTA VI перед удалением ZombieMode.', mbError, MB_OK);
     Result := False;
     Exit;
   end;
@@ -284,33 +501,51 @@ end;
 
 procedure InitializeWizard;
 var
-  DefaultExe: string;
+  ResFile, PrimaryExe, PrimaryVer, AllExes, SubText: string;
+  FoundCount: Integer;
 begin
+  DetectedMultipleNotice := '';
+  PrimaryExe := '';
+  PrimaryVer := '';
+  FoundCount := 0;
+
+  if ResolvedVodkaDir <> '' then
+    PrimaryExe := AddBackslash(ResolvedVodkaDir) + 'vodka.exe'
+  else if RunViseHelper('detect', '', '', ResFile) then
+  begin
+    FoundCount := StrToIntDef(ReadKeyFromResultFile(ResFile, 'COUNT'), 0);
+    PrimaryExe := ReadKeyFromResultFile(ResFile, 'PRIMARY_EXE');
+    PrimaryVer := ReadKeyFromResultFile(ResFile, 'PRIMARY_VERSION');
+    AllExes := ReadKeyFromResultFile(ResFile, 'ALL_EXES');
+    if FoundCount > 1 then
+      DetectedMultipleNotice := 'Найдено несколько установок VODKA (' + IntToStr(FoundCount) + '). Выберите нужный vodka.exe: ' + AllExes;
+  end;
+
+  if FoundCount = 1 then
+    SubText := 'Автоматически найден VODKA ' + PrimaryVer + '. При необходимости выберите другой vodka.exe.'
+  else if FoundCount > 1 then
+    SubText := DetectedMultipleNotice
+  else
+    SubText := 'Укажите путь к файлу vodka.exe (один раз; путь будет запомнен для обновлений).';
+
   VodkaPage := CreateInputFilePage(
     wpWelcome,
     'Выбор установки VODKA',
-    'Укажите путь к файлу vodka.exe',
-    'Установщик проверит совместимый VISE и добавит только plugins\ZombieMode.asi. Файлы игры, VODKA и сохранения кампании не изменяются.'
+    'Автопоиск и проверка каталога VODKA',
+    SubText
   );
   VodkaPage.Add(
     'Путь к vodka.exe:',
     'VODKA (vodka.exe; vodka-launcher.exe)|vodka.exe;vodka-launcher.exe|Все файлы (*.*)|*.*',
     '.exe'
   );
-
-  if ResolvedVodkaDir <> '' then
-    VodkaPage.Values[0] := AddBackslash(ResolvedVodkaDir) + 'vodka.exe'
-  else
-  begin
-    DefaultExe := ExpandConstant('{localappdata}\VODKA\vodka.exe');
-    if FileExists(DefaultExe) then
-      VodkaPage.Values[0] := DefaultExe;
-  end;
+  if PrimaryExe <> '' then
+    VodkaPage.Values[0] := PrimaryExe;
 
   VisePage := CreateCustomPage(
     VodkaPage.ID,
-    'Проверка зависимости VISE (ADR-001)',
-    'Состояние VISE и целевой каталог плагина'
+    'Зависимость VISE 1.1.0 (ADR-001)',
+    'Проверка манифеста vise-bundle.json и установка VISE при необходимости'
   );
 
   ViseStatusLabel := TNewStaticText.Create(VisePage);
@@ -318,16 +553,43 @@ begin
   ViseStatusLabel.Left := 0;
   ViseStatusLabel.Top := 0;
   ViseStatusLabel.Width := VisePage.SurfaceWidth;
-  ViseStatusLabel.Height := 170;
+  ViseStatusLabel.Height := 155;
   ViseStatusLabel.AutoSize := False;
   ViseStatusLabel.WordWrap := True;
 
+  ViseDownloadBtn := TNewButton.Create(VisePage);
+  ViseDownloadBtn.Parent := VisePage.Surface;
+  ViseDownloadBtn.Left := 0;
+  ViseDownloadBtn.Top := 162;
+  ViseDownloadBtn.Width := 230;
+  ViseDownloadBtn.Height := 28;
+  ViseDownloadBtn.Caption := 'Скачать и установить VISE 1.1.0';
+  ViseDownloadBtn.OnClick := @OnViseDownloadClick;
+
+  ViseLocalZipBtn := TNewButton.Create(VisePage);
+  ViseLocalZipBtn.Parent := VisePage.Surface;
+  ViseLocalZipBtn.Left := 240;
+  ViseLocalZipBtn.Top := 162;
+  ViseLocalZipBtn.Width := 170;
+  ViseLocalZipBtn.Height := 28;
+  ViseLocalZipBtn.Caption := 'Установить из ZIP...';
+  ViseLocalZipBtn.OnClick := @OnViseLocalZipClick;
+
+  ViseOpenReleaseBtn := TNewButton.Create(VisePage);
+  ViseOpenReleaseBtn.Parent := VisePage.Surface;
+  ViseOpenReleaseBtn.Left := 0;
+  ViseOpenReleaseBtn.Top := 196;
+  ViseOpenReleaseBtn.Width := 180;
+  ViseOpenReleaseBtn.Height := 26;
+  ViseOpenReleaseBtn.Caption := 'Открыть страницу релиза';
+  ViseOpenReleaseBtn.OnClick := @OnViseOpenReleaseClick;
+
   ViseRecheckBtn := TNewButton.Create(VisePage);
   ViseRecheckBtn.Parent := VisePage.Surface;
-  ViseRecheckBtn.Left := 0;
-  ViseRecheckBtn.Top := 180;
-  ViseRecheckBtn.Width := 160;
-  ViseRecheckBtn.Height := 28;
+  ViseRecheckBtn.Left := 190;
+  ViseRecheckBtn.Top := 196;
+  ViseRecheckBtn.Width := 150;
+  ViseRecheckBtn.Height := 26;
   ViseRecheckBtn.Caption := 'Проверить снова';
   ViseRecheckBtn.OnClick := @OnViseRecheckClick;
 end;
@@ -335,7 +597,17 @@ end;
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = VisePage.ID then
-    RefreshVisePageUI();
+    RefreshVisePageUI()
+  else if CurPageID = wpFinished then
+  begin
+    WizardForm.FinishedLabel.Caption :=
+      'Статус: Файлы установлены (' + ResolvedPluginsDir + '\ZombieMode.asi).' + #13#10 + #13#10 +
+      'VODKA: ' + DetectedVodkaVersion + ' | VISE: ' + DetectedViseVersion + ' (target_build ' + DetectedTargetBuild + ')' + #13#10 + #13#10 +
+      'Дальнейшие статусы проверяются после запуска игры:' + #13#10 +
+      '  • «Плагин загружен игрой» — %LOCALAPPDATA%\ZombieMode\Logs\vise_adapter.log' + #13#10 +
+      '  • «Вход проверен» — кнопка «Зомби-режим» в меню игры.' + #13#10 +
+      'Слоты сохранений (%LOCALAPPDATA%\ZombieMode\Saves), VISE и другие моды не затрагиваются при обновлении/удалении.';
+  end;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -351,6 +623,7 @@ begin
       Result := False;
       Exit;
     end;
+    RegWriteStringValue(HKCU, 'Software\ZombieMode', 'VodkaDir', ResolvedVodkaDir);
   end
   else if CurPageID = VisePage.ID then
   begin
@@ -369,9 +642,15 @@ var
   TargetAsi, ProbeDll: string;
 begin
   Result := '';
+  if not EnsureGameAndVodkaClosed('Закройте VODKA и GTA VI перед копированием ZombieMode.asi.') then
+  begin
+    Result := 'Установка прервана: VODKA или игра остаются запущенными.';
+    Exit;
+  end;
+
   if (ResolvedPluginsDir = '') or (not ViseCompatible) then
   begin
-    Result := 'Не подтверждена совместимая среда VODKA + VISE.';
+    Result := 'Не подтверждена совместимая среда VODKA + VISE 1.1.0.';
     Exit;
   end;
 
@@ -381,7 +660,6 @@ begin
     Exit;
   end;
 
-  // Backup existing ZombieMode.asi on update for rollback safety
   TargetAsi := AddBackslash(ResolvedPluginsDir) + 'ZombieMode.asi';
   if FileExists(TargetAsi) then
   begin
@@ -390,7 +668,6 @@ begin
     FileCopy(TargetAsi, BackupAsiPath, False);
   end;
 
-  // Safely disable legacy diagnostic probe DLL (mods\ZombieMode.dll) to prevent double loading (Test 13)
   ProbeDll := AddBackslash(ResolvedModsDir) + 'ZombieMode.dll';
   if FileExists(ProbeDll) then
   begin

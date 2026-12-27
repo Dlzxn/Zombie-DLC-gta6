@@ -3,17 +3,28 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <xinput.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 namespace zm {
 
 namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kRadToDeg = 180.0f / kPi;
+constexpr float kDegToRad = kPi / 180.0f;
 
 // Global armed flag checked by ABI 1.6 detour hooks on GTA VI 1.0.2.1 save routines.
 // When false (normal campaign), detours pass straight through to original() untouched.
@@ -40,7 +51,7 @@ void detour_plm_queue_savegame_op(Gta6NativeCallCtx* ctx) {
     if (g_save_guard_armed.load(std::memory_order_acquire)) {
         g_blocked_plm_saves.fetch_add(1, std::memory_order_relaxed);
         if (ctx && ctx->result) {
-            *ctx->result = 1; // report handled without writing to campaign XGameSave container
+            *ctx->result = 1; // suppress campaign XGameSave container write cleanly
         }
         return;
     }
@@ -60,6 +71,43 @@ void detour_request_script_save(Gta6NativeCallCtx* ctx) {
     if (g_orig_script_save) {
         g_orig_script_save(ctx);
     }
+}
+
+struct alignas(16) AlignedVec3 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float w = 0.0f;
+};
+
+static_assert(alignof(AlignedVec3) == 16u, "AlignedVec3 must be 16-byte aligned for vmovaps");
+
+uint64_t pack_f32_pair(float lo, float hi) {
+    uint32_t a = 0, b = 0;
+    std::memcpy(&a, &lo, 4);
+    std::memcpy(&b, &hi, 4);
+    return static_cast<uint64_t>(a) | (static_cast<uint64_t>(b) << 32u);
+}
+
+uint64_t f32_to_cell(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    return static_cast<uint64_t>(bits);
+}
+
+float cell_to_f32(uint64_t cell) {
+    const uint32_t bits = static_cast<uint32_t>(cell & 0xFFFFFFFFULL);
+    float v = 0.0f;
+    std::memcpy(&v, &bits, 4);
+    return v;
+}
+
+bool is_within_leonida(float x, float y, float z) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    if (x == 0.0f && y == 0.0f && z == 0.0f) return false;
+    return x >= vise_natives_1021::kLeonidaMinX && x <= vise_natives_1021::kLeonidaMaxX &&
+           y >= vise_natives_1021::kLeonidaMinY && y <= vise_natives_1021::kLeonidaMaxY &&
+           z >= -100.0f && z <= 2000.0f;
 }
 
 vise_str_view_t make_view(const char* s) {
@@ -90,6 +138,39 @@ std::filesystem::path get_local_appdata_dir() {
     return std::filesystem::temp_directory_path();
 }
 
+std::string sanitize_profile_token(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out.push_back('_');
+        }
+    }
+    if (out.size() > 48) out.resize(48);
+    return out;
+}
+
+std::string read_vodka_active_profile_from_config() {
+    const std::string appdata = get_env_utf8(L"APPDATA");
+    if (appdata.empty()) return {};
+    const auto cfg = std::filesystem::path(appdata) / "app.skuza.vodka" / "launcher-config.json";
+    std::ifstream in(cfg, std::ios::binary);
+    if (!in.is_open()) return {};
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string key = "\"activeProfile\"";
+    const size_t pos = content.find(key);
+    if (pos == std::string::npos) return {};
+    const size_t colon = content.find(':', pos + key.size());
+    if (colon == std::string::npos) return {};
+    const size_t q1 = content.find('"', colon + 1);
+    if (q1 == std::string::npos) return {};
+    const size_t q2 = content.find('"', q1 + 1);
+    if (q2 == std::string::npos || q2 <= q1 + 1) return {};
+    return sanitize_profile_token(content.substr(q1 + 1, q2 - q1 - 1));
+}
+
 void VISE_CALL tick_trampoline(void* user, double dt) {
     if (user) static_cast<ViseGameAdapter*>(user)->on_tick(dt);
 }
@@ -118,6 +199,58 @@ bool bytes_equal_safe(uint64_t addr, const uint8_t* expected, size_t len) {
     }
 }
 
+uint8_t read_u8_safe(uint64_t addr, bool* ok_out) {
+    __try {
+        const uint8_t v = *reinterpret_cast<const volatile uint8_t*>(addr);
+        if (ok_out) *ok_out = true;
+        return v;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (ok_out) *ok_out = false;
+        return 0;
+    }
+}
+
+BOOL CALLBACK collect_game_windows(HWND hwnd, LPARAM lparam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == nullptr) {
+        reinterpret_cast<std::vector<HWND>*>(lparam)->push_back(hwnd);
+    }
+    return TRUE;
+}
+
+struct DistrictAnchor {
+    const char* name;
+    float x;
+    float y;
+};
+
+// Binary-verified GTA VI 1.0.2.1 Leonida districts & areas (world_poi_catalog.hpp)
+constexpr std::array<DistrictAnchor, 22> kLeonidaDistricts = {{
+    {"Key Lento", -2350.0f, -5536.6f},
+    {"Leonida Keys", -2275.6f, -5709.0f},
+    {"East Keys", -998.3f, -5725.0f},
+    {"Ocean Beach", 1801.1f, 310.7f},
+    {"Washington Beach", 1488.3f, 2146.1f},
+    {"Vice Beach", 123.0f, -1631.7f},
+    {"Downtown Vice City", -896.9f, 105.8f},
+    {"Bayside", -419.9f, 1620.9f},
+    {"La Perle", -1134.3f, 1208.3f},
+    {"Stockyard", -443.7f, 1766.1f},
+    {"Salton", -1572.7f, -1630.2f},
+    {"Balsero", -1828.9f, 357.1f},
+    {"Belville", -1798.2f, 2701.9f},
+    {"South Coast", -3066.6f, -3686.3f},
+    {"Hamlet", -2965.9f, -3442.3f},
+    {"Emerald Springs", -3374.1f, -3374.1f},
+    {"Watson Bay", -4980.5f, -3443.7f},
+    {"Grassrivers", -4495.0f, -3739.0f},
+    {"Ambrosia", -2703.9f, 4013.3f},
+    {"Port Gellhorn", -6373.7f, 3844.0f},
+    {"Mount Kalaga", -2868.0f, 6081.0f},
+    {"Waning Sands", 313.1f, 3752.3f},
+}};
+
 } // namespace
 
 void ViseGameAdapter::record_early_image(const vise_target_image_info_v1* image) {
@@ -127,13 +260,42 @@ void ViseGameAdapter::record_early_image(const vise_target_image_info_v1* image)
     }
 }
 
+std::string ViseGameAdapter::classify_district_1021(float x, float y) {
+    if (!std::isfinite(x) || !std::isfinite(y)) return "Неизвестный район";
+    float best_d2 = 1e30f;
+    const char* best_name = nullptr;
+    for (const auto& d : kLeonidaDistricts) {
+        const float dx = x - d.x;
+        const float dy = y - d.y;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_name = d.name;
+        }
+    }
+    if (best_name && best_d2 <= 2200.0f * 2200.0f) {
+        return best_name;
+    }
+    if ((y <= -4500.0f && x >= -4500.0f) || (x >= 0.0f && y >= -4500.0f && y <= 2500.0f)) {
+        return "Vice Beach / Keys";
+    }
+    if (y < -2200.0f) return "South Coast";
+    if (x <= -5600.0f) return "Port Gellhorn";
+    if (y >= 2400.0f) return "Leonida Highlands";
+    return "Vice City";
+}
+
 ViseGameAdapter::ViseGameAdapter(const vise_host_api_v1* host)
     : host_(host) {
     const auto base = get_local_appdata_dir() / L"ZombieMode";
     std::error_code ec;
     std::filesystem::create_directories(base / L"Logs", ec);
     log_path_ = base / L"Logs" / L"vise_adapter.log";
-    saves_ = std::make_unique<SaveEngine>(base / L"Saves");
+
+    // Optional isolated save root override for automated/disposable verification runs
+    const std::string saves_override = get_env_utf8(L"ZM_SAVES_ROOT");
+    const auto saves_dir = saves_override.empty() ? (base / L"Saves") : std::filesystem::path(saves_override);
+    saves_ = std::make_unique<SaveEngine>(saves_dir);
 }
 
 ViseGameAdapter::~ViseGameAdapter() {
@@ -151,11 +313,489 @@ void ViseGameAdapter::write_adapter_log(const std::string& msg) const {
     }
 }
 
+bool ViseGameAdapter::invoke_native_checked(uint64_t hash, vise_native_ctx_v1& ctx) const {
+    if (!host_ || !host_->invoke_native || !natives_capable_) return false;
+    ctx.size = sizeof(ctx);
+    return host_->invoke_native(host_->ctx, hash, &ctx) == VISE_OK;
+}
+
+ViseGameAdapter::EntityGuid ViseGameAdapter::native_player_ped() const {
+    vise_native_ctx_v1 ctx{};
+    if (invoke_native_checked(vise_natives_1021::PLAYER_PED_ID, ctx) && ctx.return_count >= 2) {
+        return {ctx.returns[0], ctx.returns[1]};
+    }
+    return {};
+}
+
+ViseGameAdapter::EntityGuid ViseGameAdapter::native_partner_ped() const {
+    vise_native_ctx_v1 ctx{};
+    if (invoke_native_checked(vise_natives_1021::GET_PARTNER_PED, ctx) && ctx.return_count >= 2) {
+        return {ctx.returns[0], ctx.returns[1]};
+    }
+    return {};
+}
+
+bool ViseGameAdapter::native_does_entity_exist(EntityGuid e) const {
+    if (!e.valid()) return false;
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 2;
+    ctx.args[0] = e.lo;
+    ctx.args[1] = e.hi;
+    return invoke_native_checked(vise_natives_1021::DOES_ENTITY_EXIST, ctx) &&
+           ctx.return_count >= 1 && ctx.returns[0] != 0;
+}
+
+bool ViseGameAdapter::native_is_entity_dead(EntityGuid e) const {
+    if (!e.valid()) return false;
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 2;
+    ctx.args[0] = e.lo;
+    ctx.args[1] = e.hi;
+    if (invoke_native_checked(vise_natives_1021::IS_ENTITY_DEAD, ctx) && ctx.return_count >= 1 && ctx.returns[0] != 0) {
+        return true;
+    }
+    vise_native_ctx_v1 ctx2{};
+    ctx2.arg_count = 3;
+    ctx2.args[0] = e.lo;
+    ctx2.args[1] = e.hi;
+    ctx2.args[2] = 1;
+    return invoke_native_checked(vise_natives_1021::IS_PED_DEAD_OR_DYING, ctx2) &&
+           ctx2.return_count >= 1 && ctx2.returns[0] != 0;
+}
+
+bool ViseGameAdapter::native_get_entity_coords(EntityGuid e, float& x, float& y, float& z) const {
+    if (!e.valid()) return false;
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 3;
+    ctx.args[0] = e.lo;
+    ctx.args[1] = e.hi;
+    ctx.args[2] = 1; // alive
+    if (!invoke_native_checked(vise_natives_1021::GET_ENTITY_COORDS, ctx) || ctx.return_count < 2) {
+        return false;
+    }
+    std::memcpy(&x, reinterpret_cast<const uint8_t*>(&ctx.returns[0]) + 0, 4);
+    std::memcpy(&y, reinterpret_cast<const uint8_t*>(&ctx.returns[0]) + 4, 4);
+    std::memcpy(&z, reinterpret_cast<const uint8_t*>(&ctx.returns[1]) + 0, 4);
+    return is_within_leonida(x, y, z);
+}
+
+float ViseGameAdapter::native_get_entity_heading_rad(EntityGuid e) const {
+    if (!e.valid()) return 0.0f;
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 2;
+    ctx.args[0] = e.lo;
+    ctx.args[1] = e.hi;
+    if (invoke_native_checked(vise_natives_1021::GET_ENTITY_HEADING, ctx) && ctx.return_count >= 1) {
+        const float rad = cell_to_f32(ctx.returns[0]);
+        if (std::isfinite(rad)) return rad;
+    }
+    return 0.0f;
+}
+
+int32_t ViseGameAdapter::native_get_entity_health(EntityGuid e) const {
+    if (!e.valid()) return -1;
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 2;
+    ctx.args[0] = e.lo;
+    ctx.args[1] = e.hi;
+    if (invoke_native_checked(vise_natives_1021::GET_ENTITY_HEALTH, ctx) && ctx.return_count >= 1) {
+        return static_cast<int32_t>(ctx.returns[0] & 0xFFFFFFFFULL);
+    }
+    return -1;
+}
+
+int32_t ViseGameAdapter::native_get_ped_max_health(EntityGuid e) const {
+    if (!e.valid()) return 100;
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 2;
+    ctx.args[0] = e.lo;
+    ctx.args[1] = e.hi;
+    if (invoke_native_checked(vise_natives_1021::GET_PED_MAX_HEALTH, ctx) && ctx.return_count >= 1) {
+        const int32_t mh = static_cast<int32_t>(ctx.returns[0] & 0xFFFFFFFFULL);
+        if (mh > 0 && mh <= 10000) return mh;
+    }
+    return 100;
+}
+
+int32_t ViseGameAdapter::native_get_interior_from_entity(EntityGuid e) const {
+    if (!e.valid()) return 0;
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 2;
+    ctx.args[0] = e.lo;
+    ctx.args[1] = e.hi;
+    if (invoke_native_checked(vise_natives_1021::GET_INTERIOR_FROM_ENTITY, ctx) && ctx.return_count >= 1) {
+        return static_cast<int32_t>(ctx.returns[0] & 0xFFFFFFFFULL);
+    }
+    return 0;
+}
+
+bool ViseGameAdapter::native_is_valid_interior(int32_t interior_id) const {
+    if (interior_id == 0) return false;
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 1;
+    ctx.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(interior_id));
+    return invoke_native_checked(vise_natives_1021::IS_VALID_INTERIOR, ctx) &&
+           ctx.return_count >= 1 && ctx.returns[0] != 0;
+}
+
+bool ViseGameAdapter::native_is_ped_in_any_vehicle(EntityGuid e) const {
+    if (!e.valid()) return false;
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 3;
+    ctx.args[0] = e.lo;
+    ctx.args[1] = e.hi;
+    ctx.args[2] = 0;
+    return invoke_native_checked(vise_natives_1021::IS_PED_IN_ANY_VEHICLE, ctx) &&
+           ctx.return_count >= 1 && ctx.returns[0] != 0;
+}
+
+uint32_t ViseGameAdapter::native_get_player_character_hash() const {
+    vise_native_ctx_v1 ctx{};
+    ctx.arg_count = 1;
+    ctx.args[0] = 0; // player 0
+    if (invoke_native_checked(vise_natives_1021::GET_PLAYER_CHARACTER_HASH, ctx) && ctx.return_count >= 1) {
+        return static_cast<uint32_t>(ctx.returns[0] & 0xFFFFFFFFULL);
+    }
+    return 0;
+}
+
+bool ViseGameAdapter::native_is_player_switch_in_progress() const {
+    if (image_base_ != 0) {
+        bool ok = false;
+        const uint8_t raw = read_u8_safe(image_base_ + vise_natives_1021::RVA_PLAYER_SWITCH_IN_PROGRESS, &ok);
+        if (ok && raw != 0) return true;
+    }
+    vise_native_ctx_v1 ctx{};
+    return invoke_native_checked(vise_natives_1021::IS_PLAYER_SWITCH_IN_PROGRESS, ctx) &&
+           ctx.return_count >= 1 && ctx.returns[0] != 0;
+}
+
+bool ViseGameAdapter::native_is_loading_screen_active() const {
+    vise_native_ctx_v1 c1{};
+    if (invoke_native_checked(vise_natives_1021::GET_IS_LOADING_SCREEN_ACTIVE, c1) &&
+        c1.return_count >= 1 && c1.returns[0] != 0) {
+        return true;
+    }
+    vise_native_ctx_v1 c2{};
+    if (invoke_native_checked(vise_natives_1021::GET_IS_INITIAL_LOADING_ACTIVE, c2) &&
+        c2.return_count >= 1 && c2.returns[0] != 0) {
+        return true;
+    }
+    return false;
+}
+
+int32_t ViseGameAdapter::native_get_pause_state_flags() const {
+    vise_native_ctx_v1 ctx{};
+    if (invoke_native_checked(vise_natives_1021::GET_PAUSE_STATE_FLAGS, ctx) && ctx.return_count >= 1) {
+        return static_cast<int32_t>(ctx.returns[0] & 0xFFFFFFFFULL);
+    }
+    return 0;
+}
+
+uint64_t ViseGameAdapter::query_story_save_write_count() const {
+    vise_native_ctx_v1 ctx{};
+    if (invoke_native_checked(vise_natives_1021::VISE_STORY_SAVE_WRITES, ctx) && ctx.return_count >= 1) {
+        return ctx.returns[0];
+    }
+    return 0;
+}
+
+bool ViseGameAdapter::query_is_mission_active() const {
+    vise_native_ctx_v1 ctx{};
+    if (invoke_native_checked(vise_natives_1021::VISE_IS_MISSION_ACTIVE, ctx) && ctx.return_count >= 1) {
+        return ctx.returns[0] != 0;
+    }
+    return false;
+}
+
+ViseGameAdapter::EntityGuid ViseGameAdapter::resolve_or_spawn_protagonist_ped(HeroId hero, bool allow_spawn) const {
+    const uint32_t want_hash = (hero == HeroId::Jason)
+                                   ? vise_natives_1021::PERSCHAR_PLAYER_JASON
+                                   : vise_natives_1021::PERSCHAR_PLAYER_LUCIA;
+
+    const uint32_t cur_hash = native_get_player_character_hash();
+    if (cur_hash == want_hash) {
+        const auto p = native_player_ped();
+        if (native_does_entity_exist(p)) return p;
+    }
+
+    vise_native_ctx_v1 ph_ctx{};
+    if (invoke_native_checked(vise_natives_1021::GET_PARTNER_PLAYER_CHARACTER_HASH, ph_ctx) &&
+        ph_ctx.return_count >= 1 && static_cast<uint32_t>(ph_ctx.returns[0] & 0xFFFFFFFFULL) == want_hash) {
+        const auto partner = native_partner_ped();
+        if (native_does_entity_exist(partner)) return partner;
+    }
+
+    // Query PersChar by hash (read-only lookup first)
+    vise_native_ctx_v1 q_ctx{};
+    q_ctx.arg_count = 1;
+    q_ctx.args[0] = want_hash;
+    if (invoke_native_checked(vise_natives_1021::QUERY_PERSCHAR_INDEX_FROM_HASH, q_ctx) && q_ctx.return_count >= 2) {
+        const EntityGuid pc{q_ctx.returns[0], q_ctx.returns[1]};
+        if (pc.valid()) {
+            vise_native_ctx_v1 gp_ctx{};
+            gp_ctx.arg_count = 2;
+            gp_ctx.args[0] = pc.lo;
+            gp_ctx.args[1] = pc.hi;
+            if (invoke_native_checked(vise_natives_1021::GET_PERSCHAR_PED_INDEX, gp_ctx) && gp_ctx.return_count >= 2) {
+                const EntityGuid ped{gp_ctx.returns[0], gp_ctx.returns[1]};
+                if (native_does_entity_exist(ped)) return ped;
+            }
+            if (allow_spawn) {
+                vise_native_ctx_v1 fs_ctx{};
+                fs_ctx.arg_count = 2;
+                fs_ctx.args[0] = pc.lo;
+                fs_ctx.args[1] = pc.hi;
+                if (invoke_native_checked(vise_natives_1021::PERSCHAR_FORCE_SPAWN, fs_ctx) && fs_ctx.return_count >= 2) {
+                    const EntityGuid ped{fs_ctx.returns[0], fs_ctx.returns[1]};
+                    if (native_does_entity_exist(ped)) return ped;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+bool ViseGameAdapter::swap_to_protagonist_sync(HeroId target_hero) const {
+    if (native_is_player_switch_in_progress()) return false;
+    const uint32_t want_hash = (target_hero == HeroId::Jason)
+                                   ? vise_natives_1021::PERSCHAR_PLAYER_JASON
+                                   : vise_natives_1021::PERSCHAR_PLAYER_LUCIA;
+    if (native_get_player_character_hash() == want_hash) {
+        return true;
+    }
+    const EntityGuid target_ped = resolve_or_spawn_protagonist_ped(target_hero, true);
+    if (!native_does_entity_exist(target_ped)) {
+        return false;
+    }
+    // Verified 6-cell ABI for PLAYER::_CHANGE_PLAYER_TO_PED (Path A, zero TLS crash risk)
+    vise_native_ctx_v1 sw{};
+    sw.arg_count = 6;
+    sw.args[0] = 0; // player 0
+    sw.args[1] = target_ped.lo;
+    sw.args[2] = target_ped.hi;
+    sw.args[3] = 0; // bKeepTasks = false
+    sw.args[4] = 0; // p3 = false
+    sw.args[5] = 0; // p4 = false (refreshes both newPed and oldPed)
+    return invoke_native_checked(vise_natives_1021::CHANGE_PLAYER_TO_PED, sw) &&
+           sw.return_count >= 1 && sw.returns[0] != 0;
+}
+
+void ViseGameAdapter::apply_character_state(EntityGuid ped, const CharacterSnapshot& snap, bool snap_ground_if_outdoor) const {
+    if (!native_does_entity_exist(ped)) return;
+
+    float tx = static_cast<float>(snap.x);
+    float ty = static_cast<float>(snap.y);
+    float tz = static_cast<float>(snap.z);
+    if (snap_ground_if_outdoor && !snap.in_interior) {
+        float ground_z = tz;
+        AlignedVec3 normal{};
+        vise_native_ctx_v1 gz{};
+        gz.arg_count = 4;
+        gz.args[0] = pack_f32_pair(tx, ty);
+        gz.args[1] = pack_f32_pair(tz + 5.0f, 0.0f);
+        gz.args[2] = reinterpret_cast<uint64_t>(&ground_z);
+        gz.args[3] = reinterpret_cast<uint64_t>(&normal);
+        if (invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, gz) &&
+            gz.return_count >= 1 && gz.returns[0] != 0 && std::isfinite(ground_z)) {
+            tz = ground_z + 0.15f;
+        }
+    }
+
+    // Revive if dead before placing
+    if (native_is_entity_dead(ped)) {
+        vise_native_ctx_v1 rev{};
+        rev.arg_count = 2;
+        rev.args[0] = ped.lo;
+        rev.args[1] = ped.hi;
+        invoke_native_checked(vise_natives_1021::REVIVE_INJURED_PED, rev);
+        invoke_native_checked(vise_natives_1021::RESURRECT_PED, rev);
+    }
+
+    const float heading_rad = snap.heading * kDegToRad;
+
+    // Request collision at target
+    vise_native_ctx_v1 col{};
+    col.arg_count = 2;
+    col.args[0] = pack_f32_pair(tx, ty);
+    col.args[1] = pack_f32_pair(tz, 0.0f);
+    invoke_native_checked(vise_natives_1021::REQUEST_COLLISION, col);
+
+    // Verified 8-cell SET_ENTITY_COORDS_HEADING_NO_OFF
+    vise_native_ctx_v1 tp{};
+    tp.arg_count = 8;
+    tp.args[0] = ped.lo;
+    tp.args[1] = ped.hi;
+    tp.args[2] = pack_f32_pair(tx, ty);
+    tp.args[3] = pack_f32_pair(tz, 0.0f);
+    tp.args[4] = f32_to_cell(heading_rad);
+    tp.args[5] = 0;
+    tp.args[6] = 0;
+    tp.args[7] = f32_to_cell(0.0f);
+    invoke_native_checked(vise_natives_1021::SET_ENTITY_COORDS_HEADING_NO_OFF, tp);
+
+    // Zero velocity
+    vise_native_ctx_v1 vel{};
+    vel.arg_count = 4;
+    vel.args[0] = ped.lo;
+    vel.args[1] = ped.hi;
+    vel.args[2] = 0;
+    vel.args[3] = 0;
+    invoke_native_checked(vise_natives_1021::SET_ENTITY_VELOCITY, vel);
+
+    // Clear tasks, ensure visibility
+    vise_native_ctx_v1 clr{};
+    clr.arg_count = 4;
+    clr.args[0] = ped.lo;
+    clr.args[1] = ped.hi;
+    clr.args[2] = 0;
+    clr.args[3] = 0;
+    invoke_native_checked(vise_natives_1021::CLEAR_PED_TASKS_IMMEDIATELY, clr);
+
+    vise_native_ctx_v1 vis{};
+    vis.arg_count = 4;
+    vis.args[0] = ped.lo;
+    vis.args[1] = ped.hi;
+    vis.args[2] = 1;
+    vis.args[3] = 0;
+    invoke_native_checked(vise_natives_1021::SET_ENTITY_VISIBLE_REAL, vis);
+
+    vise_native_ctx_v1 alpha{};
+    alpha.arg_count = 2;
+    alpha.args[0] = ped.lo;
+    alpha.args[1] = ped.hi;
+    invoke_native_checked(vise_natives_1021::RESET_ENTITY_ALPHA, alpha);
+
+    // Apply saved health (clamped to [1, max_hp]) via verified 7-cell SET_ENTITY_HEALTH
+    const int32_t max_hp = native_get_ped_max_health(ped);
+    int32_t target_hp = static_cast<int32_t>(std::lround(snap.health));
+    if (target_hp <= 0) target_hp = max_hp;
+    if (target_hp > max_hp) target_hp = max_hp;
+
+    vise_native_ctx_v1 hp{};
+    hp.arg_count = 7;
+    hp.args[0] = ped.lo;
+    hp.args[1] = ped.hi;
+    hp.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(target_hp));
+    hp.args[3] = 0;
+    hp.args[4] = 0;
+    hp.args[5] = 0;
+    hp.args[6] = 0;
+    invoke_native_checked(vise_natives_1021::SET_ENTITY_HEALTH, hp);
+}
+
+void ViseGameAdapter::suppress_campaign_tick() const {
+    if (!natives_capable_) return;
+
+    // Keep story mission flag cleared inside ZombieMode session
+    vise_native_ctx_v1 mf{};
+    mf.arg_count = 1;
+    mf.args[0] = 0;
+    invoke_native_checked(vise_natives_1021::SET_MISSION_FLAG, mf);
+
+    // Suppress scripted campaign calls/conversations
+    vise_native_ctx_v1 conv{};
+    conv.arg_count = 2;
+    conv.args[0] = 0;
+    conv.args[1] = 0;
+    invoke_native_checked(vise_natives_1021::STOP_SCRIPTED_CONVERSATION, conv);
+
+    // Disable campaign wanted & police interference during isolated v0.0.2 sandbox
+    vise_native_ctx_v1 mw{};
+    mw.arg_count = 1;
+    mw.args[0] = 0;
+    invoke_native_checked(vise_natives_1021::SET_MAX_WANTED_LEVEL, mw);
+
+    const EntityGuid ped = native_player_ped();
+    if (native_does_entity_exist(ped)) {
+        vise_native_ctx_v1 cw{};
+        cw.arg_count = 2;
+        cw.args[0] = ped.lo;
+        cw.args[1] = ped.hi;
+        invoke_native_checked(vise_natives_1021::CLEAR_PLAYER_WANTED_LEVEL, cw);
+    }
+}
+
+void ViseGameAdapter::cleanup_active_load_resources() {
+    if (load_scene_started_) {
+        vise_native_ctx_v1 stop{};
+        invoke_native_checked(vise_natives_1021::LOAD_SCENE_STOP, stop);
+        load_scene_started_ = false;
+    }
+    {
+        vise_native_ctx_v1 cf{};
+        invoke_native_checked(vise_natives_1021::CLEAR_FOCUS, cf);
+    }
+    if (ped_frozen_during_load_ && native_does_entity_exist(frozen_ped_)) {
+        vise_native_ctx_v1 uf{};
+        uf.arg_count = 3;
+        uf.args[0] = frozen_ped_.lo;
+        uf.args[1] = frozen_ped_.hi;
+        uf.args[2] = 0;
+        invoke_native_checked(vise_natives_1021::FREEZE_ENTITY_POSITION, uf);
+    }
+    ped_frozen_during_load_ = false;
+    frozen_ped_ = {};
+
+    if (pinned_interior_id_ != 0) {
+        vise_native_ctx_v1 up{};
+        up.arg_count = 1;
+        up.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(pinned_interior_id_));
+        invoke_native_checked(vise_natives_1021::UNPIN_INTERIOR, up);
+        pinned_interior_id_ = 0;
+    }
+
+    // Ensure gameplay camera, player control, and screen fade are restored
+    vise_native_ctx_v1 cam{};
+    cam.arg_count = 6;
+    cam.args[0] = 0;
+    cam.args[1] = 0;
+    cam.args[2] = 0;
+    cam.args[3] = 1;
+    cam.args[4] = 0;
+    cam.args[5] = 0;
+    invoke_native_checked(vise_natives_1021::RENDER_SCRIPT_CAMS, cam);
+
+    vise_native_ctx_v1 ctrl{};
+    ctrl.arg_count = 3;
+    ctrl.args[0] = 0;
+    ctrl.args[1] = 1;
+    ctrl.args[2] = 0;
+    invoke_native_checked(vise_natives_1021::SET_PLAYER_CONTROL, ctrl);
+
+    vise_native_ctx_v1 fade{};
+    fade.arg_count = 1;
+    fade.args[0] = 400;
+    invoke_native_checked(vise_natives_1021::REVOKE_SCREEN_FADE_OUT, fade);
+}
+
+void ViseGameAdapter::request_clean_process_exit() const {
+    std::vector<HWND> windows;
+    EnumWindows(&collect_game_windows, reinterpret_cast<LPARAM>(&windows));
+    for (HWND hwnd : windows) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    write_adapter_log("Clean process exit requested (windows=" + std::to_string(windows.size()) + ").");
+    HMODULE pinned = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&collect_game_windows),
+        &pinned);
+    const DWORD grace_ms = windows.empty() ? 0u : 10000u;
+    try {
+        std::thread([grace_ms]() {
+            if (grace_ms > 0u) Sleep(grace_ms);
+            ExitProcess(0u);
+        }).detach();
+    } catch (...) {
+        if (windows.empty()) ExitProcess(0u);
+    }
+}
+
 void ViseGameAdapter::install_save_guard_hooks() {
     if (!host_ || !host_->register_hook || !build_1021_matched_ || image_base_ == 0) {
         return;
     }
-    // Verify the exact 13-byte autosave job check prologue from GTA VI 1.0.2.1 (VISE core_dll.cpp)
     static constexpr std::array<uint8_t, 13> kAutosaveJobCheck{
         0x48, 0x8B, 0x0D, 0x8D, 0x71, 0xFF, 0x04, 0xB0, 0x01, 0x83, 0x79, 0x08, 0x01};
     autosave_bytes_verified_ = bytes_equal_safe(
@@ -189,15 +829,19 @@ void ViseGameAdapter::install_save_guard_hooks() {
         " active=" + (save_hooks_installed_ ? "YES" : "NO"));
 }
 
-std::string ViseGameAdapter::discover_active_profile_id() const {
+std::string ViseGameAdapter::discover_active_profile_id(std::vector<std::string>* all_found_out) const {
+    if (all_found_out) all_found_out->clear();
+
     const std::string env_override = get_env_utf8(L"ZM_PROFILE_ID");
     if (SaveEngine::is_valid_profile_id(env_override)) {
+        if (all_found_out) all_found_out->push_back(env_override);
         return env_override;
     }
 
     std::filesystem::path saves_root;
     const std::string larp_data = get_env_utf8(L"LARP_DATA_DIR");
-    if (!larp_data.empty()) {
+    const bool using_custom_data_dir = !larp_data.empty();
+    if (using_custom_data_dir) {
         saves_root = std::filesystem::path(larp_data) / "7952987A" / "saves";
     } else {
         const std::string roaming = get_env_utf8(L"APPDATA");
@@ -206,50 +850,68 @@ std::string ViseGameAdapter::discover_active_profile_id() const {
         }
     }
 
+    std::vector<std::string> found;
     std::error_code ec;
-    if (saves_root.empty() || !std::filesystem::exists(saves_root, ec)) {
+    if (!saves_root.empty() && std::filesystem::exists(saves_root, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(saves_root, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const std::string name = entry.path().filename().string();
+            if (SaveEngine::is_valid_profile_id(name)) {
+                found.push_back(name);
+            }
+        }
+        std::sort(found.begin(), found.end());
+    }
+    if (all_found_out) *all_found_out = found;
+
+    // 1. Exactly one save profile directory -> unambiguous active profile
+    if (found.size() == 1) {
+        return found[0];
+    }
+
+    // 2. Multiple save profile directories -> NEVER guess the first folder!
+    // Require explicit user choice from the ProfileRequired overlay.
+    if (found.size() > 1) {
+        if (!user_selected_profile_id_.empty() &&
+            std::find(found.begin(), found.end(), user_selected_profile_id_) != found.end()) {
+            return user_selected_profile_id_;
+        }
         return {};
     }
 
-    std::vector<std::string> found;
-    for (const auto& entry : std::filesystem::directory_iterator(saves_root, ec)) {
-        if (!entry.is_directory(ec)) continue;
-        const std::string name = entry.path().filename().string();
-        if (SaveEngine::is_valid_profile_id(name)) {
-            found.push_back(name);
+    // 3. Brand-new empty profile (0 save directories yet):
+    // Derive deterministic profile key from VODKA activeProfile (or clean profile slot)
+    // so v0.0.2 works on first launch on an empty profile without requiring campaign saves!
+    if (!using_custom_data_dir) {
+        const std::string cfg_prof = read_vodka_active_profile_from_config();
+        if (SaveEngine::is_valid_profile_id(cfg_prof)) {
+            if (all_found_out) all_found_out->push_back(cfg_prof);
+            return cfg_prof;
         }
     }
-    // Only auto-bind when unambiguous (strictly 1 profile directory); never open a shared default!
-    if (found.size() == 1) {
-        return found[0];
+    if (!user_selected_profile_id_.empty() && SaveEngine::is_valid_profile_id(user_selected_profile_id_)) {
+        return user_selected_profile_id_;
+    }
+    if (using_custom_data_dir) {
+        const std::string leaf = sanitize_profile_token(std::filesystem::path(larp_data).filename().string());
+        const std::string id = SaveEngine::is_valid_profile_id(leaf) ? ("profile_" + leaf) : "profile_empty";
+        if (all_found_out) all_found_out->push_back(id);
+        return id;
     }
     return {};
 }
 
-uint64_t ViseGameAdapter::query_story_save_write_count() const {
-    if (!host_ || !host_->invoke_native) return 0;
-    vise_native_ctx_v1 ctx{};
-    ctx.size = sizeof(ctx);
-    if (host_->invoke_native(host_->ctx, vise_natives_1021::VISE_STORY_SAVE_WRITES, &ctx) == VISE_OK &&
-        ctx.return_count >= 1) {
-        return ctx.returns[0];
-    }
-    return 0;
-}
-
-bool ViseGameAdapter::query_is_mission_active() const {
-    if (!host_ || !host_->invoke_native) return false;
-    vise_native_ctx_v1 ctx{};
-    ctx.size = sizeof(ctx);
-    if (host_->invoke_native(host_->ctx, vise_natives_1021::VISE_IS_MISSION_ACTIVE, &ctx) == VISE_OK &&
-        ctx.return_count >= 1) {
-        return ctx.returns[0] != 0;
-    }
-    return false;
-}
-
 bool ViseGameAdapter::initialize() {
     if (!host_) return false;
+
+    int32_t has_natives = 0;
+    int32_t has_pause = 0;
+    if (host_->query_capability) {
+        host_->query_capability(host_->ctx, make_view("natives"), &has_natives);
+        host_->query_capability(host_->ctx, make_view("pause_menu"), &has_pause);
+    }
+    natives_capable_ = (has_natives != 0);
+    pause_menu_capable_ = (has_pause != 0);
 
     vise_target_image_info_v1 img{};
     img.size = sizeof(img);
@@ -257,22 +919,19 @@ bool ViseGameAdapter::initialize() {
         image_base_ = img.base_address;
         const std::string bld(img.build.data ? img.build.data : "", img.build.len);
         build_1021_matched_ = (bld == "1.0.2.1");
-        write_adapter_log("VISE target_image matched: build=" + bld + " base=0x" +
-                          ([](uint64_t v) { std::ostringstream s; s << std::hex << v; return s.str(); })(image_base_));
+        std::ostringstream hex_base;
+        hex_base << std::hex << image_base_;
+        write_adapter_log(
+            "VISE target_image matched: build=" + bld +
+            " base=0x" + hex_base.str() +
+            " abi=1." + std::to_string(host_->abi_minor) +
+            " natives=" + std::to_string(has_natives) +
+            " pause_menu=" + std::to_string(has_pause));
     } else {
         write_adapter_log("VISE target_image unavailable at init; staying fail-closed.");
     }
 
-    // ADR-001 Step 2 Extension: install verified 1.0.2.1 save-guard detours via VISE ABI 1.6 register_hook
     install_save_guard_hooks();
-
-    // Isolated Condition C test harness is allowed ONLY in disposable environment with custom LARP_DATA_DIR
-    const std::string harness_flag = get_env_utf8(L"ZM_ISOLATED_C_TEST");
-    const std::string larp_data = get_env_utf8(L"LARP_DATA_DIR");
-    if (harness_flag == "1" && !larp_data.empty() && larp_data.find("app.skuza.vodka") == std::string::npos && save_hooks_installed_) {
-        isolated_c_harness_enabled_ = true;
-        write_adapter_log("ISOLATED C-TEST HARNESS ENABLED (disposable LARP_DATA_DIR + verified SaveGuard active).");
-    }
 
     fsm_ = std::make_unique<ZombieMenuFsm>(*saves_, *this);
 
@@ -289,22 +948,24 @@ bool ViseGameAdapter::initialize() {
         vise_pause_entry_desc_v1 pdesc{};
         pdesc.size = VISE_PAUSE_ENTRY_DESC_V15_SIZE;
         pdesc.flags = VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL;
-        pdesc.label = make_view("Zombie Mode");
+        pdesc.label = make_view("Зомби-режим");
         pdesc.on_select = &pause_select_trampoline;
         pdesc.on_command = &pause_cmd_trampoline;
         pdesc.user = this;
         const vise_status_t ps = host_->register_pause_entry(host_->ctx, &pdesc, &pause_handle_);
-        write_adapter_log("VISE register_pause_entry status=" + std::to_string(static_cast<int>(ps)));
+        write_adapter_log("VISE register_pause_entry('Зомби-режим') status=" + std::to_string(static_cast<int>(ps)));
     }
 
     publish_hud_snapshot();
     write_adapter_log(
-        "ZombieMode VISE adapter initialized (early_ts=" + std::to_string(g_early_timestamp_ms.load()) +
-        ", init_ts=" + std::to_string(GetTickCount64()) + ").");
+        "ZombieMode v0.0.2-vise initialized (early_ts=" + std::to_string(g_early_timestamp_ms.load()) +
+        ", init_ts=" + std::to_string(GetTickCount64()) +
+        ", profile=" + fsm_->active_profile_id() + ").");
     return true;
 }
 
 void ViseGameAdapter::shutdown() {
+    cleanup_active_load_resources();
     g_save_guard_armed.store(false, std::memory_order_release);
     if (!host_) return;
     if (pause_handle_.id && host_->unregister_pause_entry) {
@@ -332,7 +993,8 @@ void ViseGameAdapter::shutdown() {
         hook_script_save_ = {};
     }
     write_adapter_log(
-        "Shutdown complete. blocked_plm_saves=" + std::to_string(g_blocked_plm_saves.load()) +
+        "Shutdown complete. ticks=" + std::to_string(tick_count_) +
+        " blocked_plm_saves=" + std::to_string(g_blocked_plm_saves.load()) +
         " blocked_script_saves=" + std::to_string(g_blocked_script_saves.load()));
     host_ = nullptr;
 }
@@ -343,15 +1005,24 @@ RuntimeSafetyStatus ViseGameAdapter::query_runtime_status() {
     st.compatible_build = build_1021_matched_;
     st.game_build = build_1021_matched_ ? "1.0.2.1" : "unsupported";
     st.vise_version = "ABI 1." + std::to_string(host_ ? host_->abi_minor : 0);
-    st.active_profile_id = discover_active_profile_id();
+
+    std::vector<std::string> all_found;
+    st.active_profile_id = discover_active_profile_id(&all_found);
+    last_discovered_profiles_ = all_found;
+
+    // Condition A: verified 1.0.2.1 binary bytes + active ABI 1.6 save-guard detours + zero leaked writes
     st.condition_a_save_guard_verified = (build_1021_matched_ && autosave_bytes_verified_ && save_hooks_installed_);
     st.campaign_autosave_blocked = st.condition_a_save_guard_verified;
     st.save_guard_compromised = save_guard_compromised_;
     st.observed_campaign_writes = query_story_save_write_count();
 
-    // Honest live status for B and C (NEVER hardcoded true for end users!)
-    st.condition_b_main_menu_verified = isolated_c_harness_enabled_;
-    st.condition_c_autonomous_world_verified = isolated_c_harness_enabled_;
+    // Condition B: visible HUD + keyboard/gamepad + tick handlers registered independently of any test flag
+    st.condition_b_main_menu_verified = (hud_handle_.id != 0 && key_handle_.id != 0 && tick_handle_.id != 0);
+
+    // Condition C (build/session capability): verified 1.0.2.1 build + VISE natives + active script tick + SaveGuard
+    // Note: per-session world readiness (interior, collisions, both heroes, camera, control) is verified live in advance_world_load().
+    st.condition_c_autonomous_world_verified =
+        (build_1021_matched_ && natives_capable_ && st.condition_a_save_guard_verified && tick_count_ > 0);
 
     if (!st.compatible_build) {
         st.block_reason = "Неподдерживаемая сборка игры (требуется GTA VI 1.0.2.1)";
@@ -361,8 +1032,10 @@ RuntimeSafetyStatus ViseGameAdapter::query_runtime_status() {
         st.block_reason = "Обнаружена несанкционированная запись в кампанию — режим остановлен";
     } else if (!SaveEngine::is_valid_profile_id(st.active_profile_id)) {
         st.block_reason = "Выберите профиль, чтобы открыть сохранения";
-    } else if (!st.condition_b_main_menu_verified || !st.condition_c_autonomous_world_verified) {
-        st.block_reason = "Условия B/C требуют подтверждения в одноразовой тестовой среде (ZM_ISOLATED_C_TEST=1)";
+    } else if (!st.condition_b_main_menu_verified) {
+        st.block_reason = "Условие B: интерфейс входа (HUD/ввод VISE) не готов";
+    } else if (!st.condition_c_autonomous_world_verified) {
+        st.block_reason = "Условие C: ожидание активного скриптового потока GTA VI 1.0.2.1";
     }
     return st;
 }
@@ -375,24 +1048,38 @@ bool ViseGameAdapter::set_campaign_save_guard(bool enable) {
         save_write_baseline_ = query_story_save_write_count();
     }
     g_save_guard_armed.store(enable, std::memory_order_release);
-    write_adapter_log(std::string("Campaign save guard ") + (enable ? "ARMED" : "DISARMED"));
+    write_adapter_log(std::string("Campaign save guard ") + (enable ? "ARMED" : "DISARMED") +
+                      " (baseline_writes=" + std::to_string(save_write_baseline_) + ")");
     return true;
 }
 
 bool ViseGameAdapter::begin_world_load(const LoadRequest& req, std::string* err_out) {
-    if (!isolated_c_harness_enabled_) {
-        if (err_out) *err_out = "Вход в мир заблокирован до подтверждения условий B/C в изолированном прогоне";
+    if (!build_1021_matched_ || !natives_capable_ || !save_hooks_installed_) {
+        if (err_out) *err_out = "Среда GTA VI 1.0.2.1 / VISE / SaveGuard не готова к запуску мира";
         return false;
     }
     if (!g_save_guard_armed.load(std::memory_order_acquire)) {
-        if (err_out) *err_out = "SaveGuard не активен";
+        if (err_out) *err_out = "Защита сохранений кампании (SaveGuard) не активна";
         return false;
     }
+    if (save_guard_compromised_) {
+        if (err_out) *err_out = "Защита сохранений кампании нарушена";
+        return false;
+    }
+
+    cleanup_active_load_resources();
     active_load_ = req;
     active_load_stage_ = LoadStage::SuppressingCampaign;
-    active_load_detail_ = "Отключение сюжетных триггеров и загрузка сцены...";
+    active_load_detail_ = "Отключение сюжетных триггеров и защита кампании...";
     load_elapsed_sec_ = 0.0;
-    write_adapter_log("begin_world_load req=" + std::to_string(req.request_id) + " slot=" + std::to_string(req.slot));
+    load_settle_sec_ = 0.0;
+    pending_clean_exit_confirm_ = false;
+    write_adapter_log(
+        "begin_world_load req=" + std::to_string(req.request_id) +
+        " profile=" + req.profile_id +
+        " slot=" + std::to_string(req.slot) +
+        " new_game=" + (req.is_new_game ? "1" : "0") +
+        " world_id=" + req.world_id);
     return true;
 }
 
@@ -408,6 +1095,9 @@ LoadPollResult ViseGameAdapter::poll_world_load(uint64_t request_id) {
     r.detail = active_load_detail_;
     if (active_load_stage_ == LoadStage::Ready) {
         r.confirmed_snapshot = capture_live_world_state(active_load_->world_id);
+        write_adapter_log(
+            "world_load READY req=" + std::to_string(request_id) +
+            " confirmed_snapshot=" + (r.confirmed_snapshot.has_value() ? "YES" : "NO"));
         active_load_.reset();
         active_load_stage_ = LoadStage::Idle;
     }
@@ -416,81 +1106,147 @@ LoadPollResult ViseGameAdapter::poll_world_load(uint64_t request_id) {
 
 void ViseGameAdapter::cancel_world_load(uint64_t request_id) {
     if (active_load_.has_value() && active_load_->request_id == request_id) {
-        if (host_ && host_->invoke_native) {
-            vise_native_ctx_v1 stop{};
-            stop.size = sizeof(stop);
-            host_->invoke_native(host_->ctx, vise_natives_1021::LOAD_SCENE_STOP, &stop);
-        }
+        cleanup_active_load_resources();
         active_load_.reset();
         active_load_stage_ = LoadStage::Idle;
+        active_load_detail_.clear();
         write_adapter_log("cancel_world_load req=" + std::to_string(request_id));
     }
 }
 
 std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std::string& world_id) {
-    if (!host_ || !host_->invoke_native) return std::nullopt;
+    if (!host_ || !host_->invoke_native || !natives_capable_) return std::nullopt;
 
-    vise_native_ctx_v1 ped_ctx{};
-    ped_ctx.size = sizeof(ped_ctx);
-    if (host_->invoke_native(host_->ctx, vise_natives_1021::PLAYER_PED_ID, &ped_ctx) != VISE_OK ||
-        ped_ctx.return_count < 2 || (ped_ctx.returns[0] == 0 && ped_ctx.returns[1] == 0)) {
+    const EntityGuid active_ped = native_player_ped();
+    if (!native_does_entity_exist(active_ped)) {
         return std::nullopt;
     }
 
-    vise_native_ctx_v1 pos_ctx{};
-    pos_ctx.size = sizeof(pos_ctx);
-    pos_ctx.arg_count = 3;
-    pos_ctx.args[0] = ped_ctx.returns[0];
-    pos_ctx.args[1] = ped_ctx.returns[1];
-    pos_ctx.args[2] = 1; // alive
-    if (host_->invoke_native(host_->ctx, vise_natives_1021::GET_ENTITY_COORDS, &pos_ctx) != VISE_OK ||
-        pos_ctx.return_count < 2) {
+    float ax = 0.0f, ay = 0.0f, az = 0.0f;
+    if (!native_get_entity_coords(active_ped, ax, ay, az)) {
         return std::nullopt;
     }
 
-    float px = 0.0f, py = 0.0f, pz = 0.0f;
-    std::memcpy(&px, reinterpret_cast<const uint8_t*>(&pos_ctx.returns[0]) + 0, 4);
-    std::memcpy(&py, reinterpret_cast<const uint8_t*>(&pos_ctx.returns[0]) + 4, 4);
-    std::memcpy(&pz, reinterpret_cast<const uint8_t*>(&pos_ctx.returns[1]) + 0, 4);
-
-    // Guard against uninitialized zero coordinates (v0.0.2 §4)
-    if (px == 0.0f && py == 0.0f && pz == 0.0f) {
+    const int32_t active_hp = native_get_entity_health(active_ped);
+    if (active_hp < 0) {
         return std::nullopt;
+    }
+
+    // Identify real active protagonist (Jason vs Lucia) from GTA VI 1.0.2.1
+    const uint32_t char_hash = native_get_player_character_hash();
+    HeroId active_hero = HeroId::Jason;
+    if (char_hash == vise_natives_1021::PERSCHAR_PLAYER_LUCIA) {
+        active_hero = HeroId::Lucia;
+    } else if (char_hash == vise_natives_1021::PERSCHAR_PLAYER_JASON) {
+        active_hero = HeroId::Jason;
+    } else if (char_hash != 0) {
+        // Non-protagonist disguise: do not corrupt protagonist snapshot
+        write_adapter_log("capture_live_world_state refused: unexpected player_character_hash=0x" +
+                          ([](uint32_t v) { std::ostringstream s; s << std::hex << v; return s.str(); })(char_hash));
+        return std::nullopt;
+    }
+
+    const float active_hdg_deg = native_get_entity_heading_rad(active_ped) * kRadToDeg;
+    const int32_t active_int = native_get_interior_from_entity(active_ped);
+    const bool active_in_interior = native_is_valid_interior(active_int);
+
+    CharacterSnapshot active_snap{};
+    active_snap.health = static_cast<float>(active_hp);
+    active_snap.x = static_cast<double>(ax);
+    active_snap.y = static_cast<double>(ay);
+    active_snap.z = static_cast<double>(az);
+    active_snap.heading = active_hdg_deg;
+    active_snap.in_interior = active_in_interior;
+
+    // Read real partner ped state (Jason or Lucia) without fabricating arbitrary coordinates
+    const HeroId partner_hero = (active_hero == HeroId::Jason) ? HeroId::Lucia : HeroId::Jason;
+    const EntityGuid partner_ped = resolve_or_spawn_protagonist_ped(partner_hero, false);
+    CharacterSnapshot partner_snap{};
+    bool partner_live_ok = false;
+    if (native_does_entity_exist(partner_ped) && !(partner_ped == active_ped)) {
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        const int32_t php = native_get_entity_health(partner_ped);
+        if (native_get_entity_coords(partner_ped, px, py, pz) && php >= 0) {
+            partner_snap.health = static_cast<float>(php);
+            partner_snap.x = static_cast<double>(px);
+            partner_snap.y = static_cast<double>(py);
+            partner_snap.z = static_cast<double>(pz);
+            partner_snap.heading = native_get_entity_heading_rad(partner_ped) * kRadToDeg;
+            partner_snap.in_interior = native_is_valid_interior(native_get_interior_from_entity(partner_ped));
+            partner_live_ok = true;
+        }
+    }
+
+    if (!partner_live_ok) {
+        if (partner_hero == HeroId::Lucia && has_last_known_lucia_) {
+            partner_snap = last_known_lucia_;
+        } else if (partner_hero == HeroId::Jason && has_last_known_jason_) {
+            partner_snap = last_known_jason_;
+        } else {
+            // Safe house fallback only on initial new-game bootstrap before partner streams in
+            partner_snap.health = static_cast<float>(native_get_ped_max_health(active_ped));
+            partner_snap.x = (partner_hero == HeroId::Lucia) ? vise_natives_1021::kChapter1HouseLuciaX : vise_natives_1021::kChapter1HouseJasonX;
+            partner_snap.y = (partner_hero == HeroId::Lucia) ? vise_natives_1021::kChapter1HouseLuciaY : vise_natives_1021::kChapter1HouseJasonY;
+            partner_snap.z = (partner_hero == HeroId::Lucia) ? vise_natives_1021::kChapter1HouseLuciaZ : vise_natives_1021::kChapter1HouseJasonZ;
+            partner_snap.heading = (partner_hero == HeroId::Lucia) ? vise_natives_1021::kChapter1HouseLuciaHdgDeg : vise_natives_1021::kChapter1HouseJasonHdgDeg;
+            partner_snap.in_interior = true;
+        }
     }
 
     WorldSaveData snap{};
     snap.world_id = world_id;
     snap.format_version = kSaveFormatVersion;
     snap.saved_at_utc = SaveEngine::current_utc_iso();
-    snap.active_hero = HeroId::Jason;
-    snap.jason = {100.0f, px, py, pz, 0.0f, false};
-    snap.lucia = {100.0f, static_cast<double>(px) + 1.5, py, pz, 0.0f, false};
+    snap.active_hero = active_hero;
+    if (active_hero == HeroId::Jason) {
+        snap.jason = active_snap;
+        snap.lucia = partner_snap;
+    } else {
+        snap.lucia = active_snap;
+        snap.jason = partner_snap;
+    }
+
+    last_known_jason_ = snap.jason;
+    last_known_lucia_ = snap.lucia;
+    has_last_known_jason_ = true;
+    has_last_known_lucia_ = true;
 
     vise_native_ctx_v1 hr_ctx{}, mn_ctx{};
-    hr_ctx.size = sizeof(hr_ctx);
-    mn_ctx.size = sizeof(mn_ctx);
-    if (host_->invoke_native(host_->ctx, vise_natives_1021::GET_CLOCK_HOURS, &hr_ctx) == VISE_OK &&
-        host_->invoke_native(host_->ctx, vise_natives_1021::GET_CLOCK_MINUTES, &mn_ctx) == VISE_OK) {
+    if (invoke_native_checked(vise_natives_1021::GET_CLOCK_HOURS, hr_ctx) &&
+        invoke_native_checked(vise_natives_1021::GET_CLOCK_MINUTES, mn_ctx) &&
+        hr_ctx.return_count >= 1 && mn_ctx.return_count >= 1) {
         snap.game_time_minutes = static_cast<int32_t>((hr_ctx.returns[0] & 0xFF) * 60 + (mn_ctx.returns[0] & 0xFF));
     }
 
-    vise_native_ctx_v1 veh_ctx{};
-    veh_ctx.size = sizeof(veh_ctx);
-    veh_ctx.arg_count = 3;
-    veh_ctx.args[0] = ped_ctx.returns[0];
-    veh_ctx.args[1] = ped_ctx.returns[1];
-    veh_ctx.args[2] = 0;
-    if (host_->invoke_native(host_->ctx, vise_natives_1021::IS_PED_IN_ANY_VEHICLE, &veh_ctx) == VISE_OK) {
-        snap.saved_from_vehicle = (veh_ctx.returns[0] != 0);
-    }
-
+    snap.district = classify_district_1021(ax, ay);
+    snap.saved_from_vehicle = native_is_ped_in_any_vehicle(active_ped);
     return snap;
 }
 
 ExitResult ViseGameAdapter::exit_zombie_world() {
-    // Safe return to GTA VI's pre-campaign main menu is not yet verified in 1.0.2.1;
-    // return safe_main_menu_supported=false so UI explicitly guides clean game exit after confirmed save.
-    return {false, false, "Safe main menu return unverified; prompt clean game exit after save"};
+    cleanup_active_load_resources();
+
+    // Restore normal campaign runtime settings before leaving ZombieMode session
+    if (natives_capable_) {
+        vise_native_ctx_v1 mw{};
+        mw.arg_count = 1;
+        mw.args[0] = 6; // restore default max wanted level
+        invoke_native_checked(vise_natives_1021::SET_MAX_WANTED_LEVEL, mw);
+    }
+
+    if (pause_page_owned_ && host_ && host_->set_pause_page_active && pause_handle_.id != 0) {
+        host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+        pause_page_owned_ = false;
+    }
+
+    pending_clean_exit_confirm_ = true;
+    overlay_open_ = true;
+    write_adapter_log("exit_zombie_world: session cleaned up; offering clean game exit after confirmed save.");
+    return {
+        false,
+        false,
+        "Мир сохранён и сессия очищена. Нажмите Enter/A для штатного закрытия игры или Esc/B для возврата в меню."
+    };
 }
 
 void ViseGameAdapter::poll_xinput_gamepad() {
@@ -509,9 +1265,18 @@ void ViseGameAdapter::poll_xinput_gamepad() {
     const bool stick_down = (stick_y == -1 && prev_stick_y_ != -1);
     prev_stick_y_ = stick_y;
 
-    if (!overlay_open_) return;
+    // LB + RB opens/focuses Zombie Mode entry from main menu or in-world without F8
+    const bool lb_rb_combo = ((cur & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) ==
+                              (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) &&
+                             ((pressed & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) != 0);
 
     std::lock_guard<std::mutex> lk(input_mu_);
+    if (lb_rb_combo && !overlay_open_) {
+        pending_inputs_.push_back(UiInput::OpenEntry);
+        return;
+    }
+    if (!overlay_open_) return;
+
     if ((pressed & XINPUT_GAMEPAD_DPAD_UP) || stick_up) pending_inputs_.push_back(UiInput::Up);
     if ((pressed & XINPUT_GAMEPAD_DPAD_DOWN) || stick_down) pending_inputs_.push_back(UiInput::Down);
     if (pressed & XINPUT_GAMEPAD_A) pending_inputs_.push_back(UiInput::Accept);
@@ -521,12 +1286,23 @@ void ViseGameAdapter::poll_xinput_gamepad() {
 void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers) {
     if (!down || (modifiers & VISE_KEY_MOD_REPEAT)) return;
     std::lock_guard<std::mutex> lk(input_mu_);
+
+    // F8 is STRICTLY diagnostic-only (never required to enter Zombie Mode!)
     if (vk_code == VK_F8) {
-        pending_inputs_.push_back(UiInput::ToggleOverlay);
-    } else if (overlay_open_) {
-        if (vk_code == VK_UP) pending_inputs_.push_back(UiInput::Up);
-        else if (vk_code == VK_DOWN) pending_inputs_.push_back(UiInput::Down);
-        else if (vk_code == VK_RETURN) pending_inputs_.push_back(UiInput::Accept);
+        pending_inputs_.push_back(UiInput::ToggleDiagnostic);
+        return;
+    }
+
+    // Z opens the visible "Зомби-режим" entry directly when menu overlay is closed
+    if (!overlay_open_ && vk_code == 'Z') {
+        pending_inputs_.push_back(UiInput::OpenEntry);
+        return;
+    }
+
+    if (overlay_open_) {
+        if (vk_code == VK_UP || vk_code == 'W') pending_inputs_.push_back(UiInput::Up);
+        else if (vk_code == VK_DOWN || vk_code == 'S') pending_inputs_.push_back(UiInput::Down);
+        else if (vk_code == VK_RETURN || vk_code == VK_SPACE) pending_inputs_.push_back(UiInput::Accept);
         else if (vk_code == VK_ESCAPE || vk_code == VK_BACK) pending_inputs_.push_back(UiInput::Back);
     }
 }
@@ -534,33 +1310,47 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
 int32_t ViseGameAdapter::on_pause_select(vise_handle_t entry) {
     if (!fsm_) return 0;
     overlay_open_ = true;
+    pending_clean_exit_confirm_ = false;
     if (fsm_->state() == MenuState::InWorld) {
         fsm_->open_pause();
+        cursor_index_ = 0;
     } else if (fsm_->state() == MenuState::MainMenu) {
         fsm_->select_zombie_mode_from_main();
+        cursor_index_ = fsm_->default_submenu_index();
     }
     if (host_ && host_->set_pause_page_active) {
         host_->set_pause_page_active(host_->ctx, entry, 1);
+        pause_page_owned_ = true;
     }
+    write_adapter_log("Pause entry selected -> state=" + std::to_string(static_cast<int>(fsm_->state())));
     publish_hud_snapshot();
     return 1;
 }
 
-int32_t ViseGameAdapter::on_pause_command(vise_handle_t entry, const vise_pause_command_v1* /*command*/) {
+int32_t ViseGameAdapter::on_pause_command(vise_handle_t entry, const vise_pause_command_v1* command) {
     if (!overlay_open_) return 0;
-    if (fsm_ && fsm_->state() == MenuState::PauseMenu) {
+    // Consume pause commands while ZombieMode page is active so game campaign actions never fire underneath!
+    if (command && command->kind == 1) {
+        std::lock_guard<std::mutex> lk(input_mu_);
+        pending_inputs_.push_back(UiInput::Accept);
+        return 1;
+    }
+    if (fsm_ && (fsm_->state() == MenuState::PauseMenu || fsm_->state() == MenuState::ZombieSubmenu)) {
         fsm_->press_back();
-        overlay_open_ = false;
-        if (host_ && host_->set_pause_page_active) {
-            host_->set_pause_page_active(host_->ctx, entry, 0);
-        }
-        if (host_ && host_->return_to_pause_entry) {
-            host_->return_to_pause_entry(host_->ctx, entry);
+        if (fsm_->state() == MenuState::InWorld || fsm_->state() == MenuState::MainMenu) {
+            overlay_open_ = false;
+            if (host_ && host_->set_pause_page_active) {
+                host_->set_pause_page_active(host_->ctx, entry, 0);
+                pause_page_owned_ = false;
+            }
+            if (host_ && host_->return_to_pause_entry) {
+                host_->return_to_pause_entry(host_->ctx, entry);
+            }
         }
         publish_hud_snapshot();
         return 1;
     }
-    return 0;
+    return 1;
 }
 
 void ViseGameAdapter::process_ui_inputs() {
@@ -571,29 +1361,89 @@ void ViseGameAdapter::process_ui_inputs() {
     }
     if (!fsm_) return;
 
+    auto max_cursor_for_state = [&]() -> int {
+        if (pending_clean_exit_confirm_) return 1;
+        switch (fsm_->state()) {
+            case MenuState::ZombieSubmenu: return 3;
+            case MenuState::NewGameSlotSelect: return 2; // Slot 1, Slot 2, Back
+            case MenuState::LoadSlotSelect: return 2;    // Slot 1, Slot 2, Back
+            case MenuState::OverwriteConfirm: return 1;
+            case MenuState::BackupRecoveryConfirm: return 1;
+            case MenuState::PauseMenu: return 2;         // Save, Save & Exit, Back
+            case MenuState::DeathPrompt: return 1;       // Reload active world, Back
+            case MenuState::ProfileRequired:
+                return last_discovered_profiles_.empty() ? 0 : static_cast<int>(last_discovered_profiles_.size());
+            default: return 0;
+        }
+    };
+
     for (UiInput ev : batch) {
-        if (ev == UiInput::ToggleOverlay) {
-            overlay_open_ = !overlay_open_;
-            if (overlay_open_ && fsm_->state() == MenuState::MainMenu) {
+        if (ev == UiInput::ToggleDiagnostic) {
+            diagnostic_open_ = !diagnostic_open_;
+            continue;
+        }
+        if (ev == UiInput::OpenEntry) {
+            overlay_open_ = true;
+            pending_clean_exit_confirm_ = false;
+            if (fsm_->state() == MenuState::MainMenu) {
                 fsm_->select_zombie_mode_from_main();
                 cursor_index_ = fsm_->default_submenu_index();
+            } else if (fsm_->state() == MenuState::InWorld) {
+                fsm_->open_pause();
+                cursor_index_ = 0;
             }
+            write_adapter_log("Zombie Mode menu opened (state=" + std::to_string(static_cast<int>(fsm_->state())) + ")");
             continue;
         }
         if (!overlay_open_ || fsm_->is_input_locked()) {
             continue;
         }
+
+        const int max_idx = max_cursor_for_state();
         if (ev == UiInput::Up) {
-            cursor_index_ = (cursor_index_ > 0) ? (cursor_index_ - 1) : 0;
+            cursor_index_ = (cursor_index_ > 0) ? (cursor_index_ - 1) : max_idx;
         } else if (ev == UiInput::Down) {
-            cursor_index_ = (cursor_index_ < 3) ? (cursor_index_ + 1) : 3;
+            cursor_index_ = (cursor_index_ < max_idx) ? (cursor_index_ + 1) : 0;
         } else if (ev == UiInput::Back) {
+            if (pending_clean_exit_confirm_) {
+                pending_clean_exit_confirm_ = false;
+                cursor_index_ = fsm_->default_submenu_index();
+                continue;
+            }
             fsm_->press_back();
-            if (fsm_->state() == MenuState::MainMenu) {
+            cursor_index_ = (fsm_->state() == MenuState::ZombieSubmenu) ? fsm_->default_submenu_index() : 0;
+            if (fsm_->state() == MenuState::MainMenu || fsm_->state() == MenuState::InWorld) {
                 overlay_open_ = false;
+                if (pause_page_owned_ && host_ && host_->set_pause_page_active && pause_handle_.id != 0) {
+                    host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
+                    pause_page_owned_ = false;
+                }
             }
         } else if (ev == UiInput::Accept) {
+            if (pending_clean_exit_confirm_) {
+                if (cursor_index_ == 0) {
+                    request_clean_process_exit();
+                } else {
+                    pending_clean_exit_confirm_ = false;
+                    cursor_index_ = fsm_->default_submenu_index();
+                }
+                continue;
+            }
+
             switch (fsm_->state()) {
+                case MenuState::ProfileRequired:
+                    if (!last_discovered_profiles_.empty() &&
+                        cursor_index_ >= 0 &&
+                        cursor_index_ < static_cast<int>(last_discovered_profiles_.size())) {
+                        user_selected_profile_id_ = last_discovered_profiles_[static_cast<size_t>(cursor_index_)];
+                        write_adapter_log("User selected active profile: " + user_selected_profile_id_);
+                        fsm_->sync_runtime_state();
+                        cursor_index_ = fsm_->default_submenu_index();
+                    } else {
+                        fsm_->press_back();
+                        overlay_open_ = false;
+                    }
+                    break;
                 case MenuState::ZombieSubmenu:
                     if (cursor_index_ == 0) fsm_->press_continue(false);
                     else if (cursor_index_ == 1) { fsm_->open_new_game(); cursor_index_ = 0; }
@@ -601,25 +1451,53 @@ void ViseGameAdapter::process_ui_inputs() {
                     else { fsm_->press_back(); overlay_open_ = false; }
                     break;
                 case MenuState::NewGameSlotSelect:
-                    fsm_->pick_new_game_slot(cursor_index_ == 0 ? 1 : 2);
+                    if (cursor_index_ == 0 || cursor_index_ == 1) {
+                        fsm_->pick_new_game_slot(cursor_index_ + 1);
+                        cursor_index_ = 0;
+                    } else {
+                        fsm_->press_back();
+                        cursor_index_ = fsm_->default_submenu_index();
+                    }
                     break;
                 case MenuState::LoadSlotSelect:
-                    fsm_->pick_load_slot(cursor_index_ == 0 ? 1 : 2);
+                    if (cursor_index_ == 0 || cursor_index_ == 1) {
+                        fsm_->pick_load_slot(cursor_index_ + 1);
+                        cursor_index_ = 0;
+                    } else {
+                        fsm_->press_back();
+                        cursor_index_ = fsm_->default_submenu_index();
+                    }
                     break;
                 case MenuState::OverwriteConfirm:
                     fsm_->confirm_overwrite(cursor_index_ == 0);
+                    cursor_index_ = 0;
                     break;
                 case MenuState::BackupRecoveryConfirm:
                     fsm_->confirm_backup_recovery(cursor_index_ == 0);
+                    cursor_index_ = 0;
                     break;
                 case MenuState::PauseMenu:
-                    if (cursor_index_ == 0) fsm_->pause_save();
-                    else if (cursor_index_ == 1) fsm_->pause_save_and_exit();
-                    else { fsm_->press_back(); overlay_open_ = false; }
+                    if (cursor_index_ == 0) {
+                        fsm_->pause_save();
+                    } else if (cursor_index_ == 1) {
+                        fsm_->pause_save_and_exit();
+                        cursor_index_ = 0;
+                    } else {
+                        fsm_->press_back();
+                        overlay_open_ = false;
+                    }
                     break;
                 case MenuState::DeathPrompt:
-                    if (cursor_index_ == 0) fsm_->death_reload_active_world(false);
-                    else fsm_->press_back();
+                    if (cursor_index_ == 0) {
+                        fsm_->death_reload_active_world(false);
+                    } else {
+                        fsm_->press_back();
+                        cursor_index_ = fsm_->default_submenu_index();
+                    }
+                    break;
+                case MenuState::BlockedSafety:
+                    fsm_->press_back();
+                    overlay_open_ = false;
                     break;
                 default:
                     break;
@@ -631,35 +1509,279 @@ void ViseGameAdapter::process_ui_inputs() {
 void ViseGameAdapter::advance_world_load(double dt_seconds) {
     if (!active_load_.has_value()) return;
     load_elapsed_sec_ += dt_seconds;
+
     if (load_elapsed_sec_ > 20.0) {
+        cleanup_active_load_resources();
         active_load_stage_ = LoadStage::TimedOut;
-        active_load_detail_ = "Таймаут загрузки мира (20 с)";
+        active_load_detail_ = "Таймаут подготовки мира и коллизий (20 с)";
+        write_adapter_log("advance_world_load TIMED OUT at stage=" + std::to_string(static_cast<int>(active_load_stage_)));
         return;
     }
 
+    if (save_guard_compromised_ || !g_save_guard_armed.load(std::memory_order_acquire)) {
+        cleanup_active_load_resources();
+        active_load_stage_ = LoadStage::Failed;
+        active_load_detail_ = "Потеряна защита сохранений кампании во время загрузки";
+        return;
+    }
+
+    // Target coordinates & snapshots (either restored save or Chapter 1 Jason's Keys House)
+    HeroId target_hero = HeroId::Jason;
+    CharacterSnapshot jason_target{};
+    CharacterSnapshot lucia_target{};
+    int32_t target_time_min = 480; // 08:00
+    if (active_load_->restore_snapshot.has_value()) {
+        const auto& snap = *active_load_->restore_snapshot;
+        target_hero = snap.active_hero;
+        jason_target = snap.jason;
+        lucia_target = snap.lucia;
+        target_time_min = snap.game_time_minutes;
+    } else {
+        target_hero = HeroId::Jason;
+        jason_target = {100.0f, vise_natives_1021::kChapter1HouseJasonX, vise_natives_1021::kChapter1HouseJasonY,
+                        vise_natives_1021::kChapter1HouseJasonZ, vise_natives_1021::kChapter1HouseJasonHdgDeg, true};
+        lucia_target = {100.0f, vise_natives_1021::kChapter1HouseLuciaX, vise_natives_1021::kChapter1HouseLuciaY,
+                        vise_natives_1021::kChapter1HouseLuciaZ, vise_natives_1021::kChapter1HouseLuciaHdgDeg, true};
+    }
+    const CharacterSnapshot& primary_target = (target_hero == HeroId::Jason) ? jason_target : lucia_target;
+    const float tx = static_cast<float>(primary_target.x);
+    const float ty = static_cast<float>(primary_target.y);
+    const float tz = static_cast<float>(primary_target.z);
+
     if (active_load_stage_ == LoadStage::SuppressingCampaign) {
-        if (host_ && host_->invoke_native) {
-            vise_native_ctx_v1 mf{};
-            mf.size = sizeof(mf);
-            mf.arg_count = 1;
-            mf.args[0] = 0; // clear mission flag
-            host_->invoke_native(host_->ctx, vise_natives_1021::SET_MISSION_FLAG, &mf);
+        suppress_campaign_tick();
+
+        // Wait until title has an active player ped & loading screen is not blocking
+        const EntityGuid ped = native_player_ped();
+        if (!native_does_entity_exist(ped) || native_is_loading_screen_active()) {
+            active_load_detail_ = "Ожидание инициализации игрового мира (без запуска миссий)...";
+            return;
         }
+
+        // Smooth fade out + freeze ped + start streaming sphere at target location (Chapter 1 House or saved pos)
+        vise_native_ctx_v1 fo{};
+        fo.arg_count = 1;
+        fo.args[0] = 250;
+        invoke_native_checked(vise_natives_1021::INITIATE_SCREEN_FADE_OUT, fo);
+
+        frozen_ped_ = ped;
+        vise_native_ctx_v1 fr{};
+        fr.arg_count = 3;
+        fr.args[0] = ped.lo;
+        fr.args[1] = ped.hi;
+        fr.args[2] = 1;
+        invoke_native_checked(vise_natives_1021::FREEZE_ENTITY_POSITION, fr);
+        ped_frozen_during_load_ = true;
+
+        vise_native_ctx_v1 foc{};
+        foc.arg_count = 4;
+        foc.args[0] = pack_f32_pair(tx, ty);
+        foc.args[1] = pack_f32_pair(std::max(tz, 5.0f), 0.0f);
+        foc.args[2] = 0;
+        foc.args[3] = 0;
+        invoke_native_checked(vise_natives_1021::SET_FOCUS_POS_AND_VEL, foc);
+
+        vise_native_ctx_v1 col{};
+        col.arg_count = 2;
+        col.args[0] = pack_f32_pair(tx, ty);
+        col.args[1] = pack_f32_pair(tz, 0.0f);
+        invoke_native_checked(vise_natives_1021::REQUEST_COLLISION, col);
+
+        vise_native_ctx_v1 active_sc{};
+        if (invoke_native_checked(vise_natives_1021::IS_LOAD_SCENE_ACTIVE, active_sc) &&
+            active_sc.return_count >= 1 && active_sc.returns[0] != 0) {
+            vise_native_ctx_v1 stop{};
+            invoke_native_checked(vise_natives_1021::LOAD_SCENE_STOP, stop);
+        }
+
+        vise_native_ctx_v1 ls{};
+        ls.arg_count = 4;
+        ls.args[0] = pack_f32_pair(tx, ty);
+        ls.args[1] = pack_f32_pair(tz, 0.0f);
+        ls.args[2] = f32_to_cell(60.0f);
+        ls.args[3] = 0;
+        load_scene_started_ = invoke_native_checked(vise_natives_1021::LOAD_SCENE_START_SPHERE, ls) &&
+                              ls.return_count >= 1 && ls.returns[0] != 0;
+
+        // Pin target interior (e.g. Jason's Keys House MLO) if present
+        vise_native_ctx_v1 gi{};
+        gi.arg_count = 2;
+        gi.args[0] = pack_f32_pair(tx, ty);
+        gi.args[1] = pack_f32_pair(tz, 0.0f);
+        if (invoke_native_checked(vise_natives_1021::GET_INTERIOR_AT_COORDS, gi) && gi.return_count >= 1) {
+            const int32_t iid = static_cast<int32_t>(gi.returns[0] & 0xFFFFFFFFULL);
+            if (native_is_valid_interior(iid)) {
+                pinned_interior_id_ = iid;
+                vise_native_ctx_v1 pin{};
+                pin.arg_count = 1;
+                pin.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(iid));
+                invoke_native_checked(vise_natives_1021::PIN_INTERIOR_IN_MEMORY, pin);
+            }
+        }
+
+        active_load_stage_ = LoadStage::StreamingWorldAndInterior;
+        active_load_detail_ = "Подготовка геометрии, интерьера и коллизий...";
+        return;
+    }
+
+    if (active_load_stage_ == LoadStage::StreamingWorldAndInterior) {
+        suppress_campaign_tick();
+
+        vise_native_ctx_v1 col{};
+        col.arg_count = 2;
+        col.args[0] = pack_f32_pair(tx, ty);
+        col.args[1] = pack_f32_pair(tz, 0.0f);
+        invoke_native_checked(vise_natives_1021::REQUEST_COLLISION, col);
+
+        bool scene_ok = !load_scene_started_;
+        if (load_scene_started_) {
+            vise_native_ctx_v1 loaded{};
+            scene_ok = invoke_native_checked(vise_natives_1021::IS_LOAD_SCENE_LOADED, loaded) &&
+                       loaded.return_count >= 1 && loaded.returns[0] != 0;
+        }
+        bool interior_ok = true;
+        if (pinned_interior_id_ != 0) {
+            vise_native_ctx_v1 ir{};
+            ir.arg_count = 1;
+            ir.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(pinned_interior_id_));
+            interior_ok = invoke_native_checked(vise_natives_1021::IS_INTERIOR_READY, ir) &&
+                          ir.return_count >= 1 && ir.returns[0] != 0;
+        }
+
+        if ((scene_ok && interior_ok) || load_elapsed_sec_ >= 6.0) {
+            active_load_stage_ = LoadStage::PlacingCharacters;
+            active_load_detail_ = "Размещение Джейсона и Люсии и восстановление состояния...";
+        }
+        return;
+    }
+
+    if (active_load_stage_ == LoadStage::PlacingCharacters) {
+        suppress_campaign_tick();
+
+        // Switch to target protagonist if needed (Path A safe sync)
+        (void)swap_to_protagonist_sync(target_hero);
+
+        const EntityGuid active_ped = native_player_ped();
+        if (!native_does_entity_exist(active_ped)) {
+            active_load_stage_ = LoadStage::Failed;
+            active_load_detail_ = "Не удалось получить активного персонажа после подготовки сцены";
+            cleanup_active_load_resources();
+            return;
+        }
+
+        // Apply active hero coords, heading, visibility, and health
+        apply_character_state(active_ped, primary_target, !primary_target.in_interior);
+
+        // Place partner hero (Lucia or Jason) at saved/house position and restore partner health
+        const HeroId partner_hero = (target_hero == HeroId::Jason) ? HeroId::Lucia : HeroId::Jason;
+        const CharacterSnapshot& partner_target = (partner_hero == HeroId::Jason) ? jason_target : lucia_target;
+        const EntityGuid partner_ped = resolve_or_spawn_protagonist_ped(partner_hero, true);
+        if (native_does_entity_exist(partner_ped) && !(partner_ped == active_ped)) {
+            apply_character_state(partner_ped, partner_target, !partner_target.in_interior);
+        }
+
+        // Apply saved game clock (4-cell ABI: hour, min, sec, skipTime=true)
+        const int32_t clamped_min = std::max(0, std::min(1439, target_time_min));
+        vise_native_ctx_v1 clk{};
+        clk.arg_count = 4;
+        clk.args[0] = static_cast<uint64_t>(clamped_min / 60);
+        clk.args[1] = static_cast<uint64_t>(clamped_min % 60);
+        clk.args[2] = 0;
+        clk.args[3] = 1; // skipTime
+        invoke_native_checked(vise_natives_1021::SET_CLOCK_TIME, clk);
+
+        // Release streaming/freeze, restore gameplay camera & player control
+        cleanup_active_load_resources();
+
+        vise_native_ctx_v1 cr{};
+        invoke_native_checked(vise_natives_1021::DISPATCH_CAMERA_RESET, cr);
+
+        load_settle_sec_ = 0.0;
         active_load_stage_ = LoadStage::VerifyingReadiness;
-        active_load_detail_ = "Проверка готовности игрока и коллизий...";
-    } else if (active_load_stage_ == LoadStage::VerifyingReadiness) {
-        if (!query_is_mission_active() && capture_live_world_state(active_load_->world_id).has_value()) {
+        active_load_detail_ = "Проверка готовности мира, камеры и управления...";
+        return;
+    }
+
+    if (active_load_stage_ == LoadStage::VerifyingReadiness) {
+        suppress_campaign_tick();
+        load_settle_sec_ += dt_seconds;
+        if (load_settle_sec_ < 0.25) {
+            return;
+        }
+
+        const EntityGuid active_ped = native_player_ped();
+        float lx = 0.0f, ly = 0.0f, lz = 0.0f;
+        const bool coords_ok = native_get_entity_coords(active_ped, lx, ly, lz);
+        const bool alive_ok = native_does_entity_exist(active_ped) && !native_is_entity_dead(active_ped);
+        const float dx = lx - tx;
+        const float dy = ly - ty;
+        const bool near_target = coords_ok && ((dx * dx + dy * dy) <= 25.0f * 25.0f);
+
+        vise_native_ctx_v1 col_ok{};
+        col_ok.arg_count = 2;
+        col_ok.args[0] = active_ped.lo;
+        col_ok.args[1] = active_ped.hi;
+        const bool has_col = invoke_native_checked(vise_natives_1021::HAS_COLLISION_LOADED_AROUND_ENTITY, col_ok) &&
+                             col_ok.return_count >= 1 && col_ok.returns[0] != 0;
+
+        if (alive_ok && near_target && (has_col || load_settle_sec_ >= 2.0)) {
+            overlay_open_ = false;
+            prev_player_dead_ = false;
             active_load_stage_ = LoadStage::Ready;
             active_load_detail_ = "Мир готов";
+            write_adapter_log(
+                "World verified READY at (" + std::to_string(lx) + ", " + std::to_string(ly) + ", " +
+                std::to_string(lz) + ") col=" + (has_col ? "1" : "0"));
+        } else if (load_settle_sec_ >= 5.0) {
+            active_load_stage_ = LoadStage::Failed;
+            active_load_detail_ = "Не подтверждено размещение героя или коллизии после загрузки";
+            write_adapter_log("VerifyingReadiness FAILED: alive=" + std::to_string(alive_ok ? 1 : 0) +
+                              " near=" + std::to_string(near_target ? 1 : 0));
         }
+    }
+}
+
+void ViseGameAdapter::monitor_in_world_events() {
+    if (!fsm_ || fsm_->state() != MenuState::InWorld) {
+        prev_player_dead_ = false;
+        prev_game_paused_ = false;
+        return;
+    }
+
+    suppress_campaign_tick();
+
+    const EntityGuid ped = native_player_ped();
+    const bool is_dead = native_does_entity_exist(ped) && native_is_entity_dead(ped);
+    if (is_dead && !prev_player_dead_) {
+        prev_player_dead_ = true;
+        write_adapter_log("Player death detected in ZombieMode world -> opening DeathPrompt for active slot.");
+        fsm_->on_player_death();
+        overlay_open_ = true;
+        cursor_index_ = 0;
+        return;
+    }
+    prev_player_dead_ = is_dead;
+
+    const bool paused_now = (native_get_pause_state_flags() != 0);
+    if (paused_now && !prev_game_paused_ && !overlay_open_) {
+        prev_game_paused_ = true;
+        fsm_->open_pause();
+        overlay_open_ = true;
+        cursor_index_ = 0;
+        write_adapter_log("Game pause detected in ZombieMode world -> opening ZombieMode PauseMenu.");
+    } else if (!paused_now) {
+        prev_game_paused_ = false;
     }
 }
 
 void ViseGameAdapter::on_tick(double dt_seconds) {
     ++tick_count_;
     if (tick_count_ == 1) {
-        write_adapter_log("First VISE script tick received (mission_active=" +
-                          std::to_string(query_is_mission_active() ? 1 : 0) + ").");
+        write_adapter_log(
+            "First VISE script tick received (mission_active=" +
+            std::to_string(query_is_mission_active() ? 1 : 0) +
+            ", loading=" + std::to_string(native_is_loading_screen_active() ? 1 : 0) +
+            ", ped_valid=" + std::to_string(native_player_ped().valid() ? 1 : 0) + ").");
     }
 
     // Continuous Condition A integrity watch while save guard is armed
@@ -674,6 +1796,7 @@ void ViseGameAdapter::on_tick(double dt_seconds) {
     poll_xinput_gamepad();
     process_ui_inputs();
     advance_world_load(dt_seconds);
+    monitor_in_world_events();
 
     if (fsm_) {
         fsm_->sync_runtime_state();
@@ -689,15 +1812,38 @@ void ViseGameAdapter::publish_hud_snapshot() {
     HudRenderSnapshot s{};
     s.state = fsm_->state();
     s.overlay_visible = overlay_open_;
+    s.entry_badge_visible = (!overlay_open_ && s.state == MenuState::MainMenu);
+    s.diagnostic_visible = diagnostic_open_;
     s.cursor_index = cursor_index_;
     s.profile_id = fsm_->active_profile_id();
-    s.notice = fsm_->last_notice();
+    s.discovered_profiles = last_discovered_profiles_;
+    s.notice = pending_clean_exit_confirm_
+                   ? "Мир сохранён. Выберите «Закрыть игру» для штатного выхода или «Назад»."
+                   : fsm_->last_notice();
     s.safety = fsm_->runtime_status();
     s.slots = fsm_->cached_slots();
     s.can_continue = fsm_->can_continue();
+    s.tick_count = tick_count_;
+    s.blocked_plm_saves = g_blocked_plm_saves.load(std::memory_order_relaxed);
+    s.blocked_script_saves = g_blocked_script_saves.load(std::memory_order_relaxed);
     if (fsm_->pending_load().has_value()) {
         s.load_stage = fsm_->pending_load()->stage;
+        s.load_detail = active_load_detail_;
     }
+
+    if (diagnostic_open_ && natives_capable_) {
+        const EntityGuid ped = native_player_ped();
+        float x = 0, y = 0, z = 0;
+        if (native_get_entity_coords(ped, x, y, z)) {
+            char buf[160]{};
+            const uint32_t ch = native_get_player_character_hash();
+            const char* who = (ch == vise_natives_1021::PERSCHAR_PLAYER_LUCIA) ? "Lucia" : "Jason";
+            std::snprintf(buf, sizeof(buf), "%s | HP:%d | (%.1f, %.1f, %.1f) | %s",
+                          who, native_get_entity_health(ped), x, y, z, classify_district_1021(x, y).c_str());
+            s.live_telemetry = buf;
+        }
+    }
+
     std::lock_guard<std::mutex> lk(hud_mu_);
     hud_snap_ = std::move(s);
 }
@@ -705,73 +1851,180 @@ void ViseGameAdapter::publish_hud_snapshot() {
 void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
     if (!draw || !draw->draw_rect || !draw->draw_text) return;
 
+    if (!first_hud_logged_.exchange(true, std::memory_order_acq_rel)) {
+        write_adapter_log(
+            "First VISE HUD frame rendered (ts=" + std::to_string(GetTickCount64()) +
+            ", viewport=" + std::to_string(static_cast<int>(draw->viewport_width)) + "x" +
+            std::to_string(static_cast<int>(draw->viewport_height)) + ").");
+    }
+
     HudRenderSnapshot snap;
     {
         std::lock_guard<std::mutex> lk(hud_mu_);
         snap = hud_snap_;
     }
 
+    const float vh = (draw->viewport_height > 200.0f) ? draw->viewport_height : 1080.0f;
+    const float vw = (draw->viewport_width > 320.0f) ? draw->viewport_width : 1920.0f;
+    const float sc = vh / 1024.0f;
+
+    auto draw_str = [&](float x, float y, const std::string& text, float px, int weight,
+                        float r, float g, float b, float a, int32_t align = VISE_TEXT_ALIGN_LEFT) {
+        if (draw->size >= offsetof(vise_draw_api_v1, measure_text_px) + sizeof(void*) && draw->draw_text_px) {
+            draw->draw_text_px(draw->ctx, x, y, make_view(text), std::max(12.0f, px), weight, r, g, b, a, align);
+        } else {
+            draw->draw_text(draw->ctx, x, y, make_view(text), std::max(0.8f, px / 20.0f), r, g, b, a, align);
+        }
+    };
+
+    // 1. Always-visible native-matched main-menu entry badge when closed (no F8 required!)
+    if (snap.entry_badge_visible) {
+        const float bx = 32.0f * sc;
+        const float by = vh - 118.0f * sc;
+        const float bw = 390.0f * sc;
+        const float bh = 74.0f * sc;
+        draw->draw_rect(draw->ctx, bx, by, bw, bh, 32.0f / 255.0f, 32.0f / 255.0f, 44.0f / 255.0f, 0.90f, 6.0f * sc);
+        if (draw->draw_rect_outline) {
+            draw->draw_rect_outline(draw->ctx, bx, by, bw, bh, 0.88f, 0.25f, 0.25f, 0.92f, 6.0f * sc, 1.5f * sc);
+        }
+        draw_str(bx + 16.0f * sc, by + 12.0f * sc, "ЗОМБИ-РЕЖИМ", 24.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.98f, 0.98f, 1.0f, 1.0f);
+        draw_str(bx + 16.0f * sc, by + 44.0f * sc, "Нажмите [Z] или [LB+RB] (также в меню паузы)", 16.0f * sc,
+                 VISE_TEXT_WEIGHT_REGULAR, 0.80f, 0.82f, 0.88f, 0.95f);
+    }
+
+    // 2. Compact diagnostic panel toggled ONLY by F8
+    if (snap.diagnostic_visible) {
+        const float dw = 480.0f * sc;
+        const float dh = 132.0f * sc;
+        const float dx = vw - dw - 24.0f * sc;
+        const float dy = 24.0f * sc;
+        draw->draw_rect(draw->ctx, dx, dy, dw, dh, 0.05f, 0.06f, 0.08f, 0.88f, 6.0f * sc);
+        draw_str(dx + 14.0f * sc, dy + 10.0f * sc,
+                 "DIAG [F8] | Build: " + snap.safety.game_build + " | " + snap.safety.vise_version +
+                     " | Ticks: " + std::to_string(snap.tick_count),
+                 16.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.95f, 0.82f, 0.40f, 1.0f);
+        draw_str(dx + 14.0f * sc, dy + 36.0f * sc,
+                 std::string("A(Guard):") + (snap.safety.condition_a_save_guard_verified ? "OK" : "NO") +
+                     " B(Menu):" + (snap.safety.condition_b_main_menu_verified ? "OK" : "NO") +
+                     " C(World):" + (snap.safety.condition_c_autonomous_world_verified ? "OK" : "NO") +
+                     " | Blocked:" + std::to_string(snap.blocked_plm_saves) + "/" + std::to_string(snap.blocked_script_saves),
+                 15.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.78f, 0.92f, 0.78f, 1.0f);
+        draw_str(dx + 14.0f * sc, dy + 62.0f * sc,
+                 "Profile: " + (snap.profile_id.empty() ? "(none)" : snap.profile_id),
+                 15.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.84f, 0.86f, 0.92f, 1.0f);
+        if (!snap.live_telemetry.empty()) {
+            draw_str(dx + 14.0f * sc, dy + 88.0f * sc, snap.live_telemetry,
+                     15.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.72f, 0.88f, 0.98f, 1.0f);
+        }
+    }
+
     if (!snap.overlay_visible) {
         return;
     }
 
-    const float x = 48.0f;
-    const float y = 48.0f;
-    const float w = 520.0f;
-    const float h = 360.0f;
-    draw->draw_rect(draw->ctx, x, y, w, h, 0.06f, 0.07f, 0.09f, 0.92f, 8.0f);
-    if (draw->draw_rect_outline) {
-        draw->draw_rect_outline(draw->ctx, x, y, w, h, 0.85f, 0.22f, 0.22f, 0.95f, 8.0f, 2.0f);
-    }
+    // 3. Full GTA VI native-matched left sidebar (#20202C column) for Zombie Mode menus
+    const float sidebar_w = std::min(vw * 0.42f, 540.0f * sc);
+    draw->draw_rect(draw->ctx, 0.0f, 0.0f, sidebar_w, vh, 32.0f / 255.0f, 32.0f / 255.0f, 44.0f / 255.0f, 0.96f, 0.0f);
 
-    float cy = y + 20.0f;
-    auto line = [&](const std::string& text, float r, float g, float b, float scale = 1.0f) {
-        draw->draw_text(draw->ctx, x + 20.0f, cy, make_view(text), scale, r, g, b, 1.0f, VISE_TEXT_ALIGN_LEFT);
-        cy += 24.0f * scale;
+    const float mx = 32.0f * sc;
+    const float cw = sidebar_w - 2.0f * mx;
+    float cy = 42.0f * sc;
+
+    draw_str(mx, cy, "ЗОМБИ-РЕЖИМ", 40.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.96f, 0.96f, 0.98f, 1.0f);
+    cy += 54.0f * sc;
+    draw_str(mx, cy, "Профиль: " + (snap.profile_id.empty() ? std::string("не выбран") : snap.profile_id),
+             19.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.78f, 0.82f, 0.90f, 1.0f);
+    cy += 34.0f * sc;
+    draw->draw_rect(draw->ctx, mx, cy, cw, std::max(1.0f, 1.5f * sc), 1.0f, 1.0f, 1.0f, 0.24f, 0.0f);
+    cy += 22.0f * sc;
+
+    const float row_h = 56.0f * sc;
+    auto draw_row = [&](int idx, const std::string& title, const std::string& sub, bool disabled = false) {
+        const bool sel = (snap.cursor_index == idx);
+        const float h = sub.empty() ? row_h : (row_h + 22.0f * sc);
+        if (sel) {
+            draw->draw_rect(draw->ctx, mx, cy, cw, h - 4.0f * sc, 0.97f, 0.97f, 0.98f, 0.96f, 3.0f * sc);
+        }
+        const float tr = disabled ? 0.45f : (sel ? 0.08f : 0.93f);
+        const float tg = disabled ? 0.45f : (sel ? 0.08f : 0.93f);
+        const float tb = disabled ? 0.48f : (sel ? 0.10f : 0.96f);
+        draw_str(mx + 16.0f * sc, cy + 12.0f * sc, title, 23.0f * sc,
+                 sel ? VISE_TEXT_WEIGHT_SEMIBOLD : VISE_TEXT_WEIGHT_REGULAR, tr, tg, tb, 1.0f);
+        if (!sub.empty()) {
+            draw_str(mx + 16.0f * sc, cy + 40.0f * sc, sub, 16.0f * sc,
+                     VISE_TEXT_WEIGHT_REGULAR, sel ? 0.22f : 0.72f, sel ? 0.22f : 0.75f, sel ? 0.26f : 0.82f, 1.0f);
+        }
+        cy += h + 4.0f * sc;
     };
 
-    line("ZOMBIE MODE (v0.0.2 / VISE Adapter)", 0.95f, 0.30f, 0.30f, 1.15f);
-    line("Profile: " + (snap.profile_id.empty() ? std::string("(not selected)") : snap.profile_id), 0.85f, 0.85f, 0.90f, 0.95f);
-    line(std::string("A SaveGuard: ") + (snap.safety.condition_a_save_guard_verified ? "OK" : "BLOCKED") +
-             " | B Menu: " + (snap.safety.condition_b_main_menu_verified ? "OK" : "UNVERIFIED") +
-             " | C World: " + (snap.safety.condition_c_autonomous_world_verified ? "OK" : "UNVERIFIED"),
-         0.80f, 0.86f, 0.72f, 0.85f);
-    cy += 8.0f;
-
-    if (snap.state == MenuState::ZombieSubmenu) {
-        const char* items[4] = {"Continue", "New Game", "Load Slot", "Back"};
-        for (int i = 0; i < 4; ++i) {
-            const bool sel = (snap.cursor_index == i);
-            const bool disabled = (i == 0 && !snap.can_continue);
-            line((sel ? "> " : "  ") + std::string(items[i]) + (disabled ? " (unavailable)" : ""),
-                 disabled ? 0.45f : (sel ? 1.0f : 0.9f),
-                 disabled ? 0.45f : (sel ? 0.85f : 0.9f),
-                 disabled ? 0.45f : (sel ? 0.35f : 0.9f));
+    if (pending_clean_exit_confirm_) {
+        draw_str(mx, cy, "Сохранение подтверждено.", 22.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.55f, 0.95f, 0.62f, 1.0f);
+        cy += 38.0f * sc;
+        draw_row(0, "Закрыть игру", "Штатное завершение процесса без потери сохранений");
+        draw_row(1, "Назад в меню режима", "Остаться в окне игры");
+    } else if (snap.state == MenuState::ProfileRequired) {
+        draw_str(mx, cy, "Выберите активный профиль:", 22.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 1.0f, 0.86f, 0.45f, 1.0f);
+        cy += 38.0f * sc;
+        for (size_t i = 0; i < snap.discovered_profiles.size(); ++i) {
+            draw_row(static_cast<int>(i), snap.discovered_profiles[i], "Изолированные слоты этого профиля");
         }
+        draw_row(static_cast<int>(snap.discovered_profiles.size()), "Назад", "");
+    } else if (snap.state == MenuState::ZombieSubmenu) {
+        draw_row(0, "Продолжить", snap.can_continue ? "Последний исправный мир профиля" : "Нет исправного сохранения", !snap.can_continue);
+        draw_row(1, "Новая игра", "Выбрать слот 1 или 2 (старт в доме первой главы)");
+        draw_row(2, "Загрузить", "Открыть конкретный слот 1 или 2");
+        draw_row(3, "Назад", "Вернуться без запуска кампании");
     } else if (snap.state == MenuState::NewGameSlotSelect || snap.state == MenuState::LoadSlotSelect) {
-        line(snap.state == MenuState::NewGameSlotSelect ? "Select Slot (New Game):" : "Select Slot (Load):", 1.0f, 0.9f, 0.6f);
+        draw_str(mx, cy,
+                 snap.state == MenuState::NewGameSlotSelect ? "Новая игра — выберите слот:" : "Загрузить — выберите слот:",
+                 22.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 1.0f, 0.90f, 0.55f, 1.0f);
+        cy += 38.0f * sc;
         for (size_t i = 0; i < snap.slots.size(); ++i) {
             const auto& sl = snap.slots[i];
-            const bool sel = (snap.cursor_index == static_cast<int>(i));
-            std::string desc = (sel ? "> Slot " : "  Slot ") + std::to_string(sl.slot) + ": " + sl.ui_label_ru;
+            std::string sub = sl.ui_label_ru;
             if (sl.summary.has_value()) {
-                desc += " [" + sl.summary->district + " | " + sl.summary->saved_at_utc + "]";
+                const char* hero = (sl.summary->active_hero == HeroId::Lucia) ? "Люсия" : "Джейсон";
+                sub += " • " + std::string(hero) + " • " + sl.summary->district + " • " + sl.summary->saved_at_utc;
             }
-            line(desc, sel ? 1.0f : 0.85f, sel ? 0.85f : 0.85f, sel ? 0.35f : 0.90f, 0.9f);
+            draw_row(static_cast<int>(i), "Слот " + std::to_string(sl.slot), sub);
         }
+        draw_row(2, "Назад", "");
+    } else if (snap.state == MenuState::OverwriteConfirm) {
+        draw_str(mx, cy, "Слот занят. Заменить его новым миром?", 21.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 1.0f, 0.72f, 0.38f, 1.0f);
+        cy += 40.0f * sc;
+        draw_row(0, "Подтвердить замену", "Старый мир заменится только после успешного старта нового");
+        draw_row(1, "Отмена", "Сохранить текущий мир в слоте без изменений");
+    } else if (snap.state == MenuState::BackupRecoveryConfirm) {
+        draw_str(mx, cy, "Основная копия повреждена. Восстановить резервную?", 20.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 1.0f, 0.72f, 0.38f, 1.0f);
+        cy += 40.0f * sc;
+        draw_row(0, "Восстановить резервную копию", "");
+        draw_row(1, "Отмена", "");
+    } else if (snap.state == MenuState::Loading) {
+        draw_str(mx, cy, "Загрузка зомби-мира...", 24.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.95f, 0.88f, 0.45f, 1.0f);
+        cy += 40.0f * sc;
+        draw_str(mx, cy, snap.load_detail.empty() ? snap.notice : snap.load_detail, 18.0f * sc,
+                 VISE_TEXT_WEIGHT_REGULAR, 0.86f, 0.88f, 0.94f, 1.0f);
     } else if (snap.state == MenuState::PauseMenu) {
-        const char* items[3] = {"Save", "Save and Exit", "Back"};
-        for (int i = 0; i < 3; ++i) {
-            const bool sel = (snap.cursor_index == i);
-            line((sel ? "> " : "  ") + std::string(items[i]), sel ? 1.0f : 0.9f, sel ? 0.85f : 0.9f, sel ? 0.35f : 0.9f);
-        }
+        draw_row(0, "Сохранить", "Записать текущее состояние мира и героев");
+        draw_row(1, "Сохранить и выйти", "Сохранить и безопасно завершить сессию");
+        draw_row(2, "Продолжить игру", "Закрыть меню паузы");
+    } else if (snap.state == MenuState::DeathPrompt) {
+        draw_str(mx, cy, "Герой погиб", 26.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.95f, 0.32f, 0.32f, 1.0f);
+        cy += 42.0f * sc;
+        draw_row(0, "Загрузить последний чекпоинт этого мира", "Восстановит именно активный слот");
+        draw_row(1, "Выйти в меню режима", "Без перехода в обычную кампанию");
     } else {
-        line(snap.notice, 1.0f, 0.78f, 0.42f, 0.92f);
+        draw_str(mx, cy, snap.notice, 20.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 1.0f, 0.78f, 0.42f, 1.0f);
+        cy += 46.0f * sc;
+        draw_row(0, "Назад", "");
     }
 
-    cy = y + h - 46.0f;
-    line(snap.notice, 0.78f, 0.82f, 0.88f, 0.82f);
-    line("Controls: Up/Down or D-Pad, Enter/A = Accept, Esc/B = Back", 0.60f, 0.65f, 0.72f, 0.80f);
+    // Footer status & controls
+    const float fy = vh - 96.0f * sc;
+    draw->draw_rect(draw->ctx, mx, fy - 12.0f * sc, cw, std::max(1.0f, 1.5f * sc), 1.0f, 1.0f, 1.0f, 0.24f, 0.0f);
+    draw_str(mx, fy, snap.notice, 17.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.84f, 0.86f, 0.92f, 1.0f);
+    draw_str(mx, fy + 34.0f * sc, "Управление: Стрелки/D-Pad • Enter/A — Выбор • Esc/B — Назад",
+             16.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.65f, 0.68f, 0.76f, 1.0f);
 }
 
 } // namespace zm

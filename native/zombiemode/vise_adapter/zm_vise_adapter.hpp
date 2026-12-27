@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,14 +18,21 @@ namespace zm {
 struct HudRenderSnapshot {
     MenuState state = MenuState::MainMenu;
     bool overlay_visible = false;
+    bool entry_badge_visible = false;
+    bool diagnostic_visible = false;
     int cursor_index = 0;
     std::string profile_id;
+    std::vector<std::string> discovered_profiles;
     std::string notice;
     RuntimeSafetyStatus safety{};
     std::vector<SlotInspection> slots;
     bool can_continue = false;
     LoadStage load_stage = LoadStage::Idle;
-    std::string build_banner = "ZombieMode v0.0.2-vise (VISE Adapter)";
+    std::string load_detail;
+    uint64_t tick_count = 0;
+    uint64_t blocked_plm_saves = 0;
+    uint64_t blocked_script_saves = 0;
+    std::string live_telemetry;
 };
 
 class ViseGameAdapter final : public IGameAdapter {
@@ -54,6 +62,13 @@ public:
     int32_t on_pause_command(vise_handle_t entry, const vise_pause_command_v1* command);
 
 private:
+    struct EntityGuid {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        bool valid() const { return lo != 0 || hi != 0; }
+        bool operator==(const EntityGuid& o) const { return lo == o.lo && hi == o.hi; }
+    };
+
     const vise_host_api_v1* host_ = nullptr;
     std::unique_ptr<SaveEngine> saves_;
     std::unique_ptr<ZombieMenuFsm> fsm_;
@@ -65,24 +80,48 @@ private:
     vise_handle_t hook_plm_save_{};
     vise_handle_t hook_script_save_{};
 
+    // Independent capability flags (NEVER coupled to a single test env var!)
     bool build_1021_matched_ = false;
+    bool natives_capable_ = false;
+    bool pause_menu_capable_ = false;
     bool autosave_bytes_verified_ = false;
     bool save_hooks_installed_ = false;
-    bool isolated_c_harness_enabled_ = false;
     uint64_t image_base_ = 0;
     uint64_t save_write_baseline_ = 0;
     bool save_guard_compromised_ = false;
+
+    // Menu & overlay state
     bool overlay_open_ = false;
+    bool diagnostic_open_ = false; // F8 diagnostic-only HUD
+    bool pause_page_owned_ = false;
     int cursor_index_ = 0;
     uint64_t tick_count_ = 0;
-    double load_elapsed_sec_ = 0.0;
+    std::atomic<bool> first_hud_logged_{false};
+    bool prev_player_dead_ = false;
+    bool prev_game_paused_ = false;
+    bool pending_clean_exit_confirm_ = false;
 
+    // Explicit user-chosen profile when multiple VODKA save folders exist
+    std::string user_selected_profile_id_;
+    std::vector<std::string> last_discovered_profiles_;
+
+    // Active world load pipeline state
     std::optional<LoadRequest> active_load_;
     LoadStage active_load_stage_ = LoadStage::Idle;
     std::string active_load_detail_;
+    double load_elapsed_sec_ = 0.0;
+    double load_settle_sec_ = 0.0;
+    bool load_scene_started_ = false;
+    bool ped_frozen_during_load_ = false;
+    int32_t pinned_interior_id_ = 0;
+    EntityGuid frozen_ped_{};
+    CharacterSnapshot last_known_jason_{};
+    CharacterSnapshot last_known_lucia_{};
+    bool has_last_known_jason_ = false;
+    bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, ToggleOverlay, Up, Down, Accept, Back };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, Up, Down, Accept, Back, CleanExitGame };
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
     uint16_t prev_pad_buttons_ = 0;
@@ -95,12 +134,39 @@ private:
 
     void write_adapter_log(const std::string& msg) const;
     void install_save_guard_hooks();
-    std::string discover_active_profile_id() const;
+    std::string discover_active_profile_id(std::vector<std::string>* all_found_out = nullptr) const;
+    static std::string classify_district_1021(float x, float y);
+
+    // Typed 1.0.2.1 native helpers (script thread only!)
+    bool invoke_native_checked(uint64_t hash, vise_native_ctx_v1& ctx) const;
+    EntityGuid native_player_ped() const;
+    EntityGuid native_partner_ped() const;
+    bool native_does_entity_exist(EntityGuid e) const;
+    bool native_is_entity_dead(EntityGuid e) const;
+    bool native_get_entity_coords(EntityGuid e, float& x, float& y, float& z) const;
+    float native_get_entity_heading_rad(EntityGuid e) const;
+    int32_t native_get_entity_health(EntityGuid e) const;
+    int32_t native_get_ped_max_health(EntityGuid e) const;
+    int32_t native_get_interior_from_entity(EntityGuid e) const;
+    bool native_is_valid_interior(int32_t interior_id) const;
+    bool native_is_ped_in_any_vehicle(EntityGuid e) const;
+    uint32_t native_get_player_character_hash() const;
+    bool native_is_player_switch_in_progress() const;
+    bool native_is_loading_screen_active() const;
+    int32_t native_get_pause_state_flags() const;
     uint64_t query_story_save_write_count() const;
     bool query_is_mission_active() const;
+    EntityGuid resolve_or_spawn_protagonist_ped(HeroId hero, bool allow_spawn) const;
+    bool swap_to_protagonist_sync(HeroId target_hero) const;
+    void apply_character_state(EntityGuid ped, const CharacterSnapshot& snap, bool snap_ground_if_outdoor) const;
+    void suppress_campaign_tick() const;
+    void cleanup_active_load_resources();
+    void request_clean_process_exit() const;
+
     void poll_xinput_gamepad();
     void process_ui_inputs();
     void advance_world_load(double dt_seconds);
+    void monitor_in_world_events();
     void publish_hud_snapshot();
 };
 
