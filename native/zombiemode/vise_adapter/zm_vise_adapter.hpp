@@ -49,6 +49,9 @@ struct HudRenderSnapshot {
     // User-configurable Zombie DLC settings (toggled right in Pause Menu -> Зомби-режим or [F6])
     bool show_world_markers = true;
     bool show_infection_hud = true;
+    bool scorched_zombies = false;
+    bool city_blackout = false;
+    int weather_preset = 0; // 0=Auto, 1=Fog, 2=Rain, 3=Thunder
 
     // F5 Interactive Zombie Test Panel snapshot
     bool test_panel_open = false;
@@ -189,7 +192,7 @@ private:
     bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor };
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
     uint16_t prev_pad_buttons_ = 0;
@@ -226,9 +229,17 @@ private:
     int test_panel_cursor_ = 0;
     bool show_world_markers_ = true;
     bool show_infection_hud_ = true;
+    bool scorched_zombies_ = false;
+    bool city_blackout_ = false;
+    int weather_preset_ = 0; // 0=Default, 1=Fog, 2=Rain, 3=Thunder
+    std::atomic<bool> atmosphere_dirty_{false};
     std::atomic<int> deferred_pause_action_{0}; // 0=none, 1=Save, 2=SaveAndExit (runs on next unpaused script tick)
     bool damage_packs_dumped_ = false;
     std::vector<uint32_t> discovered_damage_packs_;
+    size_t active_damage_pack_idx_ = 0;
+    int32_t safehouse_blip_ = 0;
+    int32_t store247_blip_ = 0;
+    bool keylento_blips_created_ = false;
     std::unordered_set<uint64_t> script_spawned_ped_keys_;
     struct PendingWeaponRestore {
         HeroId hero = HeroId::Jason;
@@ -319,6 +330,10 @@ private:
     void disarm_zombie_ped(EntityGuid ped, bool full_drop);
     void configure_ped_as_armed_survivor(EntityGuid ped, int32_t weapon_roll, bool allow_give_item);
     void dump_loaded_damage_packs_once();
+    void ensure_keylento_survival_blips();
+    void remove_keylento_survival_blips();
+    void apply_apocalypse_atmosphere_if_dirty();
+    void toggle_nearest_safehouse_door();
     void handle_pause_menu_key_immediate(UiInput ev);
     void order_zombie_feast(EntityGuid zombie_ped, const Vec3f& corpse_pos, float move_blend_ratio);
     void apply_sparse_apocalypse_traffic() const;

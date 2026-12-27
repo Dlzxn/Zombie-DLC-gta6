@@ -2233,6 +2233,14 @@ void ViseGameAdapter::shutdown() {
         host_ = nullptr;
         return;
     }
+    // Clean up Key Lento radar blips & restore city lights when leaving Zombie Mode!
+    remove_keylento_survival_blips();
+    if (city_blackout_ && natives_capable_) {
+        vise_native_ctx_v1 bl{};
+        bl.arg_count = 1;
+        bl.args[0] = 0;
+        invoke_native_checked(vise_natives_1021::GRAPHICS_DISABLE_LODLIGHTS, bl);
+    }
     restore_paused_story_threads();
     cleanup_active_load_resources();
     g_boot_gate_state.store(static_cast<int32_t>(BootGateState::Disabled), std::memory_order_release);
@@ -2534,6 +2542,14 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
 }
 
 ExitResult ViseGameAdapter::exit_zombie_world() {
+    // Clean up Key Lento radar blips & restore city lights when leaving Zombie Mode!
+    remove_keylento_survival_blips();
+    if (city_blackout_ && natives_capable_) {
+        vise_native_ctx_v1 bl{};
+        bl.arg_count = 1;
+        bl.args[0] = 0;
+        invoke_native_checked(vise_natives_1021::GRAPHICS_DISABLE_LODLIGHTS, bl);
+    }
     restore_paused_story_threads();
     cleanup_active_load_resources();
 
@@ -2616,7 +2632,7 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev) {
     // even while game script ticks (`on_tick`) are suspended by the engine!
     if (!fsm_ || !overlay_open_ || fsm_->state() != MenuState::PauseMenu) return;
 
-    constexpr int kMaxIdx = 5;
+    constexpr int kMaxIdx = 8;
     std::string instant_notice;
     if (ev == UiInput::Up) {
         cursor_index_ = (cursor_index_ > 0) ? (cursor_index_ - 1) : kMaxIdx;
@@ -2644,6 +2660,19 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev) {
             show_infection_hud_ = !show_infection_hud_;
             instant_notice = show_infection_hud_ ? "HUD заражения и аптечек: ВКЛ" : "HUD заражения и аптечек: ВЫКЛ";
         } else if (cursor_index_ == 4) {
+            scorched_zombies_ = !scorched_zombies_;
+            atmosphere_dirty_.store(true, std::memory_order_release);
+            instant_notice = scorched_zombies_ ? "Тёмный трупный вид зомби: ВКЛ" : "Тёмный трупный вид зомби: ВЫКЛ";
+        } else if (cursor_index_ == 5) {
+            weather_preset_ = (weather_preset_ + 1) % 4;
+            atmosphere_dirty_.store(true, std::memory_order_release);
+            static constexpr const char* kW[4] = {"Обычная", "Туман", "Дождь", "Гроза"};
+            instant_notice = std::string("Погода апокалипсиса: ") + kW[weather_preset_];
+        } else if (cursor_index_ == 6) {
+            city_blackout_ = !city_blackout_;
+            atmosphere_dirty_.store(true, std::memory_order_release);
+            instant_notice = city_blackout_ ? "Блэкаут города (свет выкл): ВКЛ" : "Блэкаут города: ВЫКЛ";
+        } else if (cursor_index_ == 7) {
             test_panel_open_ = !test_panel_open_;
             fsm_->press_back();
             overlay_open_ = false;
@@ -2671,6 +2700,9 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev) {
         hud_snap_.cursor_index = cursor_index_;
         hud_snap_.show_world_markers = show_world_markers_;
         hud_snap_.show_infection_hud = show_infection_hud_;
+        hud_snap_.scorched_zombies = scorched_zombies_;
+        hud_snap_.city_blackout = city_blackout_;
+        hud_snap_.weather_preset = weather_preset_;
         hud_snap_.test_panel_open = test_panel_open_ && !overlay_open_ && (hud_snap_.state == MenuState::InWorld);
         if (!show_world_markers_) {
             hud_snap_.zombie_markers.clear();
@@ -2725,6 +2757,12 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
     // H uses 1 medkit in-world (completely zeroes green bite meter + heals HP)
     if (!overlay_open_ && !test_panel_open_ && vk_code == 'H') {
         pending_inputs_.push_back(UiInput::UseMedkit);
+        return;
+    }
+
+    // L locks/unlocks the nearest safehouse / 247 door (RE #D VISE::_DOOR_FIND_NEAREST + _REQUEST_SET_DOOR_FLAGS)
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'L') {
+        pending_inputs_.push_back(UiInput::ToggleNearestDoor);
         return;
     }
 
@@ -2794,7 +2832,7 @@ void ViseGameAdapter::process_ui_inputs() {
             case MenuState::LoadSlotSelect: return 2;    // Slot 1, Slot 2, Back
             case MenuState::OverwriteConfirm: return 1;
             case MenuState::BackupRecoveryConfirm: return 1;
-            case MenuState::PauseMenu: return 5;         // Save, Save & Exit, 3D Markers, Infection HUD, Test Panel, Back
+            case MenuState::PauseMenu: return 8;         // Save, Save&Exit, Markers, HUD, Scorched, Weather, Blackout, F5, Back
             case MenuState::DeathPrompt: return 1;       // Reload active world, Back
             case MenuState::ProfileRequired:
                 return last_discovered_profiles_.empty() ? 0 : static_cast<int>(last_discovered_profiles_.size());
@@ -2837,6 +2875,10 @@ void ViseGameAdapter::process_ui_inputs() {
         }
         if (ev == UiInput::TriggerTestOutbreak) {
             handle_test_outbreak_input();
+            continue;
+        }
+        if (ev == UiInput::ToggleNearestDoor) {
+            toggle_nearest_safehouse_door();
             continue;
         }
         if (ev == UiInput::OpenEntry) {
@@ -2972,6 +3014,24 @@ void ViseGameAdapter::process_ui_inputs() {
                                                 : "HUD заражения и аптечек: ВЫКЛ",
                             2400);
                     } else if (cursor_index_ == 4) {
+                        scorched_zombies_ = !scorched_zombies_;
+                        atmosphere_dirty_.store(true, std::memory_order_release);
+                        show_zombie_subtitle(
+                            scorched_zombies_ ? "Тёмный трупный вид зомби: ВКЛ"
+                                              : "Тёмный трупный вид зомби: ВЫКЛ",
+                            2400);
+                    } else if (cursor_index_ == 5) {
+                        weather_preset_ = (weather_preset_ + 1) % 4;
+                        atmosphere_dirty_.store(true, std::memory_order_release);
+                        static constexpr const char* kW[4] = {"Обычная", "Туман", "Дождь", "Гроза"};
+                        show_zombie_subtitle(std::string("Погода апокалипсиса: ") + kW[weather_preset_], 2400);
+                    } else if (cursor_index_ == 6) {
+                        city_blackout_ = !city_blackout_;
+                        atmosphere_dirty_.store(true, std::memory_order_release);
+                        show_zombie_subtitle(
+                            city_blackout_ ? "Блэкаут города: ВКЛ" : "Блэкаут города: ВЫКЛ",
+                            2400);
+                    } else if (cursor_index_ == 7) {
                         test_panel_open_ = !test_panel_open_;
                         fsm_->press_back();
                         overlay_open_ = false;
@@ -3507,6 +3567,9 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.zombie_alert_alpha = std::clamp(zombie_alert_timer_sec_, 0.0f, 1.0f);
     s.show_world_markers = show_world_markers_;
     s.show_infection_hud = show_infection_hud_;
+    s.scorched_zombies = scorched_zombies_;
+    s.city_blackout = city_blackout_;
+    s.weather_preset = weather_preset_;
     s.test_panel_open = test_panel_open_ && !overlay_open_ && (s.state == MenuState::InWorld);
     s.test_panel_cursor = test_panel_cursor_;
     s.pool_ped_count = last_pool_ped_count_;
@@ -3843,23 +3906,25 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
     draw->draw_rect(draw->ctx, mx, cy, cw, std::max(1.0f, 1.5f * sc), 1.0f, 1.0f, 1.0f, 0.24f, 0.0f);
     cy += 22.0f * sc;
 
-    const float row_h = 56.0f * sc;
+    const bool compact_rows = (snap.state == MenuState::PauseMenu);
+    const float row_h = (compact_rows ? 46.0f : 56.0f) * sc;
     auto draw_row = [&](int idx, const std::string& title, const std::string& sub, bool disabled = false) {
         const bool sel = (snap.cursor_index == idx);
-        const float h = sub.empty() ? row_h : (row_h + 22.0f * sc);
+        const float sub_pad = compact_rows ? 18.0f : 22.0f;
+        const float h = sub.empty() ? row_h : (row_h + sub_pad * sc);
         if (sel) {
             draw->draw_rect(draw->ctx, mx, cy, cw, h - 4.0f * sc, 0.97f, 0.97f, 0.98f, 0.96f, 3.0f * sc);
         }
         const float tr = disabled ? 0.45f : (sel ? 0.08f : 0.93f);
         const float tg = disabled ? 0.45f : (sel ? 0.08f : 0.93f);
         const float tb = disabled ? 0.48f : (sel ? 0.10f : 0.96f);
-        draw_str(mx + 16.0f * sc, cy + 12.0f * sc, title, 23.0f * sc,
+        draw_str(mx + 16.0f * sc, cy + (compact_rows ? 8.0f : 12.0f) * sc, title, (compact_rows ? 20.0f : 23.0f) * sc,
                  sel ? VISE_TEXT_WEIGHT_SEMIBOLD : VISE_TEXT_WEIGHT_REGULAR, tr, tg, tb, 1.0f);
         if (!sub.empty()) {
-            draw_str(mx + 16.0f * sc, cy + 40.0f * sc, sub, 16.0f * sc,
+            draw_str(mx + 16.0f * sc, cy + (compact_rows ? 34.0f : 40.0f) * sc, sub, (compact_rows ? 14.5f : 16.0f) * sc,
                      VISE_TEXT_WEIGHT_REGULAR, sel ? 0.22f : 0.72f, sel ? 0.22f : 0.75f, sel ? 0.26f : 0.82f, 1.0f);
         }
-        cy += h + 4.0f * sc;
+        cy += h + 3.0f * sc;
     };
 
     if (pending_clean_exit_confirm_) {
@@ -3910,7 +3975,9 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
         draw_str(mx, cy, snap.load_detail.empty() ? snap.notice : snap.load_detail, 18.0f * sc,
                  VISE_TEXT_WEIGHT_REGULAR, 0.86f, 0.88f, 0.94f, 1.0f);
     } else if (snap.state == MenuState::PauseMenu) {
-        draw_row(0, "Сохранить мир", "Записать текущее состояние мира, заражения и аптечек");
+        static constexpr const char* kWeatherLabels[4] = {"Обычная", "Туман", "Дождь", "Гроза"};
+        const int wi = std::clamp(snap.weather_preset, 0, 3);
+        draw_row(0, "Сохранить мир", "Позиции героев, все стволы, патроны, заражение и аптечки");
         draw_row(1, "Сохранить и выйти", "Сохранить и безопасно завершить сессию");
         draw_row(2,
                  std::string("Надписи над людьми: ") + (snap.show_world_markers ? "ВКЛ" : "ВЫКЛ"),
@@ -3919,9 +3986,18 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                  std::string("HUD заражения и аптечек: ") + (snap.show_infection_hud ? "ВКЛ" : "ВЫКЛ"),
                  "Зелёная шкала укусов, счётчик аптечек и индикатор шума");
         draw_row(4,
+                 std::string("Тёмный трупный вид зомби: ") + (snap.scorched_zombies ? "ВКЛ" : "ВЫКЛ"),
+                 "Режим Scorched + грязь/влага/пот + damagePack (RE #A)");
+        draw_row(5,
+                 std::string("Погода апокалипсиса: ") + kWeatherLabels[wi],
+                 "Обычная -> Туман -> Дождь -> Гроза (RE #C)");
+        draw_row(6,
+                 std::string("Блэкаут города: ") + (snap.city_blackout ? "ВКЛ" : "ВЫКЛ"),
+                 "Отключить уличные фонари и огни города (RE #C)");
+        draw_row(7,
                  std::string("Панель тестов [F5]: ") + (snap.test_panel_open ? "ОТКРЫТА" : "ЗАКРЫТА"),
-                 "Открыть/закрыть боковую панель спавна и отладки");
-        draw_row(5, "Продолжить игру", "Закрыть меню настроек (или нажмите Esc / F6)");
+                 "Боковая панель спавна и отладки ([L] — запереть дверь рядом)");
+        draw_row(8, "Продолжить игру", "Закрыть меню настроек (или нажмите Esc / F6)");
     } else if (snap.state == MenuState::DeathPrompt) {
         draw_str(mx, cy, "Герой погиб", 26.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.95f, 0.32f, 0.32f, 1.0f);
         cy += 42.0f * sc;

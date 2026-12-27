@@ -364,8 +364,38 @@ inline constexpr uint64_t PED_SET_OUTFIT_DIRT_LEVEL          = 0x93CA7214A2F6FBF
 inline constexpr uint64_t PED_SET_OUTFIT_WETNESS_LEVEL       = 0xF035151831499B64ULL; // (Ped(2), f32 0..1) -> void (NULL-safe!)
 inline constexpr uint64_t PED_SET_PED_SWEAT                  = 0xA69C82E0D84FBFA0ULL; // (Ped(2), f32 0..1) -> void (NULL-safe!)
 inline constexpr uint64_t PED_APPLY_DAMAGE_PACK              = 0x7734F6C0B9206E78ULL; // (Ped(2), u32 packHash, f32 dmg, f32 mult) -> void
+inline constexpr uint64_t GRAPHICS_ADD_BLOOD_POOLS_FOR_PED   = 0x0C1416C020317316ULL; // (Ped(2)) -> void (NULL-safe!)
+inline constexpr uint64_t ENTITY_SET_RENDER_SCORCHED         = 0x9FBD092A5F0B2ED2ULL; // (Ent(2), b) -> void (NULL-safe!)
 inline constexpr uint64_t RVA_DAMAGE_PACK_BUCKETS            = 0x0AAF41A0ULL;         // u64 buckets*
 inline constexpr uint64_t RVA_DAMAGE_PACK_BUCKET_COUNT       = 0x0AAF41A8ULL;         // u32 bucket_count
+
+// Verified GTA VI 1.0.2.1 Zombie Sick / Feasting Scenarios (RE Report #B, JOAAT32 verified)
+inline constexpr uint32_t SCEN_KNEEL_VOMIT_DRUNK             = 0x658FA5E4u;
+inline constexpr uint32_t SCEN_KNEEL_BROWSE_GARBAGE          = 0x37C8450Du;
+inline constexpr uint32_t SCEN_STAND_DRINK_DRUNK             = 0x3F43F172u;
+inline constexpr uint32_t SCEN_SIT_GROUND_FLAKKA             = 0x7FEE33B4u;
+inline constexpr uint32_t SCEN_SIT_GROUND_JONESING           = 0xE0752EC6u;
+
+// Verified GTA VI 1.0.2.1 Blips, Weather & Blackout natives (RE Report #C)
+inline constexpr uint64_t MAP_BLIP_ADD_FOR_COORDS            = 0x09692FFDAAB262ACULL; // (u32 styleHash, Vec3(2)) -> i32 blip
+inline constexpr uint64_t MAP_REMOVE_BLIP                    = 0xB8555AB50D3C3625ULL; // (i32* blipPtr) -> void
+inline constexpr uint64_t MAP_DOES_BLIP_EXIST                = 0xBF7F4C4E327D05E8ULL; // (i32 blip) -> b
+inline constexpr uint64_t MAP_BLIP_OVERRIDE_COLOUR           = 0xB8122E322D15FD34ULL; // (i32 blip, b enable, u32 colorHash) -> b
+inline constexpr uint32_t BLIP_STYLE_OBJECTIVE               = 0x1857A152u;
+inline constexpr uint32_t BLIP_COLOR_YELLOW                  = 0x96085F9Cu;
+inline constexpr uint32_t BLIP_COLOR_RED                     = 0x333FC632u;
+inline constexpr uint64_t MISC_SET_WEATHER_TYPE              = 0x01F6A4A5A6E8B0E5ULL; // (u32 hash, b now, b persist, b trans, f32 sec, b lock, b clrWet) -> void
+inline constexpr uint32_t WEATHER_HASH_SUN                   = 0x47AE791Au;
+inline constexpr uint32_t WEATHER_HASH_FOG                   = 0xD61BDE01u;
+inline constexpr uint32_t WEATHER_HASH_RAIN                  = 0x54A69840u;
+inline constexpr uint32_t WEATHER_HASH_THUNDER               = 0xB677829Fu;
+inline constexpr uint64_t GRAPHICS_DISABLE_LODLIGHTS         = 0x953D811632D7B1D0ULL; // (b disable) -> void (Blackout!)
+
+// Verified GTA VI 1.0.2.1 Key Lento Door Lock/Unlock natives (RE Report #D)
+inline constexpr uint64_t VISE_DOOR_FIND_NEAREST             = 0x564953454452464EULL; // (f32 x, f32 y, f32 z, f32 radius) -> u64 doorId
+inline constexpr uint64_t VISE_DOOR_GET_INFO                 = 0x564953454452494EULL; // (u64 doorId) -> (b ok, u32 flags, f32 open, f32 target)
+inline constexpr uint64_t OBJECT_REQUEST_SET_DOOR_FLAGS      = 0x395269F19E3F424EULL; // (u64 doorId, b en, i32 mask, i32 val, i32 flags) -> void
+inline constexpr uint64_t OBJECT_SET_DOOR_OPEN_RATIO         = 0xD86113579EC79365ULL; // (u64 doorId, f32 ratio, b force, i32 mode) -> void
 
 // Binary-verified GTA VI 1.0.2.1 Zombie / Ped / Combat / Ragdoll / Audio / Damage natives
 inline constexpr uint64_t AUDIO_PLAY_PAIN                    = 0xFC75A31343651E99ULL; // (Ped(2), i32 painId, f32 p2, b p3) -> void

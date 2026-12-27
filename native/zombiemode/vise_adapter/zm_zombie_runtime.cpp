@@ -247,6 +247,9 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
     last_task_order_ms_.clear();
     hostile_rel_groups_.clear();
     script_spawned_ped_keys_.clear();
+    remove_keylento_survival_blips();
+    keylento_blips_created_ = false;
+    atmosphere_dirty_.store(true, std::memory_order_release);
     zombie_rel_group_ready_ = false;
     survivor_rel_group_hash_ = 0;
     zombie_scan_accum_sec_ = 0.0;
@@ -634,6 +637,13 @@ void ViseGameAdapter::trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_m
     blk.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(params.max_time_ms));
     invoke_native_checked(vise_natives_1021::PED_BLOCK_PED_GETUP_FOR_TIME, blk);
 
+    // Verified RE #A 2-cell GRAPHICS::_ADD_BLOOD_POOLS_FOR_PED (100% NULL-safe!) spawns real blood under fallen body!
+    vise_native_ctx_v1 bp{};
+    bp.arg_count = 2;
+    bp.args[0] = ped.lo;
+    bp.args[1] = ped.hi;
+    invoke_native_checked(vise_natives_1021::GRAPHICS_ADD_BLOOD_POOLS_FOR_PED, bp);
+
     // Subtle downward stumble velocity so a standing ped visibly crumples onto the pavement
     vise_native_ctx_v1 vel{};
     vel.arg_count = 4;
@@ -659,7 +669,7 @@ void ViseGameAdapter::play_ped_pain_groan(EntityGuid ped, int32_t pain_id) {
 
 void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int /*visual_stage*/) {
     if (!native_does_entity_exist(ped) || native_is_entity_dead(ped)) return;
-    // PROVEN NULL-safe Variant 1 zombie visuals (RE Report #A): progressive corpse grime, dampness & sweat!
+    // PROVEN NULL-safe Variant 1 zombie visuals (RE Report #A): progressive corpse grime, dampness, sweat, damagePack & optional scorched look!
     const float p = std::clamp(bluing_progress, 0.0f, 1.0f);
     auto set_f = [&](uint64_t hash, float val) {
         vise_native_ctx_v1 c{};
@@ -672,6 +682,29 @@ void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float bluing_progr
     set_f(vise_natives_1021::PED_SET_OUTFIT_DIRT_LEVEL, 0.25f + 0.72f * p);
     set_f(vise_natives_1021::PED_SET_OUTFIT_WETNESS_LEVEL, 0.15f + 0.45f * p);
     set_f(vise_natives_1021::PED_SET_PED_SWEAT, 0.30f + 0.65f * p);
+
+    // Apply live-dumped damagePack from runtime table 0x0AAF41A0/0x0AAF41A8 (100% NULL-safe!)
+    if (p >= 0.5f && !discovered_damage_packs_.empty()) {
+        const uint32_t pack = discovered_damage_packs_[active_damage_pack_idx_ % discovered_damage_packs_.size()];
+        vise_native_ctx_v1 dp{};
+        dp.arg_count = 5;
+        dp.args[0] = ped.lo;
+        dp.args[1] = ped.hi;
+        dp.args[2] = pack;
+        dp.args[3] = f32_to_cell_zr(0.85f);
+        dp.args[4] = f32_to_cell_zr(1.0f);
+        invoke_native_checked(vise_natives_1021::PED_APPLY_DAMAGE_PACK, dp);
+    }
+
+    // Optional charred/darkened corpse skin toggle from Pause Menu (ENTITY::SET_ENTITY_RENDER_SCORCHED — verified NULL-safe!)
+    if (p >= 0.85f) {
+        vise_native_ctx_v1 sc{};
+        sc.arg_count = 3;
+        sc.args[0] = ped.lo;
+        sc.args[1] = ped.hi;
+        sc.args[2] = scorched_zombies_ ? 1 : 0;
+        invoke_native_checked(vise_natives_1021::ENTITY_SET_RENDER_SCORCHED, sc);
+    }
 }
 
 void ViseGameAdapter::dump_loaded_damage_packs_once() {
@@ -690,6 +723,165 @@ void ViseGameAdapter::dump_loaded_damage_packs_once() {
     }
     write_adapter_log("DamagePack runtime table dump: count=" + std::to_string(n) +
                       (sample.empty() ? std::string("") : (" sample=[" + sample + "]")));
+}
+
+void ViseGameAdapter::ensure_keylento_survival_blips() {
+    if (keylento_blips_created_ || !natives_capable_) return;
+    keylento_blips_created_ = true;
+
+    auto add_blip = [&](float x, float y, float z, uint32_t color) -> int32_t {
+        vise_native_ctx_v1 b{};
+        b.arg_count = 3;
+        b.args[0] = vise_natives_1021::BLIP_STYLE_OBJECTIVE;
+        b.args[1] = pack_f32_pair_zr(x, y);
+        b.args[2] = pack_f32_pair_zr(z, 0.0f);
+        if (!invoke_native_checked(vise_natives_1021::MAP_BLIP_ADD_FOR_COORDS, b) || b.return_count < 1) {
+            return 0;
+        }
+        const int32_t handle = static_cast<int32_t>(b.returns[0] & 0xFFFFFFFFULL);
+        if (handle != 0) {
+            vise_native_ctx_v1 col{};
+            col.arg_count = 3;
+            col.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(handle));
+            col.args[1] = 1;
+            col.args[2] = color;
+            invoke_native_checked(vise_natives_1021::MAP_BLIP_OVERRIDE_COLOUR, col);
+        }
+        return handle;
+    };
+
+    // RE #D verified POI coordinates: Jason's House (Safe House) & 247 Store Key Lento
+    safehouse_blip_ = add_blip(-2351.60f, -5522.80f, 8.40f, vise_natives_1021::BLIP_COLOR_YELLOW);
+    store247_blip_  = add_blip(-2005.40f, -5353.80f, 8.00f, vise_natives_1021::BLIP_COLOR_RED);
+    write_adapter_log("Key Lento survival radar blips created: safehouse=" + std::to_string(safehouse_blip_) +
+                      " store247=" + std::to_string(store247_blip_));
+}
+
+void ViseGameAdapter::remove_keylento_survival_blips() {
+    if (!natives_capable_) {
+        safehouse_blip_ = 0;
+        store247_blip_ = 0;
+        return;
+    }
+    auto rem = [&](int32_t& h) {
+        if (h == 0) return;
+        vise_native_ctx_v1 ex{};
+        ex.arg_count = 1;
+        ex.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(h));
+        if (invoke_native_checked(vise_natives_1021::MAP_DOES_BLIP_EXIST, ex) && ex.return_count >= 1 && ex.returns[0] != 0) {
+            int32_t tmp = h;
+            vise_native_ctx_v1 rm{};
+            rm.arg_count = 1;
+            rm.args[0] = reinterpret_cast<uint64_t>(&tmp);
+            invoke_native_checked(vise_natives_1021::MAP_REMOVE_BLIP, rm);
+        }
+        h = 0;
+    };
+    rem(safehouse_blip_);
+    rem(store247_blip_);
+}
+
+void ViseGameAdapter::apply_apocalypse_atmosphere_if_dirty() {
+    if (!atmosphere_dirty_.exchange(false, std::memory_order_acq_rel) || !natives_capable_) return;
+
+    // 1. RE #C verified 1-cell GRAPHICS::_DISABLE_LODLIGHTS (city blackout!)
+    {
+        vise_native_ctx_v1 bl{};
+        bl.arg_count = 1;
+        bl.args[0] = city_blackout_ ? 1 : 0;
+        invoke_native_checked(vise_natives_1021::GRAPHICS_DISABLE_LODLIGHTS, bl);
+    }
+
+    // 2. RE #C verified 7-cell MISC::SET_WEATHER_TYPE (0=Sun/Auto, 1=Fog, 2=Rain, 3=Thunder)
+    if (weather_preset_ > 0) {
+        const uint32_t wh = (weather_preset_ == 1) ? vise_natives_1021::WEATHER_HASH_FOG
+                          : (weather_preset_ == 2) ? vise_natives_1021::WEATHER_HASH_RAIN
+                                                   : vise_natives_1021::WEATHER_HASH_THUNDER;
+        vise_native_ctx_v1 w{};
+        w.arg_count = 7;
+        w.args[0] = wh;
+        w.args[1] = 1; // bSetNow
+        w.args[2] = 1; // bPersist
+        w.args[3] = 0; // bTransition
+        w.args[4] = f32_to_cell_zr(0.0f);
+        w.args[5] = 0; // bLockFlag
+        w.args[6] = 0; // bClearWetness
+        invoke_native_checked(vise_natives_1021::MISC_SET_WEATHER_TYPE, w);
+    } else {
+        vise_native_ctx_v1 w{};
+        w.arg_count = 7;
+        w.args[0] = vise_natives_1021::WEATHER_HASH_SUN;
+        w.args[1] = 0;
+        w.args[2] = 0; // un-persist
+        w.args[3] = 1;
+        w.args[4] = f32_to_cell_zr(4.0f);
+        w.args[5] = 0;
+        w.args[6] = 0;
+        invoke_native_checked(vise_natives_1021::MISC_SET_WEATHER_TYPE, w);
+    }
+
+    // 3. Re-apply scorched visual toggle across all currently active tracked zombies
+    for (const auto& kv : zombie_engine_.records()) {
+        if (kv.second.stage != PedInfectionStage::TurnedZombie) continue;
+        auto git = zombie_guid_map_.find(kv.second.entity_id);
+        if (git == zombie_guid_map_.end()) continue;
+        if (!native_does_entity_exist(git->second) || native_is_entity_dead(git->second)) continue;
+        vise_native_ctx_v1 sc{};
+        sc.arg_count = 3;
+        sc.args[0] = git->second.lo;
+        sc.args[1] = git->second.hi;
+        sc.args[2] = scorched_zombies_ ? 1 : 0;
+        invoke_native_checked(vise_natives_1021::ENTITY_SET_RENDER_SCORCHED, sc);
+    }
+}
+
+void ViseGameAdapter::toggle_nearest_safehouse_door() {
+    if (!natives_capable_ || !fsm_ || fsm_->state() != MenuState::InWorld) return;
+    const EntityGuid player_ped = native_player_ped();
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    if (!native_get_entity_coords(player_ped, px, py, pz)) return;
+
+    // RE #D verified VISE::_DOOR_FIND_NEAREST(x, y, z, 6.0m) -> u64 door_id
+    vise_native_ctx_v1 find{};
+    find.arg_count = 4;
+    find.args[0] = f32_to_cell_zr(px);
+    find.args[1] = f32_to_cell_zr(py);
+    find.args[2] = f32_to_cell_zr(pz);
+    find.args[3] = f32_to_cell_zr(6.0f);
+    if (!invoke_native_checked(vise_natives_1021::VISE_DOOR_FIND_NEAREST, find) || find.return_count < 1 || find.returns[0] == 0) {
+        show_zombie_subtitle("Рядом (в радиусе 6 м) нет интерактивных дверей", 2600);
+        return;
+    }
+    const uint64_t door_id = find.returns[0];
+
+    bool locked_now = false;
+    vise_native_ctx_v1 info{};
+    info.arg_count = 1;
+    info.args[0] = door_id;
+    if (invoke_native_checked(vise_natives_1021::VISE_DOOR_GET_INFO, info) && info.return_count >= 2 && info.returns[0] != 0) {
+        const uint32_t flags = static_cast<uint32_t>(info.returns[1] & 0xFFFFFFFFULL);
+        locked_now = (flags & 1u) != 0u;
+    }
+
+    const bool want_lock = !locked_now;
+    if (want_lock) {
+        vise_native_ctx_v1 ratio{};
+        ratio.arg_count = 4;
+        ratio.args[0] = door_id;
+        ratio.args[1] = f32_to_cell_zr(0.0f);
+        ratio.args[2] = 0;
+        ratio.args[3] = 2;
+        invoke_native_checked(vise_natives_1021::OBJECT_SET_DOOR_OPEN_RATIO, ratio);
+    }
+    vise_native_ctx_v1 fl{};
+    fl.arg_count = 5;
+    fl.args[0] = door_id;
+    fl.args[1] = 1;
+    fl.args[2] = 1;
+    fl.args[3] = want_lock ? 1 : 0;
+    fl.args[4] = 0;
+    invoke_native_checked(vise_natives_1021::OBJECT_REQUEST_SET_DOOR_FLAGS, fl);
+    show_zombie_subtitle(want_lock ? "Дверь убежища ЗАПЕРТА [L]" : "Дверь убежища ОТКРЫТА [L]", 2600);
 }
 
 void ViseGameAdapter::disarm_zombie_ped(EntityGuid ped, bool full_drop) {
@@ -1062,19 +1254,32 @@ void ViseGameAdapter::order_zombie_feast(EntityGuid zombie_ped, const Vec3f& cor
         std::memcpy(&go.args[2], &params, sizeof(params));
         invoke_native_checked(vise_natives_1021::TASK_TASK_GO_STRAIGHT_TO_COORD, go);
     } else {
-        // Kneel down over the fallen body using verified Pass 3 scenario `kneel_inspect_ground` (0x0E726ECF)!
+        // Varied RE #B feasting scenarios on the ground (kneel_inspect_ground / kneel_vomit_drunk / kneel_browse_garbage)
+        // + real RE #A blood pool around the feeding zombie!
+        static constexpr uint32_t kFeastScens[3] = {
+            vise_natives_1021::SCEN_KNEEL_INSPECT_GROUND,
+            vise_natives_1021::SCEN_KNEEL_VOMIT_DRUNK,
+            vise_natives_1021::SCEN_KNEEL_BROWSE_GARBAGE,
+        };
+        const uint32_t scen = kFeastScens[zkey % 3u];
         const float hdg = native_get_entity_heading_rad(zombie_ped);
         vise_native_ctx_v1 sc{};
         sc.arg_count = 8;
         sc.args[0] = zombie_ped.lo;
         sc.args[1] = zombie_ped.hi;
-        sc.args[2] = vise_natives_1021::SCEN_KNEEL_INSPECT_GROUND;
+        sc.args[2] = scen;
         sc.args[3] = static_cast<uint64_t>(static_cast<uint32_t>(-1));
         sc.args[4] = 1; // playEnterAnim = true
         sc.args[5] = 0; // condHash = 0
         sc.args[6] = f32_to_cell_zr(hdg);
         sc.args[7] = 0;
         invoke_native_checked(vise_natives_1021::TASK_START_SCENARIO_IN_PLACE_HASH, sc);
+
+        vise_native_ctx_v1 bp{};
+        bp.arg_count = 2;
+        bp.args[0] = zombie_ped.lo;
+        bp.args[1] = zombie_ped.hi;
+        invoke_native_checked(vise_natives_1021::GRAPHICS_ADD_BLOOD_POOLS_FOR_PED, bp);
     }
 }
 
@@ -1611,6 +1816,8 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
     poll_pending_zombie_spawns(dt_seconds, player_ped, active_hero);
     poll_pending_weapon_restores(dt_seconds);
     dump_loaded_damage_packs_once();
+    ensure_keylento_survival_blips();
+    apply_apocalypse_atmosphere_if_dirty();
 
     // Clear Key Lento / Jason's House safe-zone shooting/carjack restrictions every 1.0s!
     restriction_clear_accum_sec_ += dt_seconds;
