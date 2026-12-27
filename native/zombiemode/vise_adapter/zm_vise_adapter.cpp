@@ -587,7 +587,7 @@ void ViseGameAdapter::apply_character_state(EntityGuid ped, const CharacterSnaps
     float tx = static_cast<float>(snap.x);
     float ty = static_cast<float>(snap.y);
     float tz = static_cast<float>(snap.z);
-    if (snap_ground_if_outdoor && !snap.in_interior) {
+    if (snap_ground_if_outdoor) {
         float ground_z = tz;
         AlignedVec3 normal{};
         vise_native_ctx_v1 gz{};
@@ -597,7 +597,8 @@ void ViseGameAdapter::apply_character_state(EntityGuid ped, const CharacterSnaps
         gz.args[2] = reinterpret_cast<uint64_t>(&ground_z);
         gz.args[3] = reinterpret_cast<uint64_t>(&normal);
         if (invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, gz) &&
-            gz.return_count >= 1 && gz.returns[0] != 0 && std::isfinite(ground_z)) {
+            gz.return_count >= 1 && gz.returns[0] != 0 && std::isfinite(ground_z) &&
+            std::fabs(ground_z - tz) < 30.0f) {
             tz = ground_z + 0.15f;
         }
     }
@@ -762,11 +763,6 @@ void ViseGameAdapter::cleanup_active_load_resources() {
     ctrl.args[1] = 1;
     ctrl.args[2] = 0;
     invoke_native_checked(vise_natives_1021::SET_PLAYER_CONTROL, ctrl);
-
-    vise_native_ctx_v1 fade{};
-    fade.arg_count = 1;
-    fade.args[0] = 400;
-    invoke_native_checked(vise_natives_1021::REVOKE_SCREEN_FADE_OUT, fade);
 }
 
 void ViseGameAdapter::request_clean_process_exit() const {
@@ -830,75 +826,80 @@ void ViseGameAdapter::install_save_guard_hooks() {
 }
 
 std::string ViseGameAdapter::discover_active_profile_id(std::vector<std::string>* all_found_out) const {
+    const uint64_t now_ms = GetTickCount64();
+    if (last_profile_scan_ms_ != 0 && (now_ms - last_profile_scan_ms_) < 1000u) {
+        if (all_found_out) *all_found_out = cached_all_profiles_;
+        if (cached_all_profiles_.size() > 1 && !user_selected_profile_id_.empty() &&
+            std::find(cached_all_profiles_.begin(), cached_all_profiles_.end(), user_selected_profile_id_) != cached_all_profiles_.end()) {
+            return user_selected_profile_id_;
+        }
+        return cached_profile_id_;
+    }
+
     if (all_found_out) all_found_out->clear();
+    std::vector<std::string> found;
+    std::string resolved;
 
     const std::string env_override = get_env_utf8(L"ZM_PROFILE_ID");
     if (SaveEngine::is_valid_profile_id(env_override)) {
-        if (all_found_out) all_found_out->push_back(env_override);
-        return env_override;
-    }
-
-    std::filesystem::path saves_root;
-    const std::string larp_data = get_env_utf8(L"LARP_DATA_DIR");
-    const bool using_custom_data_dir = !larp_data.empty();
-    if (using_custom_data_dir) {
-        saves_root = std::filesystem::path(larp_data) / "7952987A" / "saves";
+        found.push_back(env_override);
+        resolved = env_override;
     } else {
-        const std::string roaming = get_env_utf8(L"APPDATA");
-        if (!roaming.empty()) {
-            saves_root = std::filesystem::path(roaming) / "app.skuza.vodka" / "data" / "7952987A" / "saves";
-        }
-    }
-
-    std::vector<std::string> found;
-    std::error_code ec;
-    if (!saves_root.empty() && std::filesystem::exists(saves_root, ec)) {
-        for (const auto& entry : std::filesystem::directory_iterator(saves_root, ec)) {
-            if (!entry.is_directory(ec)) continue;
-            const std::string name = entry.path().filename().string();
-            if (SaveEngine::is_valid_profile_id(name)) {
-                found.push_back(name);
+        std::filesystem::path saves_root;
+        const std::string larp_data = get_env_utf8(L"LARP_DATA_DIR");
+        const bool using_custom_data_dir = !larp_data.empty();
+        if (using_custom_data_dir) {
+            saves_root = std::filesystem::path(larp_data) / "7952987A" / "saves";
+        } else {
+            const std::string roaming = get_env_utf8(L"APPDATA");
+            if (!roaming.empty()) {
+                saves_root = std::filesystem::path(roaming) / "app.skuza.vodka" / "data" / "7952987A" / "saves";
             }
         }
-        std::sort(found.begin(), found.end());
+
+        std::error_code ec;
+        if (!saves_root.empty() && std::filesystem::exists(saves_root, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(saves_root, ec)) {
+                if (!entry.is_directory(ec)) continue;
+                const std::string name = entry.path().filename().string();
+                if (SaveEngine::is_valid_profile_id(name)) {
+                    found.push_back(name);
+                }
+            }
+            std::sort(found.begin(), found.end());
+        }
+
+        if (found.size() == 1) {
+            resolved = found[0];
+        } else if (found.size() > 1) {
+            if (!user_selected_profile_id_.empty() &&
+                std::find(found.begin(), found.end(), user_selected_profile_id_) != found.end()) {
+                resolved = user_selected_profile_id_;
+            }
+        } else {
+            if (!using_custom_data_dir) {
+                const std::string cfg_prof = read_vodka_active_profile_from_config();
+                if (SaveEngine::is_valid_profile_id(cfg_prof)) {
+                    found.push_back(cfg_prof);
+                    resolved = cfg_prof;
+                }
+            }
+            if (resolved.empty() && !user_selected_profile_id_.empty() && SaveEngine::is_valid_profile_id(user_selected_profile_id_)) {
+                resolved = user_selected_profile_id_;
+            }
+            if (resolved.empty() && using_custom_data_dir) {
+                const std::string leaf = sanitize_profile_token(std::filesystem::path(larp_data).filename().string());
+                resolved = SaveEngine::is_valid_profile_id(leaf) ? ("profile_" + leaf) : "profile_empty";
+                found.push_back(resolved);
+            }
+        }
     }
+
+    cached_all_profiles_ = found;
+    cached_profile_id_ = resolved;
+    last_profile_scan_ms_ = now_ms;
     if (all_found_out) *all_found_out = found;
-
-    // 1. Exactly one save profile directory -> unambiguous active profile
-    if (found.size() == 1) {
-        return found[0];
-    }
-
-    // 2. Multiple save profile directories -> NEVER guess the first folder!
-    // Require explicit user choice from the ProfileRequired overlay.
-    if (found.size() > 1) {
-        if (!user_selected_profile_id_.empty() &&
-            std::find(found.begin(), found.end(), user_selected_profile_id_) != found.end()) {
-            return user_selected_profile_id_;
-        }
-        return {};
-    }
-
-    // 3. Brand-new empty profile (0 save directories yet):
-    // Derive deterministic profile key from VODKA activeProfile (or clean profile slot)
-    // so v0.0.2 works on first launch on an empty profile without requiring campaign saves!
-    if (!using_custom_data_dir) {
-        const std::string cfg_prof = read_vodka_active_profile_from_config();
-        if (SaveEngine::is_valid_profile_id(cfg_prof)) {
-            if (all_found_out) all_found_out->push_back(cfg_prof);
-            return cfg_prof;
-        }
-    }
-    if (!user_selected_profile_id_.empty() && SaveEngine::is_valid_profile_id(user_selected_profile_id_)) {
-        return user_selected_profile_id_;
-    }
-    if (using_custom_data_dir) {
-        const std::string leaf = sanitize_profile_token(std::filesystem::path(larp_data).filename().string());
-        const std::string id = SaveEngine::is_valid_profile_id(leaf) ? ("profile_" + leaf) : "profile_empty";
-        if (all_found_out) all_found_out->push_back(id);
-        return id;
-    }
-    return {};
+    return resolved;
 }
 
 bool ViseGameAdapter::initialize() {
@@ -1558,12 +1559,7 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
             return;
         }
 
-        // Smooth fade out + freeze ped + start streaming sphere at target location (Chapter 1 House or saved pos)
-        vise_native_ctx_v1 fo{};
-        fo.arg_count = 1;
-        fo.args[0] = 250;
-        invoke_native_checked(vise_natives_1021::INITIATE_SCREEN_FADE_OUT, fo);
-
+        // Freeze ped + start streaming sphere at target location (NO screen fade-out — avoids 1.0.2.1 fade lock!)
         frozen_ped_ = ped;
         vise_native_ctx_v1 fr{};
         fr.arg_count = 3;
@@ -1576,7 +1572,7 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         vise_native_ctx_v1 foc{};
         foc.arg_count = 4;
         foc.args[0] = pack_f32_pair(tx, ty);
-        foc.args[1] = pack_f32_pair(std::max(tz, 5.0f), 0.0f);
+        foc.args[1] = pack_f32_pair(std::max(tz, 50.0f), 0.0f);
         foc.args[2] = 0;
         foc.args[3] = 0;
         invoke_native_checked(vise_natives_1021::SET_FOCUS_POS_AND_VEL, foc);
@@ -1597,7 +1593,7 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
         vise_native_ctx_v1 ls{};
         ls.arg_count = 4;
         ls.args[0] = pack_f32_pair(tx, ty);
-        ls.args[1] = pack_f32_pair(tz, 0.0f);
+        ls.args[1] = pack_f32_pair(std::max(tz, 50.0f), 0.0f);
         ls.args[2] = f32_to_cell(60.0f);
         ls.args[3] = 0;
         load_scene_started_ = invoke_native_checked(vise_natives_1021::LOAD_SCENE_START_SPHERE, ls) &&
@@ -1648,7 +1644,19 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
                           ir.return_count >= 1 && ir.returns[0] != 0;
         }
 
-        if ((scene_ok && interior_ok) || load_elapsed_sec_ >= 6.0) {
+        // Probe ground Z while streaming so outdoor/house coordinates always land on solid ground
+        float probe_gz = tz;
+        AlignedVec3 probe_norm{};
+        vise_native_ctx_v1 gz{};
+        gz.arg_count = 4;
+        gz.args[0] = pack_f32_pair(tx, ty);
+        gz.args[1] = pack_f32_pair(tz + 50.0f, 0.0f);
+        gz.args[2] = reinterpret_cast<uint64_t>(&probe_gz);
+        gz.args[3] = reinterpret_cast<uint64_t>(&probe_norm);
+        const bool ground_ready = invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, gz) &&
+                                  gz.return_count >= 1 && gz.returns[0] != 0 && std::isfinite(probe_gz);
+
+        if ((scene_ok && interior_ok && (ground_ready || load_elapsed_sec_ >= 2.5)) || load_elapsed_sec_ >= 8.0) {
             active_load_stage_ = LoadStage::PlacingCharacters;
             active_load_detail_ = "Размещение Джейсона и Люсии и восстановление состояния...";
         }
@@ -1669,15 +1677,15 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
             return;
         }
 
-        // Apply active hero coords, heading, visibility, and health
-        apply_character_state(active_ped, primary_target, !primary_target.in_interior);
+        // Apply active hero coords, heading, visibility, and health (ground-snap when collision loaded)
+        apply_character_state(active_ped, primary_target, true);
 
         // Place partner hero (Lucia or Jason) at saved/house position and restore partner health
         const HeroId partner_hero = (target_hero == HeroId::Jason) ? HeroId::Lucia : HeroId::Jason;
         const CharacterSnapshot& partner_target = (partner_hero == HeroId::Jason) ? jason_target : lucia_target;
         const EntityGuid partner_ped = resolve_or_spawn_protagonist_ped(partner_hero, true);
         if (native_does_entity_exist(partner_ped) && !(partner_ped == active_ped)) {
-            apply_character_state(partner_ped, partner_target, !partner_target.in_interior);
+            apply_character_state(partner_ped, partner_target, true);
         }
 
         // Apply saved game clock (4-cell ABI: hour, min, sec, skipTime=true)
@@ -1794,14 +1802,21 @@ void ViseGameAdapter::on_tick(double dt_seconds) {
     }
 
     poll_xinput_gamepad();
+    const bool had_ui_input = [&]() {
+        std::lock_guard<std::mutex> lk(input_mu_);
+        return !pending_inputs_.empty();
+    }();
     process_ui_inputs();
     advance_world_load(dt_seconds);
     monitor_in_world_events();
 
+    status_sync_accum_sec_ += dt_seconds;
     if (fsm_) {
-        fsm_->sync_runtime_state();
         if (fsm_->state() == MenuState::Loading) {
             fsm_->poll_loading();
+        } else if (had_ui_input || status_sync_accum_sec_ >= 1.0) {
+            status_sync_accum_sec_ = 0.0;
+            fsm_->sync_runtime_state();
         }
     }
     publish_hud_snapshot();

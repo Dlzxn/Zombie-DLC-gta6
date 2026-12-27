@@ -96,10 +96,16 @@ private:
     bool pause_page_owned_ = false;
     int cursor_index_ = 0;
     uint64_t tick_count_ = 0;
+    double status_sync_accum_sec_ = 1.0;
     std::atomic<bool> first_hud_logged_{false};
     bool prev_player_dead_ = false;
     bool prev_game_paused_ = false;
     bool pending_clean_exit_confirm_ = false;
+
+    // Cached profile discovery (refreshed at most once per second or on UI actions to prevent tick hitches)
+    mutable std::string cached_profile_id_;
+    mutable std::vector<std::string> cached_all_profiles_;
+    mutable uint64_t last_profile_scan_ms_ = 0;
 
     // Explicit user-chosen profile when multiple VODKA save folders exist
     std::string user_selected_profile_id_;
