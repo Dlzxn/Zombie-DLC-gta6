@@ -358,6 +358,8 @@ inline constexpr uint64_t TASK_IS_PED_SPRINTING              = 0xD3F03E97A81BA83
 inline constexpr uint64_t TASK_IS_PED_RUNNING                = 0xE890D75D3AD79003ULL; // (Ped(2)) -> b
 inline constexpr uint64_t WEAPON_REMOVE_ALL_OF_CATEGORY      = 0xB6BD7F776A5B4AECULL; // (Ped(2), i32 carryClass 1..3) -> void
 inline constexpr uint64_t PLAYER_SET_HEALTH_RECHARGE_MULT    = 0x14308F2177663DBBULL; // (i32 playerIdx, f32 mult) -> void
+inline constexpr uint64_t PLAY_ANIMPOSTFX_STACKHASH_TIMED    = 0x5EB9148687FC9B77ULL; // (u32 stackHash, i32 durationMs) -> void
+inline constexpr uint32_t ANIMPOSTFX_PLAYER_IMPACT_FALL      = 0x4C70DCAAu;           // Verified PlayerImpactFall impact jolt
 
 // Verified 1.0.2.1 ragdoll type hashes & relationship constants
 inline constexpr uint32_t RAGDOLL_TYPE_RELAX                 = 0x4349E22Bu;

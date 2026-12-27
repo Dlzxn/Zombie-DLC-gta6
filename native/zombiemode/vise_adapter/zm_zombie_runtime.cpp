@@ -193,12 +193,13 @@ void ViseGameAdapter::trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_m
 
 void ViseGameAdapter::play_ped_pain_groan(EntityGuid ped, int32_t pain_id) {
     if (!native_does_entity_exist(ped) || native_is_entity_dead(ped)) return;
-    // Verified 5-cell ABI: (Ped(2), i32 painId, f32 p2, b p3)
+    // Verified 1.0.2.1 PLAY_PAIN range is strictly 0..13 (cmp edx, 0xD at 0x04C0DA6F)
+    const int32_t clamped_id = std::clamp(pain_id, 0, 13);
     vise_native_ctx_v1 p{};
     p.arg_count = 5;
     p.args[0] = ped.lo;
     p.args[1] = ped.hi;
-    p.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(pain_id));
+    p.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(clamped_id));
     p.args[3] = f32_to_cell_zr(0.0f);
     p.args[4] = 0;
     invoke_native_checked(vise_natives_1021::AUDIO_PLAY_PAIN, p);
@@ -397,7 +398,7 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         invoke_native_checked(vise_natives_1021::PED_SET_PED_RELATIONSHIP_GROUP, rg);
     }
 
-    play_ped_pain_groan(ped, 16);
+    play_ped_pain_groan(ped, 11); // Valid 0..13 pain roar on turn
 }
 
 void ViseGameAdapter::order_zombie_combat(EntityGuid zombie_ped, EntityGuid target_ped) {
@@ -519,6 +520,12 @@ void ViseGameAdapter::execute_zombie_commands(
                 }
                 if (cmd.hero_id == active_hero) {
                     bite_flash_alpha_ = 0.85f;
+                    // Brief native impact jolt on bite (verified PlayerImpactFall stackhash)
+                    vise_native_ctx_v1 fx{};
+                    fx.arg_count = 2;
+                    fx.args[0] = vise_natives_1021::ANIMPOSTFX_PLAYER_IMPACT_FALL;
+                    fx.args[1] = 450u;
+                    invoke_native_checked(vise_natives_1021::PLAY_ANIMPOSTFX_STACKHASH_TIMED, fx);
                     const int pct = static_cast<int>(std::lround(zombie_engine_.hero_infection_pct(active_hero)));
                     const ZombieTierSpec sp = ZombieOutbreakEngine::tier_spec(cmd.tier);
                     show_zombie_subtitle(

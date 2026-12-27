@@ -414,7 +414,7 @@ void ZombieOutbreakEngine::tick(
                 ZombieCommand groan{};
                 groan.kind = ZombieCommandKind::PlayPainGroan;
                 groan.entity_id = rec.entity_id;
-                groan.int_param = (rec.bluing_progress > 0.6f) ? 16 : 6;
+                groan.int_param = (rec.bluing_progress > 0.6f) ? 11 : 6; // Verified 1.0.2.1 PLAY_PAIN range 0..13
                 out_cmds.push_back(groan);
             }
 
