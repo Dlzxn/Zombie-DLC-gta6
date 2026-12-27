@@ -44,17 +44,16 @@ inline uint64_t f32_to_cell_zr(float v) {
     return static_cast<uint64_t>(bits);
 }
 
-// Verified GTA VI 1.0.2.1 ambient civilian MM3-64 ped model hashes (from VISE v1.1.0 ped_catalog_data.hpp)
-inline constexpr std::array<uint64_t, 8> kVerifiedCivilianModels = {{
+// Verified GTA VI 1.0.2.1 curated human MM3-64 ped models (from VISE v1.1.0 kPedQuickPicks + ped_catalog_data.hpp)
+inline constexpr std::array<uint64_t, 6> kWalkerRunnerModels = {{
+    0x903978ED51A7B94AULL, // s_m_x_aa_emt_00 (Paramedic / EMT)
+    0x905A787467808668ULL, // s_m_x_vc_policedispatch_00 (Vice City Police)
+    0xF9F15F93B83EE75DULL, // s_f_x_vb_policebeach_00 (Vice Beach Police Female)
+    0xA5624D7F943BF2D0ULL, // s_m_x_aa_parkranger_00 (Park Ranger)
+    0x49CBEA11ECC603FCULL, // s_m_x_vd_firefighteruniform_00 (Firefighter)
     0xE4E40736E366D491ULL, // a_m_y_kl_genpop_casual_mixed_mid_00 (Key Lento local)
-    0x508FB07AF4A65DF1ULL, // a_m_o_aa_genpopruralretiree_mixed_mixed_mid_00
-    0x5CAAD4E2E9561012ULL, // a_m_o_aa_activewear_casual_mixed_mid_00
-    0xFD8BE3600D59CC8BULL, // a_m_m_aa_touristhigh_mixed_mixed_high_00
-    0x2C78F1C4056EE13EULL, // a_f_o_aa_genpopruralretiree_mixed_mixed_mid_00
-    0x4F33141A79CA42D0ULL, // a_f_o_aa_activewear_casual_mixed_mid_00
-    0x7CA631FEDD1F9B70ULL, // a_f_m_aa_touristhigh_mixed_mixed_high_00
-    0x0B2A5CF2B5C3D28EULL, // a_f_o_aa_retireebeachlocal_casual_mixed_mid_00
 }};
+inline constexpr uint64_t kBruteModel = 0xE30935864A8FDB5AULL; // s_m_x_aa_armoredswat_00 (Armored SWAT Brute!)
 
 // Binary-verified GTA VI 1.0.2.1 RagdollParams passed by pointer to PED::_REQUEST_RAGDOLL_FOR_PED (0x04BD49E0 -> 0x04BE4600)
 struct alignas(16) RagdollParams1021 {
@@ -243,18 +242,11 @@ void ViseGameAdapter::play_ped_pain_groan(EntityGuid ped, int32_t pain_id) {
     invoke_native_checked(vise_natives_1021::AUDIO_PLAY_PAIN, p);
 }
 
-void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float /*bluing_progress*/, int visual_stage) {
+void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float /*bluing_progress*/, int /*visual_stage*/) {
     if (!native_does_entity_exist(ped) || native_is_entity_dead(ped)) return;
-    // NOTE: Do NOT call AUDIO::SET_PED_IS_DRUNK (0x04BF8F30) — proven in live 1.0.2.1 crash log to deref
-    // NULL audPedAudioEntity + 0xE48 on ambient/freshly spawned peds!
-    if (visual_stage >= 2) {
-        vise_native_ctx_v1 tint{};
-        tint.arg_count = 3;
-        tint.args[0] = ped.lo;
-        tint.args[1] = ped.hi;
-        tint.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(std::clamp(visual_stage, 1, 4)));
-        invoke_native_checked(vise_natives_1021::ENTITY_SET_LIQUID_TINT_INDEX, tint);
-    }
+    // NOTE: Do NOT call AUDIO::SET_PED_IS_DRUNK (0x04BF8F30 -> NULL+0xE48 crash)
+    // and do NOT call ENTITY::_SET_LIQUID_TINT_INDEX_FOR_ENTITY (0x65813967860DE210 -> breaks entity visibility!).
+    // Hook point ready for verified PED::APPLY_PED_DAMAGE_PACK hashes from RE Pass #2.
 }
 
 void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
@@ -273,6 +265,38 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
     }
 
     const ZombieTierSpec spec = ZombieOutbreakEngine::tier_spec(tier);
+
+    // Ensure zombie ped is 100% visible (mirrors VISE scarlett::set_entity_visibility_safe)
+    {
+        vise_native_ctx_v1 ra{};
+        ra.arg_count = 2;
+        ra.args[0] = ped.lo;
+        ra.args[1] = ped.hi;
+        invoke_native_checked(vise_natives_1021::RESET_ENTITY_ALPHA, ra);
+
+        vise_native_ctx_v1 sa{};
+        sa.arg_count = 4;
+        sa.args[0] = ped.lo;
+        sa.args[1] = ped.hi;
+        sa.args[2] = 255u;
+        sa.args[3] = 0;
+        invoke_native_checked(vise_natives_1021::SET_ENTITY_ALPHA, sa);
+
+        vise_native_ctx_v1 vis1{};
+        vis1.arg_count = 3;
+        vis1.args[0] = ped.lo;
+        vis1.args[1] = ped.hi;
+        vis1.args[2] = 1;
+        invoke_native_checked(vise_natives_1021::SET_ENTITY_VISIBLE, vis1);
+
+        vise_native_ctx_v1 vis2{};
+        vis2.arg_count = 4;
+        vis2.args[0] = ped.lo;
+        vis2.args[1] = ped.hi;
+        vis2.args[2] = 1;
+        vis2.args[3] = 1;
+        invoke_native_checked(vise_natives_1021::SET_ENTITY_VISIBLE_REAL, vis2);
+    }
 
     // Clear tasks so the newly turned zombie gets up cleanly off the ground
     {
@@ -620,7 +644,9 @@ bool ViseGameAdapter::queue_spawn_test_zombie(ZombieTier tier, float dist_m, boo
     const float sy = py + std::cos(hdg_rad) * dist_m;
     const float sz = pz + 0.25f;
 
-    const uint64_t model = kVerifiedCivilianModels[spawn_model_cursor_++ % kVerifiedCivilianModels.size()];
+    const uint64_t model = (tier == ZombieTier::Brute)
+                               ? kBruteModel
+                               : kWalkerRunnerModels[spawn_model_cursor_++ % kWalkerRunnerModels.size()];
 
     // VISE::_CREATE_PED_TRACKED(u64 model64, Vec3(2), f32 headingRad) -> u32 reqId
     vise_native_ctx_v1 sp{};
@@ -697,21 +723,44 @@ void ViseGameAdapter::poll_pending_zombie_spawns(double dt_seconds, const Entity
             invoke_native_checked(vise_natives_1021::VISE_CREATE_RELEASE, rel);
             it->request_id = 0;
 
-            // Ensure newly created ped is visible
+            // Ensure newly created ped is 100% visible (exact VISE set_entity_visibility_safe recipe!)
             if (native_does_entity_exist(it->spawned_ped)) {
-                vise_native_ctx_v1 vis{};
-                vis.arg_count = 4;
-                vis.args[0] = it->spawned_ped.lo;
-                vis.args[1] = it->spawned_ped.hi;
-                vis.args[2] = 1;
-                vis.args[3] = 0;
-                invoke_native_checked(vise_natives_1021::SET_ENTITY_VISIBLE_REAL, vis);
+                vise_native_ctx_v1 ra{};
+                ra.arg_count = 2;
+                ra.args[0] = it->spawned_ped.lo;
+                ra.args[1] = it->spawned_ped.hi;
+                invoke_native_checked(vise_natives_1021::RESET_ENTITY_ALPHA, ra);
 
-                vise_native_ctx_v1 al{};
-                al.arg_count = 2;
-                al.args[0] = it->spawned_ped.lo;
-                al.args[1] = it->spawned_ped.hi;
-                invoke_native_checked(vise_natives_1021::RESET_ENTITY_ALPHA, al);
+                vise_native_ctx_v1 sa{};
+                sa.arg_count = 4;
+                sa.args[0] = it->spawned_ped.lo;
+                sa.args[1] = it->spawned_ped.hi;
+                sa.args[2] = 255u;
+                sa.args[3] = 0;
+                invoke_native_checked(vise_natives_1021::SET_ENTITY_ALPHA, sa);
+
+                vise_native_ctx_v1 vis1{};
+                vis1.arg_count = 3;
+                vis1.args[0] = it->spawned_ped.lo;
+                vis1.args[1] = it->spawned_ped.hi;
+                vis1.args[2] = 1;
+                invoke_native_checked(vise_natives_1021::SET_ENTITY_VISIBLE, vis1);
+
+                vise_native_ctx_v1 vis2{};
+                vis2.arg_count = 4;
+                vis2.args[0] = it->spawned_ped.lo;
+                vis2.args[1] = it->spawned_ped.hi;
+                vis2.args[2] = 1;
+                vis2.args[3] = 1;
+                invoke_native_checked(vise_natives_1021::SET_ENTITY_VISIBLE_REAL, vis2);
+
+                vise_native_ctx_v1 me{};
+                me.arg_count = 4;
+                me.args[0] = it->spawned_ped.lo;
+                me.args[1] = it->spawned_ped.hi;
+                me.args[2] = 1;
+                me.args[3] = 1;
+                invoke_native_checked(vise_natives_1021::SET_ENTITY_AS_MISSION_ENTITY, me);
             }
             ++it;
             continue;
