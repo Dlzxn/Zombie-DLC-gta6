@@ -88,6 +88,7 @@ def main() -> int:
         NATIVE_DIR / "vise_adapter" / "zm_boot_cinema.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_vise_adapter.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_zombie_runtime.cpp",
+        NATIVE_DIR / "vise_adapter" / "zm_survival_world.cpp",
         NATIVE_DIR / "vise_adapter" / "vise_plugin_main.cpp",
     ]
     asi_out = OUT_DIR / "ZombieMode.asi"

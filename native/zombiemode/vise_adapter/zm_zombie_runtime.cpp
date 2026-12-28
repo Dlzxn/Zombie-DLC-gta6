@@ -326,6 +326,7 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
     traffic_sweep_logged_ = false;
     traffic_sweep_accum_sec_ = 0.0;
     last_player_veh_key_ = 0;
+    reset_survival_world_systems();
     write_adapter_log(
         "ZombieOutbreakEngine initialized (80/20 city outbreak + sparse traffic + 4 zombie classes): jason_inf=" +
         std::to_string(zombie_engine_.hero_infection_pct(HeroId::Jason)) + "% medkits=" +
@@ -729,7 +730,18 @@ void ViseGameAdapter::enforce_apocalypse_traffic_and_law(const EntityGuid& playe
                 }
             }
         }
-        if (player_inside || vkey == last_player_veh_key_) continue;
+        if (player_inside) {
+            // Mark player's active vehicle as mission entity so ambient population sweeps NEVER clear it!
+            vise_native_ctx_v1 sm{};
+            sm.arg_count = 4;
+            sm.args[0] = v.lo;
+            sm.args[1] = v.hi;
+            sm.args[2] = 1;
+            sm.args[3] = 1;
+            invoke_native_checked(vise_natives_1021::ENTITY_SET_AS_MISSION_ENTITY, sm);
+            continue;
+        }
+        if (vkey == last_player_veh_key_) continue;
 
         // Skip mission / script-owned vehicles and non-ambient population types (RE #F: 6 = ambient)
         vise_native_ctx_v1 im{};
@@ -755,38 +767,24 @@ void ViseGameAdapter::enforce_apocalypse_traffic_and_law(const EntityGuid& playe
         excess_candidates.push_back({v, vkey, d});
     }
 
-    // Keep the 3 closest ambient cars so the player can always find a ride; cull excess cars > 26m away (max 4/sweep)
-    constexpr size_t kMaxKeptAmbientVehicles = 3u;
-    int deleted_now = 0;
-    if (excess_candidates.size() > kMaxKeptAmbientVehicles) {
-        std::sort(excess_candidates.begin(), excess_candidates.end(),
-                  [](const CandVeh& a, const CandVeh& b) { return a.dist < b.dist; });
-        for (size_t i = kMaxKeptAmbientVehicles; i < excess_candidates.size() && deleted_now < 4; ++i) {
-            if (excess_candidates[i].dist < 26.0f) continue; // never pop out right in front of the player
-            const EntityGuid v = excess_candidates[i].guid;
-            vise_native_ctx_v1 sm{};
-            sm.arg_count = 4;
-            sm.args[0] = v.lo;
-            sm.args[1] = v.hi;
-            sm.args[2] = 1;
-            sm.args[3] = 1;
-            invoke_native_checked(vise_natives_1021::ENTITY_SET_AS_MISSION_ENTITY, sm);
-
-            vise_native_ctx_v1 dv{};
-            dv.arg_count = 2;
-            dv.args[0] = v.lo;
-            dv.args[1] = v.hi;
-            invoke_native_checked(vise_natives_1021::VEH_DELETE_VEHICLE, dv);
-            ++deleted_now;
-        }
+    // RE Report #I CRITICAL SAFETY: NEVER call DELETE_VEHICLE on ambient world vehicles (can fault 0xC0000005)!
+    // Instead, when excess ambient clutter (> 4 cars) builds up, safely trigger engine ambient population sweep
+    // (player's vehicle is already marked mission entity above, and our Day-1 wrecks are script-owned!).
+    bool triggered_pop_clear = false;
+    if (excess_candidates.size() > 4u) {
+        vise_native_ctx_v1 cv{};
+        invoke_native_checked(vise_natives_1021::VEH_CLEAR_AMBIENT_VEH_POPULATION, cv);
+        vise_native_ctx_v1 cr{};
+        invoke_native_checked(vise_natives_1021::POP_CLEAR_AMBIENT_ROAD_POP, cr);
+        triggered_pop_clear = true;
     }
 
     if (!traffic_sweep_logged_) {
         traffic_sweep_logged_ = true;
         write_adapter_log(
-            "ApocalypseTraffic first sweep: nearby=" + std::to_string(n_vehs) +
+            "ApocalypseTraffic first sweep (RE #F+#I safe): nearby=" + std::to_string(n_vehs) +
             " ambient_candidates=" + std::to_string(excess_candidates.size()) +
-            " culled=" + std::to_string(deleted_now));
+            " pop_clear=" + (triggered_pop_clear ? "YES" : "NO"));
     }
 }
 
@@ -1504,6 +1502,40 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         kt.args[1] = ped.hi;
         kt.args[2] = 1;
         invoke_native_checked(vise_natives_1021::PED_SET_PED_KEEP_TASK, kt);
+
+        // RE Report #G [PROVEN]: relentless melee-only predator posture + shambling drunk gait for Tier 1!
+        vise_native_ctx_v1 mo{};
+        mo.arg_count = 3;
+        mo.args[0] = ped.lo; mo.args[1] = ped.hi; mo.args[2] = 1;
+        invoke_native_checked(vise_natives_1021::PED_SET_MELEE_ONLY, mo);
+
+        vise_native_ctx_v1 ma{};
+        ma.arg_count = 3;
+        ma.args[0] = ped.lo; ma.args[1] = ped.hi; ma.args[2] = 2;
+        invoke_native_checked(vise_natives_1021::PED_SET_MELEE_ABILITY, ma);
+
+        vise_native_ctx_v1 mtr{};
+        mtr.arg_count = 3;
+        mtr.args[0] = ped.lo; mtr.args[1] = ped.hi; mtr.args[2] = f32_to_cell_zr(2.5f);
+        invoke_native_checked(vise_natives_1021::PED_SET_MELEE_TRIGGER_RANGE, mtr);
+
+        vise_native_ctx_v1 am{};
+        am.arg_count = 4;
+        am.args[0] = ped.lo; am.args[1] = ped.hi; am.args[2] = 1;
+        am.args[3] = static_cast<uint64_t>(static_cast<uint32_t>(-1));
+        invoke_native_checked(vise_natives_1021::PED_SET_USING_ACTION_MODE, am);
+
+        if (tier == ZombieTier::Shambler) {
+            vise_native_ctx_v1 drk{};
+            drk.arg_count = 3;
+            drk.args[0] = ped.lo; drk.args[1] = ped.hi; drk.args[2] = 1;
+            invoke_native_checked(vise_natives_1021::AUDIO_SET_PED_IS_DRUNK, drk);
+
+            vise_native_ctx_v1 mbr{};
+            mbr.arg_count = 3;
+            mbr.args[0] = ped.lo; mbr.args[1] = ped.hi; mbr.args[2] = f32_to_cell_zr(1.05f);
+            invoke_native_checked(vise_natives_1021::PED_SET_MAX_MOVE_BLEND_RATIO, mbr);
+        }
     }
 
     // Apply full Variant 1 + RE Report #E corpse visuals (blue-green skin + 4-float blood + dirt/wet/sweat + damagePack!)
@@ -2182,6 +2214,7 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
     ensure_keylento_survival_blips();
     apply_apocalypse_atmosphere_if_dirty();
     enforce_apocalypse_traffic_and_law(player_ped, dt_seconds);
+    tick_survival_world_systems(player_ped, active_hero, dt_seconds);
 
     // Clear Key Lento / Jason's House safe-zone shooting/carjack restrictions every 1.0s!
     restriction_clear_accum_sec_ += dt_seconds;

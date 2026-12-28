@@ -1627,7 +1627,8 @@ void ViseGameAdapter::shutdown() {
         host_ = nullptr;
         return;
     }
-    // Clean up Key Lento radar blips, restore traffic/law caps & city lights when leaving Zombie Mode!
+    // Clean up Key Lento radar blips, Day-1 wrecks/barricades, restore traffic/law caps & city lights when leaving Zombie Mode!
+    cleanup_day1_wrecks_and_barricades();
     restore_vanilla_traffic_and_law();
     remove_keylento_survival_blips();
     if (city_blackout_ && natives_capable_) {
@@ -1938,7 +1939,8 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
 }
 
 ExitResult ViseGameAdapter::exit_zombie_world() {
-    // Clean up Key Lento radar blips, restore traffic/law caps & city lights when leaving Zombie Mode!
+    // Clean up Key Lento radar blips, Day-1 wrecks/barricades, restore traffic/law caps & city lights when leaving Zombie Mode!
+    cleanup_day1_wrecks_and_barricades();
     restore_vanilla_traffic_and_law();
     remove_keylento_survival_blips();
     if (city_blackout_ && natives_capable_) {
@@ -2164,6 +2166,30 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
         return;
     }
 
+    // F7 switches active hero (Jason <-> Lucia, RE #H PLAYER::_CHANGE_PLAYER_TO_PED)
+    if (!overlay_open_ && !test_panel_open_ && vk_code == VK_F7) {
+        pending_inputs_.push_back(UiInput::SwapHero);
+        return;
+    }
+
+    // B toggles companion partner between Follow/Buddy and Guard Safehouse (RE #H)
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'B') {
+        pending_inputs_.push_back(UiInput::TogglePartnerGuard);
+        return;
+    }
+
+    // E loots the nearest Day-1 abandoned wrecked vehicle (RE #I)
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'E') {
+        pending_inputs_.push_back(UiInput::LootNearbyWreck);
+        return;
+    }
+
+    // K places a 3D buildable barricade in front of the player (RE #I VISE::_CREATE_OBJECT_TRACKED)
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'K') {
+        pending_inputs_.push_back(UiInput::PlaceBarricade);
+        return;
+    }
+
     // F9 triggers an on-demand nearby outbreak wave for live playtesting
     if (!overlay_open_ && !test_panel_open_ && vk_code == VK_F9) {
         pending_inputs_.push_back(UiInput::TriggerTestOutbreak);
@@ -2277,6 +2303,22 @@ void ViseGameAdapter::process_ui_inputs() {
         }
         if (ev == UiInput::ToggleNearestDoor) {
             toggle_nearest_safehouse_door();
+            continue;
+        }
+        if (ev == UiInput::SwapHero) {
+            handle_swap_hero_input();
+            continue;
+        }
+        if (ev == UiInput::TogglePartnerGuard) {
+            handle_toggle_partner_guard();
+            continue;
+        }
+        if (ev == UiInput::LootNearbyWreck) {
+            handle_loot_nearby_wreck();
+            continue;
+        }
+        if (ev == UiInput::PlaceBarricade) {
+            handle_place_barricade();
             continue;
         }
         if (ev == UiInput::OpenEntry) {
@@ -2984,6 +3026,8 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.pool_ped_count = last_pool_ped_count_;
     s.nearby_living_npcs = last_nearby_living_npcs_;
     s.pending_spawns = static_cast<int>(pending_zombie_spawns_.size());
+    s.interact_prompt = interact_prompt_text_;
+    s.partner_status = partner_status_text_;
     collect_zombie_screen_markers(s.zombie_markers);
 
     if (diagnostic_open_ && natives_capable_) {
@@ -3247,8 +3291,25 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             const float nl = std::clamp(snap.zombie_stats.player_noise_level, 0.05f, 1.0f);
             draw->draw_rect(draw->ctx, nx, ny, nw * nl, nh,
                             nl > 0.7f ? 0.95f : 0.85f, nl > 0.7f ? 0.35f : 0.78f, 0.30f, 0.92f, 2.0f * sc);
-            draw_str(nx + nw + 10.0f * sc, py + 29.0f * sc, "[F6] Настройки • [F5] Тесты",
-                     12.5f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.72f, 0.80f, 0.88f);
+            draw_str(nx + nw + 10.0f * sc, py + 29.0f * sc,
+                     snap.partner_status.empty()
+                         ? std::string("[F7] Герой • [K] Баррикада • [F6]")
+                         : (snap.partner_status + " • [F7] Герой"),
+                     12.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.80f, 0.78f, 0.90f);
+        }
+
+        // Contextual [E] Day-1 Wreck Looting prompt (bottom-center)
+        if (!snap.interact_prompt.empty()) {
+            const float iw = 430.0f * sc;
+            const float ih = 38.0f * sc;
+            const float ix = (vw - iw) * 0.5f;
+            const float iy = vh - 132.0f * sc;
+            draw->draw_rect(draw->ctx, ix, iy, iw, ih, 0.06f, 0.11f, 0.08f, 0.90f, 6.0f * sc);
+            if (draw->draw_rect_outline) {
+                draw->draw_rect_outline(draw->ctx, ix, iy, iw, ih, 0.30f, 0.94f, 0.54f, 0.95f, 6.0f * sc, 1.5f * sc);
+            }
+            draw_str(vw * 0.5f, iy + 10.0f * sc, snap.interact_prompt, 15.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                     0.88f, 0.98f, 0.91f, 1.0f, VISE_TEXT_ALIGN_CENTER);
         }
 
         // Interactive [F5] Zombie Test Panel (right side — keeps street view completely clear!)

@@ -506,6 +506,66 @@ inline constexpr uint64_t ENTITY_IS_A_MISSION_ENTITY         = 0xB24B442EEC7E6F0
 inline constexpr uint64_t ENTITY_GET_POPULATION_TYPE         = 0x492847A4521D779DULL; // (Entity(2)) -> i32 (6=ambient)
 inline constexpr uint64_t LAW_SET_WANTED_SUPPRESSED          = 0xBD98CF676638B3A1ULL; // (b) -> void
 
+// Verified GTA VI 1.0.2.1 RE #G (Melee, Gait, ClipSet/AnimDict Dump) [PROVEN]
+inline constexpr uint64_t PED_SET_USING_ACTION_MODE          = 0x1F04AC9828A5330AULL; // (Ped(2), b, i32) -> void
+inline constexpr uint64_t PED_SET_MELEE_ONLY                 = 0x00B9ADCF9CDA1D8FULL; // (Ped(2), b) -> void
+inline constexpr uint64_t PED_SET_MELEE_ABILITY              = 0x0B0B2E48F90A640DULL; // (Ped(2), i32) -> void
+inline constexpr uint64_t PED_SET_MELEE_TRIGGER_RANGE        = 0x49BF8B0B044F142FULL; // (Ped(2), f32) -> void
+inline constexpr uint64_t STREAMING_REQUEST_MODEL            = 0x9DB903CF05D701C5ULL; // (u64 model64) -> void
+inline constexpr uint64_t RVA_CLIP_SET_MANAGER_PTR           = 0x0AB73AE8ULL;
+inline constexpr uint64_t RVA_ANIM_DICT_ENTRIES_PTR          = 0x0AB3CE78ULL;
+inline constexpr uint64_t RVA_ANIM_DICT_BUCKETS_PTR          = 0x0AB3CE88ULL;
+inline constexpr uint64_t RVA_ANIM_DICT_BUCKET_COUNT         = 0x0AB3CE90ULL;
+
+// Verified GTA VI 1.0.2.1 RE #H (Dual Hero Buddy AI, PersChar Outfit, High-Infection FX) [PROVEN]
+inline constexpr uint64_t PERSCHAR_CREATE_PERSISTENT         = 0x9A7C26AEB0891C98ULL; // (u32 hash) -> PersChar(2)
+inline constexpr uint64_t MISC_GET_DEFAULT_OUTFIT_PERS       = 0x9FB536C1F4096ED3ULL; // (u32 hash, u32 subKey, u32* outCtx) -> u32 coll
+inline constexpr uint64_t MISC_FORCE_APPLY_OUTFIT_COLL       = 0x445E49C55E96BD9EULL; // (u32 coll, u64 0, Ped(2), u32 flags) -> b
+inline constexpr uint64_t PED_CREATE_GROUP                   = 0xF011E5C26FC8F141ULL; // () -> PedGroup(2)
+inline constexpr uint64_t PED_DOES_GROUP_EXIST               = 0x060BF4418394F3DDULL; // (PedGroup(2)) -> b
+inline constexpr uint64_t PED_SET_AS_GROUP_LEADER            = 0xAB9A0431D587E69FULL; // (Ped(2), PedGroup(2), b force) -> void
+inline constexpr uint64_t PED_SET_AS_GROUP_MEMBER            = 0x9A24CE4A60CB7F01ULL; // (Ped(2), PedGroup(2)) -> void
+inline constexpr uint64_t PED_REMOVE_FROM_GROUP              = 0x04EB943D128BFF80ULL; // (Ped(2)) -> void
+inline constexpr uint64_t PED_SET_GROUP_FORMATION            = 0x508173E131D0A03CULL; // (PedGroup(2), i32 0..16) -> void
+inline constexpr uint64_t PED_SET_GROUP_SEPARATION           = 0x73011B1BBEFD387AULL; // (PedGroup(2), f32) -> void
+inline constexpr uint64_t PED_SET_ENABLE_GROUP_FOLLOW        = 0x4E6F915D5756A313ULL; // (PedGroup(2), b) -> void
+inline constexpr uint64_t PED_SET_CAN_TP_TO_LEADER           = 0x4C0DB9B8D1D0BDBFULL; // (Ped(2), PedGroup(2), b) -> void
+inline constexpr uint64_t PED_BUDDY_ADD_PED                  = 0xCB3636BCC4F7AAC1ULL; // (Ped owner(2), Ped buddy(2)) -> void
+inline constexpr uint64_t PED_SET_ENABLE_BUDDY_MODE          = 0xBF113FA5B6CEF325ULL; // (Ped(2), b) -> void
+inline constexpr uint64_t PED_SET_ACCURACY                   = 0xE2B62149851047A3ULL; // (Ped(2), i32 0..100) -> void
+inline constexpr uint64_t TASK_ENTER_VEHICLE                 = 0xB92F63573DF1AF55ULL; // (Ped(2), Veh(2), i32 timeoutMs, i32 seat, f32 spd, i32 driveMode) -> void
+inline constexpr uint64_t TASK_GUARD_CURRENT_POSITION        = 0x8D1C034BB5A75B85ULL; // (Ped(2), f32 r1, f32 r2, b) -> void
+inline constexpr uint64_t GRAPHICS_SET_TIMECYCLE_HASH        = 0xDF6B189FEBC2F881ULL; // (u32 hash) -> void
+inline constexpr uint64_t GRAPHICS_SET_TIMECYCLE_STR         = 0x3AB3C0C80248B363ULL; // (f32 str) -> void
+inline constexpr uint32_t TC_HASH_PLAYER_HEALTH_LOW          = 0x27728287u;           // joaat("player_healthlow")
+inline constexpr uint32_t TC_HASH_DRUNK                      = 0x3FDBA102u;           // joaat("drunk")
+
+// Verified GTA VI 1.0.2.1 RE #I + #D (VISE Tracked Spawners, Day 1 Wrecks, 3D Loot & Barricades) [PROVEN]
+inline constexpr uint64_t VISE_CREATE_VEHICLE_TRACKED        = 0x5649534554525631ULL; // (u64 model64, Vec3(2), f32 hdgRad) -> u32 reqId
+inline constexpr uint64_t VISE_CREATE_OBJECT_TRACKED         = 0x5649534554524F31ULL; // (u64 model64, Vec3(2), b dynamic) -> u32 reqId
+inline constexpr uint64_t PATH_GET_CLOSEST_VEH_NODE_HDG      = 0x34DBCCABDC3002B3ULL; // (Vec3(2), Vec3* outPos, f32* outHdgRad, i32 flags) -> b
+inline constexpr uint64_t VEH_SET_ON_GROUND_PROPERLY         = 0xFE1F80AD8D9CCCDAULL; // (Veh(2), b, i32, b) -> b
+inline constexpr uint64_t VEH_SET_ENGINE_ON                  = 0x3465D18749B305EBULL; // (Veh(2), b, b, b) -> void
+inline constexpr uint64_t VEH_SET_ENGINE_HEALTH              = 0x74B9AB107423A466ULL; // (Veh(2), f32 0..1) -> void
+inline constexpr uint64_t VEH_SET_BODY_HEALTH                = 0x0D73985FAA33551BULL; // (Veh(2), f32 0..1) -> void
+inline constexpr uint64_t VEH_SET_LIGHTS                     = 0x6AD351829D60F5F1ULL; // (Veh(2), i32 1=off/2=on) -> void
+inline constexpr uint64_t VEH_SET_INDICATOR_LIGHTS           = 0x1561A233A564614AULL; // (Veh(2), b left, b right) -> void
+inline constexpr uint64_t VEH_SET_DIRT_LEVEL                 = 0x116EA2F58A73CB9FULL; // (Veh(2), f32 0..1) -> void
+inline constexpr uint64_t VEH_SET_UNDRIVEABLE                = 0x8EC5D56B9177B454ULL; // (Veh(2), b) -> void
+inline constexpr uint64_t VEH_SET_DOORS_LOCKED               = 0xF8A2AA2669087595ULL; // (Veh(2), i32) -> void
+inline constexpr uint64_t VEH_SET_DOOR_OPEN                  = 0x5B98DBEDAAF31C6DULL; // (Veh(2), i32 0..5, b loose, b instant) -> void
+inline constexpr uint64_t VEH_SMASH_WINDOW                   = 0x6E20D1C36CF323AEULL; // (Veh(2), i32 0..11) -> void
+inline constexpr uint64_t VEH_SET_TYRE_BURST                 = 0x7EBEF0D1E7E88C8DULL; // (Veh(2), i32 0..7, b, f32) -> void
+inline constexpr uint64_t ENTITY_SET_VEH_NO_LONGER_NEED      = 0xBE729DC69D64058BULL; // (alignas(16) EntityGuid* ptr) -> void
+inline constexpr uint64_t OBJ_DELETE_OBJECT                  = 0x78DD3D9C6CE6EBD9ULL; // (alignas(16) EntityGuid* ptr) -> void
+inline constexpr uint64_t OBJ_PLACE_ON_GROUND                = 0x11DF055CA757AF15ULL; // (Obj(2), b, b) -> b
+inline constexpr uint64_t ENTITY_SET_ROTATION                = 0x0121BBE16337CEB2ULL; // (Entity(2), Vec3 rad(2), i32 rotOrder, b) -> void
+inline constexpr uint64_t ENTITY_SET_COLLISION               = 0xF6BAC47309907DF6ULL; // (Entity(2), b, b, b) -> void
+inline constexpr uint64_t ENTITY_SET_DYNAMIC                 = 0x09931CBB0403BB8CULL; // (Entity(2), b) -> void
+inline constexpr uint64_t ENTITY_SET_CAN_BE_DAMAGED          = 0x46F179E0F2F92ADDULL; // (Entity(2), b) -> void
+inline constexpr uint64_t ENTITY_SET_INVINCIBLE              = 0x3BD903475A3C78C9ULL; // (Entity(2), b) -> void
+inline constexpr uint64_t GRAPHICS_SET_HIGHLIGHT_ENT         = 0xD770CEF9B796C4AFULL; // (Entity(2), b, Vec3 rgb(2)) -> void
+
 // Verified Chapter 1 Starting House: Jason's Keys House (world_poi_catalog.hpp 0x4FDF20E8)
 inline constexpr float kChapter1HouseJasonX      = -2350.00f;
 inline constexpr float kChapter1HouseJasonY      = -5536.60f;

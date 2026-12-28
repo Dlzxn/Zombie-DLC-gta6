@@ -74,6 +74,8 @@ struct HudRenderSnapshot {
         float dist_m = 0.0f;
     };
     std::vector<WorldMarker> zombie_markers;
+    std::string interact_prompt;
+    std::string partner_status;
 };
 
 class ViseGameAdapter final : public IGameAdapter {
@@ -108,6 +110,7 @@ private:
         uint64_t hi = 0;
         bool valid() const { return lo != 0 || hi != 0; }
         bool operator==(const EntityGuid& o) const { return lo == o.lo && hi == o.hi; }
+        bool operator!=(const EntityGuid& o) const { return !(*this == o); }
     };
 
     const vise_host_api_v1* host_ = nullptr;
@@ -192,7 +195,7 @@ private:
     bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade };
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
     uint16_t prev_pad_buttons_ = 0;
@@ -262,6 +265,41 @@ private:
     bool traffic_sweep_logged_ = false;
     double traffic_sweep_accum_sec_ = 0.0;
     uint64_t last_player_veh_key_ = 0;
+
+    // RE #G / #H / #I Survival World state (Dual Hero Buddy, Day 1 Wrecks, 3D Barricades, ClipSet Dump)
+    bool clipsets_dumped_ = false;
+    EntityGuid companion_group_{};
+    EntityGuid last_bound_partner_{};
+    bool partner_guard_mode_ = false;
+    double partner_sync_accum_sec_ = 2.0;
+    uint64_t last_partner_veh_order_ms_ = 0;
+    bool infection_fx_active_ = false;
+    std::string interact_prompt_text_;
+    std::string partner_status_text_;
+
+    struct PendingTrackedSpawn {
+        uint32_t req_id = 0;
+        bool is_vehicle = true;
+        Vec3f target_pos{};
+        float heading_rad = 0.0f;
+        int variant_idx = 0;
+        double elapsed_sec = 0.0;
+    };
+    struct OwnedWreck {
+        EntityGuid veh{};
+        Vec3f pos{};
+        bool looted = false;
+    };
+    struct OwnedBarricade {
+        EntityGuid obj{};
+        Vec3f pos{};
+    };
+    std::vector<PendingTrackedSpawn> pending_day1_spawns_;
+    std::vector<OwnedWreck> owned_wrecks_;
+    std::vector<OwnedBarricade> owned_barricades_;
+    bool day1_wrecks_seeded_ = false;
+    double day1_tick_accum_sec_ = 0.0;
+    int barricade_spawn_counter_ = 0;
 
     std::mutex hud_mu_;
     HudRenderSnapshot hud_snap_;
@@ -343,6 +381,18 @@ private:
     void apply_sparse_apocalypse_traffic() const;
     void enforce_apocalypse_traffic_and_law(const EntityGuid& player_ped, double dt_seconds);
     void restore_vanilla_traffic_and_law() const;
+
+    // RE #G / #H / #I Survival World systems (implemented in zm_survival_world.cpp)
+    void reset_survival_world_systems();
+    void dump_clipsets_and_animdicts_once();
+    void tick_survival_world_systems(const EntityGuid& player_ped, HeroId active_hero, double dt_seconds);
+    void handle_swap_hero_input();
+    void handle_toggle_partner_guard();
+    void handle_loot_nearby_wreck();
+    void handle_place_barricade();
+    void cleanup_day1_wrecks_and_barricades();
+    void delete_owned_vehicle_safe(EntityGuid& veh) const;
+    void delete_owned_object_safe(EntityGuid& obj) const;
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);
     void trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms);
     void play_ped_pain_groan(EntityGuid ped, int32_t pain_id);
