@@ -325,12 +325,12 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
         vise_native_ctx_v1 ground{};
         ground.arg_count = 4;
         ground.args[0] = sh_pack_xy(ax, ay);
-        ground.args[1] = sh_pack_xy(az + 1.5f, 0.0f);
+        ground.args[1] = sh_pack_xy(az + 14.0f, 0.0f); // Probe high above roof/slope so yard terrain is NEVER missed!
         ground.args[2] = reinterpret_cast<uint64_t>(&gz);
         ground.args[3] = reinterpret_cast<uint64_t>(&normal);
         if (invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, ground) &&
             ground.return_count >= 1 && (ground.returns[0] & 0xFFULL) != 0 &&
-            std::isfinite(gz) && std::fabs(gz - az) <= 12.0f) {
+            std::isfinite(gz) && std::fabs(gz - az) <= 18.0f) {
             ground_ok = true;
             yard_ground_z = gz;
         }
@@ -359,6 +359,14 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
                 road_probe_ok = true;
                 road_dir = SafehouseVec3{st.road_dir_x, st.road_dir_y, 0.0f};
             }
+        }
+        // Fallback: NEVER block fortification prop spawning forever if road node probe fails!
+        if (!st.road_calibrated && sh_dist2d(px, py, ax, ay) <= eng.config().spawn_radius_m) {
+            st.road_dir_x = 0.0f;
+            st.road_dir_y = -1.0f; // Faces South toward Key Lento street from Jason's yard
+            st.road_calibrated = true;
+            road_probe_ok = true;
+            road_dir = SafehouseVec3{st.road_dir_x, st.road_dir_y, 0.0f};
         }
     }
 
@@ -461,22 +469,29 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
         if (rt.entity_live || rt.spawn_queued) return false;
         if (cmd.model_hash == 0ULL) return false;
 
-        // Ground snap probe: never spawn an outdoor prop with a guessed absolute Z.
+        // Ground snap probe from +14m above yard so sloped terrain/porches NEVER miss ground!
+        // Falls back to yard_ground_z after 2 retries (OBJ_PLACE_ON_GROUND snaps cleanly post-spawn).
         float gz = cmd.pos.z;
         ShVec3 normal{};
         vise_native_ctx_v1 ground{};
         ground.arg_count = 4;
         ground.args[0] = sh_pack_xy(cmd.pos.x, cmd.pos.y);
-        ground.args[1] = sh_pack_xy(cmd.pos.z + 1.5f, 0.0f);
+        ground.args[1] = sh_pack_xy(cmd.pos.z + 14.0f, 0.0f);
         ground.args[2] = reinterpret_cast<uint64_t>(&gz);
         ground.args[3] = reinterpret_cast<uint64_t>(&normal);
-        if (!invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, ground) ||
-            ground.return_count < 1 || (ground.returns[0] & 0xFFULL) == 0 ||
-            !std::isfinite(gz) || std::fabs(gz - cmd.pos.z) > 12.0f) {
-            rt.spawn_waiting = true;
-            rt.spawn_cmd = cmd;
-            rt.retry_timer = 0.40;
-            return false;
+        const bool snap_ok =
+            invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, ground) &&
+            ground.return_count >= 1 && (ground.returns[0] & 0xFFULL) != 0 &&
+            std::isfinite(gz) && std::fabs(gz - cmd.pos.z) <= 18.0f;
+        if (!snap_ok) {
+            if (rt.attempts < 2) {
+                rt.attempts += 1;
+                rt.spawn_waiting = true;
+                rt.spawn_cmd = cmd;
+                rt.retry_timer = 0.40;
+                return false;
+            }
+            gz = cmd.pos.z;
         }
 
         const float spawn_z = gz + 0.05f;
@@ -849,6 +864,19 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
                 inv.arg_count = 3;
                 inv.args[0] = lo; inv.args[1] = hi; inv.args[2] = 0;
                 invoke_native_checked(vise_natives_1021::ENTITY_SET_INVINCIBLE, inv);
+
+                uint32_t live_cnt = 0;
+                for (const auto& pr : st.props) {
+                    if (pr.entity_live) ++live_cnt;
+                }
+                if (live_cnt == 1u || live_cnt == eng.state().active_props) {
+                    write_adapter_log(
+                        "SafehouseFortification prop spawned OK: tier=" +
+                        std::to_string(static_cast<int>(eng.state().tier)) +
+                        " live=" + std::to_string(live_cnt) + "/" + std::to_string(eng.state().active_props) +
+                        " at (" + std::to_string(rt.resolved_pos.x) + "," + std::to_string(rt.resolved_pos.y) +
+                        "," + std::to_string(rt.resolved_pos.z) + ")");
+                }
             } else {
                 vise_native_ctx_v1 rel{};
                 rel.arg_count = 1;
