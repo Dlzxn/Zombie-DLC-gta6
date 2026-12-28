@@ -279,7 +279,7 @@ private:
     bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, ToggleInventory, OpenBuildWheel, Up, Down, Left, Right, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade, RefuelOrRepairVehicle, SleepInSafehouse, CycleGpsPoi, InvTransfer, InvGivePartner, InvDropBag, WheelSlot1, WheelSlot2, WheelSlot3, WheelSlot4, WheelSlot5, WheelSlot6, WheelSlot7, WheelSlot8 };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, ToggleInventory, OpenBuildWheel, Up, Down, Left, Right, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade, RefuelOrRepairVehicle, SleepInSafehouse, CycleGpsPoi, InvTransfer, InvGivePartner, InvDropBag, WheelSlot1, WheelSlot2, WheelSlot3, WheelSlot4, WheelSlot5, WheelSlot6, WheelSlot7, WheelSlot8, BuildGhostRotLeft, BuildGhostRotRight, BuildGhostConfirm, BuildGhostCancel };
     std::recursive_mutex fsm_mu_;
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
@@ -400,6 +400,7 @@ private:
     struct OwnedWreck {
         EntityGuid veh{};
         Vec3f pos{};
+        bool trunk_opened = false;
         bool looted = false;
         bool is_emergency = false;
         int32_t ptfx_handle = 0;
@@ -506,6 +507,24 @@ private:
     NativePromptSlot native_prompt_trunk_{};
     NativePromptSlot native_prompt_safehouse_{};
     NativePromptSlot native_prompt_sleep_{};
+    NativePromptSlot native_prompt_build_ghost_{};
+
+    // Live 3D Build Ghost Preview state (real GTA VI semi-transparent object moving with player look!)
+    struct BuildGhostPreview {
+        bool active = false;
+        int recipe_idx = -1;
+        uint32_t spawn_req_id = 0;
+        EntityGuid obj{};
+        float yaw_offset_rad = 0.0f;
+        Vec3f pos{};
+        float heading_rad = 0.0f;
+        double elapsed_sec = 0.0;
+    };
+    BuildGhostPreview build_ghost_{};
+    bool begin_build_ghost_preview(const EntityGuid& player_ped, HeroId active_hero, int recipe_idx, std::string& msg_out);
+    void tick_build_ghost_preview(const EntityGuid& player_ped, HeroId active_hero, double dt_seconds);
+    bool confirm_build_ghost_preview(HeroId active_hero);
+    void cancel_build_ghost_preview(bool silent = false);
 
     // 3D World Key Prompts (refreshed at 10 Hz on script thread — ZERO bottom bars!)
     std::vector<HudRenderSnapshot::WorldKeyPrompt> world_prompts_;
@@ -516,6 +535,7 @@ private:
     bool cached_prompt_trunk_open_ = false;
     EntityGuid cached_prompt_wreck_veh_{};
     bool cached_prompt_wreck_emergency_ = false;
+    bool cached_prompt_wreck_trunk_open_ = false;
     bool cached_prompt_bag_ok_ = false;
     bool cached_prompt_bag_use_ent_ = false;
     EntityGuid cached_prompt_bag_ent_{};

@@ -2463,8 +2463,24 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
         if (vk_code == VK_RIGHT || vk_code == 'D' || vk_code == 'E') { handle_pause_menu_key_immediate(UiInput::Right, false); return; }
         if (vk_code == VK_UP || vk_code == 'W') { handle_pause_menu_key_immediate(UiInput::Up, false); return; }
         if (vk_code == VK_DOWN || vk_code == 'S') { handle_pause_menu_key_immediate(UiInput::Down, false); return; }
+        // CRITICAL PURPLE-SCREEN FIX: When opened via native Pause Menu (pause_page_owned_ == true),
+        // NEVER hijack Enter / Backspace / Esc in on_key! Let GTA VI's native pause router deliver
+        // command->kind == 1 (Accept) / 2 (Back) to on_pause_command() so return_to_pause_entry() runs synchronously!
+        if (pause_page_owned_) {
+            if (vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept, false); return; }
+            return;
+        }
         if (vk_code == VK_RETURN || vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept, false); return; }
         if (vk_code == VK_ESCAPE || vk_code == VK_BACK || vk_code == VK_F6) { handle_pause_menu_key_immediate(UiInput::Back, false); return; }
+    }
+
+    // Live 3D Build Ghost Preview controls (Q/Left rotate CCW, E/Right rotate CW, Enter place, Esc/Backspace cancel)
+    if (build_ghost_.active && !overlay_open_) {
+        std::lock_guard<std::mutex> lk(input_mu_);
+        if (vk_code == 'Q' || vk_code == VK_LEFT) { pending_inputs_.push_back(UiInput::BuildGhostRotLeft); return; }
+        if (vk_code == 'E' || vk_code == VK_RIGHT) { pending_inputs_.push_back(UiInput::BuildGhostRotRight); return; }
+        if (vk_code == VK_RETURN) { pending_inputs_.push_back(UiInput::BuildGhostConfirm); return; }
+        if (vk_code == VK_ESCAPE || vk_code == VK_BACK) { pending_inputs_.push_back(UiInput::BuildGhostCancel); return; }
     }
 
     std::lock_guard<std::mutex> lk(input_mu_);
@@ -2783,6 +2799,26 @@ void ViseGameAdapter::process_ui_inputs() {
         }
         if (ev == UiInput::TogglePartnerGuard) {
             handle_toggle_partner_guard();
+            continue;
+        }
+        if (ev == UiInput::BuildGhostRotLeft) {
+            if (build_ghost_.active) build_ghost_.yaw_offset_rad -= 0.2617994f; // -15 deg
+            continue;
+        }
+        if (ev == UiInput::BuildGhostRotRight) {
+            if (build_ghost_.active) build_ghost_.yaw_offset_rad += 0.2617994f; // +15 deg
+            continue;
+        }
+        if (ev == UiInput::BuildGhostConfirm) {
+            if (build_ghost_.active) {
+                const HeroId ah = (native_get_player_character_hash() == vise_natives_1021::PERSCHAR_PLAYER_LUCIA)
+                                      ? HeroId::Lucia : HeroId::Jason;
+                (void)confirm_build_ghost_preview(ah);
+            }
+            continue;
+        }
+        if (ev == UiInput::BuildGhostCancel) {
+            if (build_ghost_.active) cancel_build_ghost_preview(false);
             continue;
         }
         if (ev == UiInput::LootNearbyWreck) {

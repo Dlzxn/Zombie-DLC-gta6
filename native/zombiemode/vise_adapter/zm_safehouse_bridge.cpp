@@ -291,6 +291,17 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
     if (!native_get_entity_coords(player_ped, px, py, pz)) return;
     const SafehouseVec3 player_pos{px, py, pz};
 
+    // Ensure Jason's House ALWAYS starts visibly fortified (Tier 1 pandemic starter perimeter) on Day 1!
+    // Players can still upgrade further to Tier 2 & Tier 3 via workbench or [U] Build menu.
+    if (eng.state().tier == SafehouseTier::Tier0) {
+        const SafehouseCost c1 = SafehouseFortificationEngine::upgrade_cost(SafehouseTier::Tier1);
+        eng.add_scavenged_materials(c1.wood_scrap, c1.metal_scrap, c1.fuel_cans, 0);
+        std::vector<SafehouseCommand> init_cmds;
+        if (eng.try_upgrade_tier(SafehouseTier::Tier1, eng.config().anchor, init_cmds)) {
+            write_adapter_log("SafehouseFortification auto-initialized to Tier 1 pandemic perimeter at Jason's House!");
+        }
+    }
+
     // --- PTFX asset "core" (requested once, reused by all fire barrels) ---
     st.ptfx_req_accum += dt;
     if (!st.ptfx_asset_ready) {

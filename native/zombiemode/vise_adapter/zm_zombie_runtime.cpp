@@ -660,14 +660,13 @@ void ViseGameAdapter::unlock_key_lento_restrictions(const EntityGuid& player_ped
 }
 
 void ViseGameAdapter::show_zombie_subtitle(const std::string& utf8_text, int32_t duration_ms) {
-    zombie_alert_text_ = utf8_text;
-    zombie_alert_timer_sec_ = std::max(2.0f, static_cast<float>(duration_ms) / 1000.0f);
+    // ADR-002: NEVER display bottom-center subtitles (VISE_SHOW_SUBTITLE) during gameplay!
+    // Route feedback cleanly to GTA VI's native HUD toast (gameui_.notice_show kind=TOAST).
+    zombie_alert_text_.clear();
+    zombie_alert_timer_sec_ = 0.0f;
     if (!natives_capable_ || utf8_text.empty()) return;
-    vise_native_ctx_v1 sub{};
-    sub.arg_count = 2;
-    sub.args[0] = reinterpret_cast<uint64_t>(utf8_text.c_str());
-    sub.args[1] = static_cast<uint64_t>(static_cast<uint32_t>(duration_ms));
-    invoke_native_checked(vise_natives_1021::VISE_SHOW_SUBTITLE, sub);
+    const float sec = std::clamp(static_cast<float>(duration_ms) / 1000.0f, 2.0f, 6.0f);
+    show_native_hud_toast("", utf8_text, sec);
 }
 
 namespace {
@@ -2038,12 +2037,7 @@ void ViseGameAdapter::execute_zombie_commands(
                     fx.args[0] = vise_natives_1021::ANIMPOSTFX_PLAYER_IMPACT_FALL;
                     fx.args[1] = 450u;
                     invoke_native_checked(vise_natives_1021::PLAY_ANIMPOSTFX_STACKHASH_TIMED, fx);
-                    const int pct = static_cast<int>(std::lround(zombie_engine_.hero_infection_pct(active_hero)));
-                    const ZombieTierSpec sp = ZombieOutbreakEngine::tier_spec(cmd.tier);
-                    show_zombie_subtitle(
-                        std::string("Укус (") + sp.name_ru + ")! Заражение: " + std::to_string(pct) +
-                            "% — нажмите [H] для аптечки",
-                        3800);
+                    // ADR-002: ZERO bottom subtitle on bite — native infection meter & screen jolt only!
                 }
                 break;
             }
