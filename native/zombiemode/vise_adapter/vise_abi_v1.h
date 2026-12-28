@@ -407,7 +407,8 @@ inline constexpr uint64_t OBJECT_SET_DOOR_OPEN_RATIO         = 0xD86113579EC7936
 // Binary-verified GTA VI 1.0.2.1 Zombie / Ped / Combat / Ragdoll / Audio / Damage natives
 inline constexpr uint64_t AUDIO_PLAY_PAIN                    = 0xFC75A31343651E99ULL; // (Ped(2), i32 painId, f32 p2, b p3) -> void
 inline constexpr uint64_t AUDIO_STOP_PED_SPEAKING            = 0xAADF1C2C629B28BFULL; // (Ped(2), b mute) -> void
-inline constexpr uint64_t AUDIO_SET_PED_IS_DRUNK             = 0xFB20B8A5825E7177ULL; // (Ped(2), b drunk) -> void
+// BANNED (LIVE CRASH): AUDIO::SET_PED_IS_DRUNK = 0xFB20B8A5825E7177ULL -> AV reading 0xE48 at +0x4C02FF1
+// AFTER taking an internal RAGE lock; SEH unwind leaks the lock -> 20s freeze -> 30s watchdog crash (+0x29E0880)!
 inline constexpr uint64_t ENTITY_CLEAR_LAST_DAMAGE_ENTITY    = 0xB23102F044E65382ULL; // (Ent(2)) -> void
 inline constexpr uint64_t ENTITY_GET_LAST_DAMAGE_ENTITY      = 0x8F9A393434BD93EFULL; // (Ent(2)) -> Ent(2)
 inline constexpr uint64_t ENTITY_HAS_BEEN_DAMAGED_BY_ENTITY  = 0xEEBC537984918413ULL; // (Ent(2), Ent(2), b, b) -> b

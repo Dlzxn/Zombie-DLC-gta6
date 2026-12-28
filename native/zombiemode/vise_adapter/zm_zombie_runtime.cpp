@@ -1526,11 +1526,9 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
         invoke_native_checked(vise_natives_1021::PED_SET_USING_ACTION_MODE, am);
 
         if (tier == ZombieTier::Shambler) {
-            vise_native_ctx_v1 drk{};
-            drk.arg_count = 3;
-            drk.args[0] = ped.lo; drk.args[1] = ped.hi; drk.args[2] = 1;
-            invoke_native_checked(vise_natives_1021::AUDIO_SET_PED_IS_DRUNK, drk);
-
+            // NOTE: NEVER call AUDIO::SET_PED_IS_DRUNK (0xFB20B8A5825E7177) — LIVE-PROVEN CRASH!
+            // On ambient peds with NULL audio/ECS subobject it AVs at +0x4C02FF1 (read 0xE48) AFTER
+            // acquiring a RAGE lock; SEH unwind leaks that lock -> 20s freeze -> 30s watchdog crash (+0x29E0880)!
             vise_native_ctx_v1 mbr{};
             mbr.arg_count = 3;
             mbr.args[0] = ped.lo; mbr.args[1] = ped.hi; mbr.args[2] = f32_to_cell_zr(1.05f);

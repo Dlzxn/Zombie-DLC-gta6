@@ -407,11 +407,12 @@ void ViseGameAdapter::handle_loot_nearby_wreck() {
                         cur_ammo = static_cast<int32_t>(ga.returns[0] & 0xFFFFFFFFULL);
                     }
                     vise_native_ctx_v1 sa{};
-                    sa.arg_count = 4;
+                    sa.arg_count = 5;
                     sa.args[0] = player_ped.lo;
                     sa.args[1] = player_ped.hi;
                     sa.args[2] = ammo_type;
                     sa.args[3] = static_cast<uint64_t>(static_cast<uint32_t>(std::min(999, cur_ammo + 24)));
+                    sa.args[4] = vise_natives_1021::WEAPON_AMMO_ACQUIRE_REASON;
                     invoke_native_checked(vise_natives_1021::WEAPON_SET_PED_AMMO_BY_TYPE, sa);
                     added_ammo = true;
                 }
