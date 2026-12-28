@@ -41,6 +41,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Files]
 Source: "vise_helper.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\build\v0.0.2-candidate\ZombieMode.asi"; DestDir: "{code:GetPluginsDir}"; Flags: ignoreversion
+Source: "..\build\v0.0.2-candidate\ZombieModeArt\*.jpg"; DestDir: "{code:GetPluginsDir}\ZombieModeArt"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\build\v0.0.2-candidate\ZombieModeArt\*.png"; DestDir: "{code:GetPluginsDir}\ZombieModeArt"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "ZombieMode-README.txt"; DestDir: "{code:GetPluginsDir}"; Flags: ignoreversion
 Source: "..\build\v0.0.2-candidate\ZombieMode-Launcher.exe"; DestDir: "{localappdata}\ZombieMode\Launcher"; Flags: ignoreversion
 
@@ -52,6 +54,7 @@ Name: "{userprograms}\GTA VI — Зомби-режим\GTA VI — Зомби-р�
 ; Remove ONLY ZombieMode plugin & launcher files; NEVER delete VISE, other plugins, or %LOCALAPPDATA%\ZombieMode\Saves!
 Type: files; Name: "{code:GetPluginsDir}\ZombieMode.asi"
 Type: files; Name: "{code:GetPluginsDir}\ZombieMode-README.txt"
+Type: filesandordirs; Name: "{code:GetPluginsDir}\ZombieModeArt"
 Type: files; Name: "{localappdata}\ZombieMode\Launcher\ZombieMode-Launcher.exe"
 
 [Code]

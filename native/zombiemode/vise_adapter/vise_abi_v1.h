@@ -91,6 +91,10 @@ typedef struct vise_draw_api_v1 {
     void (VISE_CALL *draw_rect_gradient)(void *ctx, float x, float y, float w, float h, float r0, float g0, float b0, float a0, float r1, float g1, float b1, float a1, int32_t direction);
     void (VISE_CALL *push_clip_rect)(void *ctx, float x, float y, float w, float h);
     void (VISE_CALL *pop_clip_rect)(void *ctx);
+    uint32_t (VISE_CALL *create_canvas)(void *ctx, uint32_t width, uint32_t height);
+    int32_t (VISE_CALL *update_canvas)(void *ctx, uint32_t canvas_id, const uint8_t *rgba, size_t byte_len, uint32_t stride_bytes);
+    int32_t (VISE_CALL *draw_canvas)(void *ctx, uint32_t canvas_id, float x, float y, float w, float h, float r, float g, float b, float a);
+    void (VISE_CALL *destroy_canvas)(void *ctx, uint32_t canvas_id);
 } vise_draw_api_v1;
 
 typedef void (VISE_CALL *vise_hud_fn)(void *user, const vise_draw_api_v1 *draw);

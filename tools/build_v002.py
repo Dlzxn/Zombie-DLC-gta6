@@ -85,6 +85,7 @@ def main() -> int:
         NATIVE_DIR / "src" / "zm_save_engine.cpp",
         NATIVE_DIR / "src" / "zm_menu_fsm.cpp",
         NATIVE_DIR / "src" / "zm_zombie_engine.cpp",
+        NATIVE_DIR / "vise_adapter" / "zm_boot_cinema.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_vise_adapter.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_zombie_runtime.cpp",
         NATIVE_DIR / "vise_adapter" / "vise_plugin_main.cpp",
@@ -95,7 +96,7 @@ def main() -> int:
         f'cl.exe /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W4 /LD '
         f'/I"{inc}" /I"{vise_inc}" '
         + " ".join(f'"{s}"' for s in src_asi)
-        + f' /Fo"{obj_dir}\\\\" /Fe"{asi_out}" /link xinput.lib user32.lib gdi32.lib'
+        + f' /Fo"{obj_dir}\\\\" /Fe"{asi_out}" /link xinput.lib user32.lib gdi32.lib gdiplus.lib'
     )
     run_with_vcvars(vcvars, cl_asi, REPO_ROOT)
 
@@ -145,6 +146,14 @@ def main() -> int:
     run_with_vcvars(vcvars, f'dumpbin /dependents "{asi_out}"', REPO_ROOT)
 
     shutil.copy2(REPO_ROOT / "installer" / "ZombieMode-README.txt", OUT_DIR / "ZombieMode-README.txt")
+
+    # Copy GTA VI mode selector & loading slideshow artworks next to build outputs
+    art_src_dir = REPO_ROOT / "assets" / "art"
+    art_out_dir = OUT_DIR / "ZombieModeArt"
+    art_out_dir.mkdir(parents=True, exist_ok=True)
+    if art_src_dir.is_dir():
+        for img in sorted(list(art_src_dir.glob("*.jpg")) + list(art_src_dir.glob("*.png"))):
+            shutil.copy2(img, art_out_dir / img.name)
 
     # 4. Build VISE-aware Windows installer (ZombieMode-Setup.exe)
     setup_exe = OUT_DIR / "ZombieMode-Setup.exe"
