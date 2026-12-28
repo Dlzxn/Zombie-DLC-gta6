@@ -489,6 +489,23 @@ inline constexpr uint64_t RVA_SLOT_SELECT_CE60               = 0x0289CE60ULL;
 inline constexpr uint64_t RVA_CREATE_SCR_THREAD_F4F0         = 0x03DDF4F0ULL;
 inline constexpr uint32_t WARNING_BG_DARK_PRESET6            = 0x750CBA04u;
 
+// Verified GTA VI 1.0.2.1 Apocalypse Traffic, Population & Zero-Police Natives (RE Report #F [PROVEN])
+inline constexpr uint64_t VEH_CLEAR_AMBIENT_VEH_POPULATION   = 0xDDC1721536129101ULL; // () -> void (sets 0x092DFAC0=1)
+inline constexpr uint64_t VEH_SET_RANDOM_BOATS               = 0xB1C924780BB2BB92ULL; // (b) -> void
+inline constexpr uint64_t VEH_SET_RANDOM_TRAINS              = 0x817D5675EEA93911ULL; // (b) -> void
+inline constexpr uint64_t VEH_GET_PED_IN_VEHICLE_SEAT        = 0x8F49AC9944BF22DDULL; // (Veh(2), i32 seat -1..14) -> Ped(2)
+inline constexpr uint64_t VEH_DELETE_VEHICLE                 = 0x73B58F071DF56F62ULL; // (Veh(2)) -> void (stub reads lo qword)
+inline constexpr uint64_t POP_DISABLE_AMBIENT_ROAD_POP       = 0x577DA37A39233D5CULL; // (b disableVehs, b disablePeds) -> void
+inline constexpr uint64_t POP_ENABLE_AMBIENT_ROAD_POP        = 0x1ADD715E436F420BULL; // () -> void
+inline constexpr uint64_t POP_CLEAR_AMBIENT_ROAD_POP         = 0xAA022C2DAAC91D0EULL; // () -> void
+inline constexpr uint64_t PED_SET_SCENARIO_DENSITY_FRAME     = 0x5E3FC76785AA9EBCULL; // (f32 0..1) -> void (reduction-only)
+inline constexpr uint64_t PED_SET_CREATE_RANDOM_COPS         = 0xFDB2AC92EFD1974DULL; // (b) -> void (writes 0x06DD58A8/AA)
+inline constexpr uint64_t PED_GET_PED_NEARBY_VEHICLES        = 0x05DEF27D30079634ULL; // (Ped(2), u64* outScrArrayPtr) -> void
+inline constexpr uint64_t ENTITY_SET_AS_MISSION_ENTITY       = 0xF7D1A79123E63D77ULL; // (Entity(2), b p1, b p2) -> void
+inline constexpr uint64_t ENTITY_IS_A_MISSION_ENTITY         = 0xB24B442EEC7E6F09ULL; // (Entity(2)) -> b
+inline constexpr uint64_t ENTITY_GET_POPULATION_TYPE         = 0x492847A4521D779DULL; // (Entity(2)) -> i32 (6=ambient)
+inline constexpr uint64_t LAW_SET_WANTED_SUPPRESSED          = 0xBD98CF676638B3A1ULL; // (b) -> void
+
 // Verified Chapter 1 Starting House: Jason's Keys House (world_poi_catalog.hpp 0x4FDF20E8)
 inline constexpr float kChapter1HouseJasonX      = -2350.00f;
 inline constexpr float kChapter1HouseJasonY      = -5536.60f;

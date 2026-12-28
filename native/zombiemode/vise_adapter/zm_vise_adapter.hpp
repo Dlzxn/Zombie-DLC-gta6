@@ -258,6 +258,10 @@ private:
     uint32_t disarm_sweep_tick_ = 0;
     int last_pool_ped_count_ = 0;
     int last_nearby_living_npcs_ = 0;
+    bool traffic_policy_applied_ = false;
+    bool traffic_sweep_logged_ = false;
+    double traffic_sweep_accum_sec_ = 0.0;
+    uint64_t last_player_veh_key_ = 0;
 
     std::mutex hud_mu_;
     HudRenderSnapshot hud_snap_;
@@ -337,6 +341,8 @@ private:
     void handle_pause_menu_key_immediate(UiInput ev, bool allow_return_to_pause_entry);
     void order_zombie_feast(EntityGuid zombie_ped, const Vec3f& corpse_pos, float move_blend_ratio);
     void apply_sparse_apocalypse_traffic() const;
+    void enforce_apocalypse_traffic_and_law(const EntityGuid& player_ped, double dt_seconds);
+    void restore_vanilla_traffic_and_law() const;
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);
     void trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms);
     void play_ped_pain_groan(EntityGuid ped, int32_t pain_id);

@@ -1627,7 +1627,8 @@ void ViseGameAdapter::shutdown() {
         host_ = nullptr;
         return;
     }
-    // Clean up Key Lento radar blips & restore city lights when leaving Zombie Mode!
+    // Clean up Key Lento radar blips, restore traffic/law caps & city lights when leaving Zombie Mode!
+    restore_vanilla_traffic_and_law();
     remove_keylento_survival_blips();
     if (city_blackout_ && natives_capable_) {
         vise_native_ctx_v1 bl{};
@@ -1937,7 +1938,8 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
 }
 
 ExitResult ViseGameAdapter::exit_zombie_world() {
-    // Clean up Key Lento radar blips & restore city lights when leaving Zombie Mode!
+    // Clean up Key Lento radar blips, restore traffic/law caps & city lights when leaving Zombie Mode!
+    restore_vanilla_traffic_and_law();
     remove_keylento_survival_blips();
     if (city_blackout_ && natives_capable_) {
         vise_native_ctx_v1 bl{};

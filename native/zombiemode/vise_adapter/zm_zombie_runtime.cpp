@@ -322,6 +322,10 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
     disarm_sweep_tick_ = 0;
     last_pool_ped_count_ = 0;
     last_nearby_living_npcs_ = 0;
+    traffic_policy_applied_ = false;
+    traffic_sweep_logged_ = false;
+    traffic_sweep_accum_sec_ = 0.0;
+    last_player_veh_key_ = 0;
     write_adapter_log(
         "ZombieOutbreakEngine initialized (80/20 city outbreak + sparse traffic + 4 zombie classes): jason_inf=" +
         std::to_string(zombie_engine_.hero_infection_pct(HeroId::Jason)) + "% medkits=" +
@@ -561,20 +565,256 @@ void ViseGameAdapter::show_zombie_subtitle(const std::string& utf8_text, int32_t
     invoke_native_checked(vise_natives_1021::VISE_SHOW_SUBTITLE, sub);
 }
 
+namespace {
+
+// Pure-POD SEH reader for PED::GET_PED_NEARBY_VEHICLES script array (RE Report #F [PROVEN])
+int seh_copy_nearby_vehicles(uint64_t arr_ptr, uint64_t* out_lo_hi, int max_out) {
+    if (arr_ptr < 0x10000ULL || !out_lo_hi || max_out <= 0) return 0;
+    __try {
+        const auto* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(arr_ptr));
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(base + 0x08u);
+        const uint32_t cap = *reinterpret_cast<const uint32_t*>(base + 0x0Cu);
+        const uint32_t elem_size = *reinterpret_cast<const uint32_t*>(base + 0x10u);
+        if (elem_size != 0x10u || cap > 0x1000u || count > cap) return 0;
+        const int n = (static_cast<int>(count) < max_out) ? static_cast<int>(count) : max_out;
+        for (int i = 0; i < n; ++i) {
+            const auto* slot = reinterpret_cast<const uint64_t*>(base + 0x28u + static_cast<size_t>(i) * 0x10u);
+            out_lo_hi[i * 2 + 0] = slot[0];
+            out_lo_hi[i * 2 + 1] = slot[1];
+        }
+        return n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+} // namespace
+
 void ViseGameAdapter::apply_sparse_apocalypse_traffic() const {
     if (!natives_capable_) return;
-    // Significantly reduced car traffic (sparse surviving drivers ~18%, parked ~30%), lively street peds (1.0x)
+    // RE Report #F [PROVEN]: per-frame vehicle/parked/road multipliers near zero, lively street peds (1.0x),
+    // low casual civilian scenarios (0.15x). Combined with persistent caps + road pop disable below!
     auto set_f = [&](uint64_t h, float v) {
         vise_native_ctx_v1 c{};
         c.arg_count = 1;
         c.args[0] = f32_to_cell_zr(v);
         invoke_native_checked(h, c);
     };
-    set_f(vise_natives_1021::VEH_SET_DENSITY_MULT_FRAME, 0.18f);
-    set_f(vise_natives_1021::VEH_SET_RANDOM_DENSITY_MULT_FRAME, 0.18f);
-    set_f(vise_natives_1021::VEH_SET_DENSITY_ON_ROADS_FRAME, 0.18f);
-    set_f(vise_natives_1021::VEH_SET_PARKED_DENSITY_MULT_FRAME, 0.30f);
-    set_f(vise_natives_1021::PED_SET_DENSITY_MULT_FRAME, 1.05f);
+    set_f(vise_natives_1021::VEH_SET_DENSITY_MULT_FRAME, 0.02f);
+    set_f(vise_natives_1021::VEH_SET_RANDOM_DENSITY_MULT_FRAME, 0.02f);
+    set_f(vise_natives_1021::VEH_SET_DENSITY_ON_ROADS_FRAME, 0.01f);
+    set_f(vise_natives_1021::VEH_SET_PARKED_DENSITY_MULT_FRAME, 0.02f);
+    set_f(vise_natives_1021::PED_SET_DENSITY_MULT_FRAME, 1.00f);
+    set_f(vise_natives_1021::PED_SET_SCENARIO_DENSITY_FRAME, 0.15f);
+}
+
+void ViseGameAdapter::enforce_apocalypse_traffic_and_law(const EntityGuid& player_ped, double dt_seconds) {
+    if (!natives_capable_ || !native_does_entity_exist(player_ped)) return;
+
+    // 1. One-time persistent RE #F traffic caps + disable road vehicles (KEEP peds!) + zero police/boats/trains
+    if (!traffic_policy_applied_) {
+        traffic_policy_applied_ = true;
+
+        vise_native_ctx_v1 cap{};
+        cap.arg_count = 1;
+        cap.args[0] = f32_to_cell_zr(0.02f);
+        invoke_native_checked(vise_natives_1021::VEH_SET_DENSITY_MULT_CAP, cap);
+
+        // Disable ambient road VEHICLES (arg0=true), KEEP street PEDS (arg1=false)!
+        vise_native_ctx_v1 drp{};
+        drp.arg_count = 2;
+        drp.args[0] = 1;
+        drp.args[1] = 0;
+        invoke_native_checked(vise_natives_1021::POP_DISABLE_AMBIENT_ROAD_POP, drp);
+
+        // Sweep initial normal city vehicles
+        vise_native_ctx_v1 clr_road{};
+        invoke_native_checked(vise_natives_1021::POP_CLEAR_AMBIENT_ROAD_POP, clr_road);
+        vise_native_ctx_v1 clr_veh{};
+        invoke_native_checked(vise_natives_1021::VEH_CLEAR_AMBIENT_VEH_POPULATION, clr_veh);
+
+        auto set_b = [&](uint64_t h, bool v) {
+            vise_native_ctx_v1 c{};
+            c.arg_count = 1;
+            c.args[0] = v ? 1 : 0;
+            invoke_native_checked(h, c);
+        };
+        set_b(vise_natives_1021::VEH_SET_RANDOM_BOATS, false);
+        set_b(vise_natives_1021::VEH_SET_RANDOM_TRAINS, false);
+        set_b(vise_natives_1021::PED_SET_CREATE_RANDOM_COPS, false);
+        set_b(vise_natives_1021::LAW_SET_WANTED_SUPPRESSED, true);
+
+        vise_native_ctx_v1 mwl{};
+        mwl.arg_count = 1;
+        mwl.args[0] = 0;
+        invoke_native_checked(vise_natives_1021::SET_MAX_WANTED_LEVEL, mwl);
+
+        write_adapter_log("ApocalypseTraffic RE #F policy armed: road_vehs=DISABLED caps=0.02 cops=OFF wanted_max=0");
+    }
+
+    // 2. Per-frame police suppression (shooting zombies / stealing cars never triggers stars or cops!)
+    {
+        vise_native_ctx_v1 cwl{};
+        cwl.arg_count = 2;
+        cwl.args[0] = player_ped.lo;
+        cwl.args[1] = player_ped.hi;
+        invoke_native_checked(vise_natives_1021::CLEAR_PLAYER_WANTED_LEVEL, cwl);
+
+        vise_native_ctx_v1 pig{};
+        pig.arg_count = 3;
+        pig.args[0] = player_ped.lo;
+        pig.args[1] = player_ped.hi;
+        pig.args[2] = 1;
+        invoke_native_checked(vise_natives_1021::SET_POLICE_IGNORE_PLAYER, pig);
+    }
+
+    // 3. Periodic excess ambient vehicle sweeper (every 2.0s): keeps at most 3 nearest cars + NEVER touches player's car!
+    traffic_sweep_accum_sec_ += dt_seconds;
+    if (traffic_sweep_accum_sec_ < 2.0) return;
+    traffic_sweep_accum_sec_ = 0.0;
+
+    // Re-affirm random cops disabled periodically (per RE #F recommendation)
+    {
+        vise_native_ctx_v1 rc{};
+        rc.arg_count = 1;
+        rc.args[0] = 0;
+        invoke_native_checked(vise_natives_1021::PED_SET_CREATE_RANDOM_COPS, rc);
+    }
+
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    if (!native_get_entity_coords(player_ped, px, py, pz)) return;
+    const Vec3f ppos{px, py, pz};
+    const uint64_t player_key = entity_guid_key(player_ped.lo, player_ped.hi);
+
+    uint64_t out_arr_ptr = 0;
+    vise_native_ctx_v1 gnv{};
+    gnv.arg_count = 3;
+    gnv.args[0] = player_ped.lo;
+    gnv.args[1] = player_ped.hi;
+    gnv.args[2] = reinterpret_cast<uint64_t>(&out_arr_ptr);
+    if (!invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) || out_arr_ptr == 0) {
+        return;
+    }
+
+    uint64_t raw_pairs[64]{};
+    const int n_vehs = seh_copy_nearby_vehicles(out_arr_ptr, raw_pairs, 32);
+    if (n_vehs <= 0) return;
+
+    struct CandVeh {
+        EntityGuid guid;
+        uint64_t key;
+        float dist;
+    };
+    std::vector<CandVeh> excess_candidates;
+    excess_candidates.reserve(static_cast<size_t>(n_vehs));
+
+    for (int i = 0; i < n_vehs; ++i) {
+        const EntityGuid v{raw_pairs[i * 2 + 0], raw_pairs[i * 2 + 1]};
+        if (!v.valid() || !native_does_entity_exist(v)) continue;
+        const uint64_t vkey = entity_guid_key(v.lo, v.hi);
+
+        // Check if player is driving this car (seat -1) or passenger (seats 0..2) -> remember & NEVER delete!
+        bool player_inside = false;
+        for (int32_t seat = -1; seat <= 2; ++seat) {
+            vise_native_ctx_v1 gs{};
+            gs.arg_count = 3;
+            gs.args[0] = v.lo;
+            gs.args[1] = v.hi;
+            gs.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(seat));
+            if (invoke_native_checked(vise_natives_1021::VEH_GET_PED_IN_VEHICLE_SEAT, gs) && gs.return_count >= 2) {
+                if (entity_guid_key(gs.returns[0], gs.returns[1]) == player_key) {
+                    player_inside = true;
+                    last_player_veh_key_ = vkey;
+                    break;
+                }
+            }
+        }
+        if (player_inside || vkey == last_player_veh_key_) continue;
+
+        // Skip mission / script-owned vehicles and non-ambient population types (RE #F: 6 = ambient)
+        vise_native_ctx_v1 im{};
+        im.arg_count = 2;
+        im.args[0] = v.lo;
+        im.args[1] = v.hi;
+        if (invoke_native_checked(vise_natives_1021::ENTITY_IS_A_MISSION_ENTITY, im) &&
+            im.return_count >= 1 && (im.returns[0] & 0xFFULL) != 0) {
+            continue;
+        }
+        vise_native_ctx_v1 pt{};
+        pt.arg_count = 2;
+        pt.args[0] = v.lo;
+        pt.args[1] = v.hi;
+        if (invoke_native_checked(vise_natives_1021::ENTITY_GET_POPULATION_TYPE, pt) && pt.return_count >= 1) {
+            const int32_t pop_type = static_cast<int32_t>(pt.returns[0] & 0xFFFFFFFFULL);
+            if (pop_type != 6) continue;
+        }
+
+        float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+        if (!native_get_entity_coords(v, vx, vy, vz)) continue;
+        const float d = ZombieOutbreakEngine::distance_3d(ppos, {vx, vy, vz});
+        excess_candidates.push_back({v, vkey, d});
+    }
+
+    // Keep the 3 closest ambient cars so the player can always find a ride; cull excess cars > 26m away (max 4/sweep)
+    constexpr size_t kMaxKeptAmbientVehicles = 3u;
+    int deleted_now = 0;
+    if (excess_candidates.size() > kMaxKeptAmbientVehicles) {
+        std::sort(excess_candidates.begin(), excess_candidates.end(),
+                  [](const CandVeh& a, const CandVeh& b) { return a.dist < b.dist; });
+        for (size_t i = kMaxKeptAmbientVehicles; i < excess_candidates.size() && deleted_now < 4; ++i) {
+            if (excess_candidates[i].dist < 26.0f) continue; // never pop out right in front of the player
+            const EntityGuid v = excess_candidates[i].guid;
+            vise_native_ctx_v1 sm{};
+            sm.arg_count = 4;
+            sm.args[0] = v.lo;
+            sm.args[1] = v.hi;
+            sm.args[2] = 1;
+            sm.args[3] = 1;
+            invoke_native_checked(vise_natives_1021::ENTITY_SET_AS_MISSION_ENTITY, sm);
+
+            vise_native_ctx_v1 dv{};
+            dv.arg_count = 2;
+            dv.args[0] = v.lo;
+            dv.args[1] = v.hi;
+            invoke_native_checked(vise_natives_1021::VEH_DELETE_VEHICLE, dv);
+            ++deleted_now;
+        }
+    }
+
+    if (!traffic_sweep_logged_) {
+        traffic_sweep_logged_ = true;
+        write_adapter_log(
+            "ApocalypseTraffic first sweep: nearby=" + std::to_string(n_vehs) +
+            " ambient_candidates=" + std::to_string(excess_candidates.size()) +
+            " culled=" + std::to_string(deleted_now));
+    }
+}
+
+void ViseGameAdapter::restore_vanilla_traffic_and_law() const {
+    if (!natives_capable_ || !traffic_policy_applied_) return;
+    vise_native_ctx_v1 cap{};
+    cap.arg_count = 1;
+    cap.args[0] = f32_to_cell_zr(1.0f);
+    invoke_native_checked(vise_natives_1021::VEH_SET_DENSITY_MULT_CAP, cap);
+
+    vise_native_ctx_v1 erp{};
+    invoke_native_checked(vise_natives_1021::POP_ENABLE_AMBIENT_ROAD_POP, erp);
+
+    auto set_b = [&](uint64_t h, bool v) {
+        vise_native_ctx_v1 c{};
+        c.arg_count = 1;
+        c.args[0] = v ? 1 : 0;
+        invoke_native_checked(h, c);
+    };
+    set_b(vise_natives_1021::VEH_SET_RANDOM_BOATS, true);
+    set_b(vise_natives_1021::VEH_SET_RANDOM_TRAINS, true);
+    set_b(vise_natives_1021::PED_SET_CREATE_RANDOM_COPS, true);
+    set_b(vise_natives_1021::LAW_SET_WANTED_SUPPRESSED, false);
+
+    vise_native_ctx_v1 mwl{};
+    mwl.arg_count = 1;
+    mwl.args[0] = 5;
+    invoke_native_checked(vise_natives_1021::SET_MAX_WANTED_LEVEL, mwl);
 }
 
 void ViseGameAdapter::ensure_zombie_relationship_group(uint32_t live_rel_hash) {
@@ -1941,6 +2181,7 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
     dump_loaded_damage_packs_once();
     ensure_keylento_survival_blips();
     apply_apocalypse_atmosphere_if_dirty();
+    enforce_apocalypse_traffic_and_law(player_ped, dt_seconds);
 
     // Clear Key Lento / Jason's House safe-zone shooting/carjack restrictions every 1.0s!
     restriction_clear_accum_sec_ += dt_seconds;
