@@ -1342,11 +1342,24 @@ void step_cinema_frame(CinemaUiState& ui) {
                 if (hold_dir == 0) {
                     begin_story_mode_transition(ui);
                 } else {
-                    ui.page = CinemaPage::ZombieMain;
-                    ui.selected = 0;
+                    // Automatically load the latest saved world (or start fresh Day 1 in Slot 1 if none exists) —
+                    // straight into the GTA VI loading artwork slideshow with ZERO intermediate slot popup!
                     ui.hold_progress = 0.0f;
                     ui.holding_side = -1;
-                    ui.rebuild_items();
+                    ui.refresh_slots();
+                    if (ui.last_good_slot.has_value()) {
+                        const int s = *ui.last_good_slot;
+                        bool recover_bak = false;
+                        for (const auto& sl : ui.slots) {
+                            if (sl.slot == s && sl.status == SaveError::CorruptedPrimaryBackupAvailable) {
+                                recover_bak = true;
+                                break;
+                            }
+                        }
+                        begin_zombie_loading_screen(ui, "continue", s, false, recover_bak);
+                    } else {
+                        begin_zombie_loading_screen(ui, "new_game", 1, false, false);
+                    }
                 }
             }
         } else {

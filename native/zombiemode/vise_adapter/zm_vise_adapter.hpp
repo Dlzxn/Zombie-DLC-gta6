@@ -76,6 +76,10 @@ struct HudRenderSnapshot {
     std::vector<WorldMarker> zombie_markers;
     std::string interact_prompt;
     std::string partner_status;
+    int pause_tab = 0; // 0=Сохранения, 1=Настройки, 2=Управление
+    int active_slot = 0;
+    std::string active_hero_name;
+    std::string active_district;
 };
 
 class ViseGameAdapter final : public IGameAdapter {
@@ -159,6 +163,7 @@ private:
     bool diagnostic_open_ = false; // F8 diagnostic-only HUD
     bool pause_page_owned_ = false;
     int cursor_index_ = 0;
+    int pause_tab_ = 0; // 0=Сохранения, 1=Настройки, 2=Управление
     uint64_t tick_count_ = 0;
     double status_sync_accum_sec_ = 1.0;
     std::atomic<bool> first_hud_logged_{false};
@@ -195,7 +200,7 @@ private:
     bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Left, Right, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade };
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
     uint16_t prev_pad_buttons_ = 0;

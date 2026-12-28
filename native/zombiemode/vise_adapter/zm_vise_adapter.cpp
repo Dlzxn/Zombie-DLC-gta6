@@ -2020,6 +2020,8 @@ void ViseGameAdapter::poll_xinput_gamepad() {
     }
     if (!overlay_open_ && !test_panel_open_) return;
 
+    if ((pressed & XINPUT_GAMEPAD_DPAD_LEFT) || (pressed & XINPUT_GAMEPAD_LEFT_SHOULDER)) pending_inputs_.push_back(UiInput::Left);
+    if ((pressed & XINPUT_GAMEPAD_DPAD_RIGHT) || (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER)) pending_inputs_.push_back(UiInput::Right);
     if ((pressed & XINPUT_GAMEPAD_DPAD_UP) || stick_up) pending_inputs_.push_back(UiInput::Up);
     if ((pressed & XINPUT_GAMEPAD_DPAD_DOWN) || stick_down) pending_inputs_.push_back(UiInput::Down);
     if (pressed & XINPUT_GAMEPAD_A) pending_inputs_.push_back(UiInput::Accept);
@@ -2044,51 +2046,95 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
         }
     };
 
-    constexpr int kMaxIdx = 8;
+    auto max_idx_for_tab = [](int tab) -> int {
+        if (tab == 0) return 7; // QuickSave, Save1, Save2, Load1, Load2, New1, New2, Save&Exit
+        if (tab == 1) return 5; // Markers, HUD, Scorched, Weather, Blackout, TestPanel
+        return 0;               // Controls reference tab
+    };
+
+    const int kMaxIdx = max_idx_for_tab(pause_tab_);
     std::string instant_notice;
-    if (ev == UiInput::Up) {
-        cursor_index_ = (cursor_index_ > 0) ? (cursor_index_ - 1) : kMaxIdx;
+    if (ev == UiInput::Left) {
+        pause_tab_ = (pause_tab_ + 2) % 3;
+        cursor_index_ = 0;
+    } else if (ev == UiInput::Right) {
+        pause_tab_ = (pause_tab_ + 1) % 3;
+        cursor_index_ = 0;
+    } else if (ev == UiInput::Up) {
+        if (kMaxIdx > 0) cursor_index_ = (cursor_index_ > 0) ? (cursor_index_ - 1) : kMaxIdx;
     } else if (ev == UiInput::Down) {
-        cursor_index_ = (cursor_index_ < kMaxIdx) ? (cursor_index_ + 1) : 0;
+        if (kMaxIdx > 0) cursor_index_ = (cursor_index_ < kMaxIdx) ? (cursor_index_ + 1) : 0;
     } else if (ev == UiInput::Back) {
         fsm_->press_back();
         overlay_open_ = false;
         release_pause_ownership();
     } else if (ev == UiInput::Accept) {
-        if (cursor_index_ == 0) {
-            deferred_pause_action_.store(1, std::memory_order_release);
-            instant_notice = "Сохранение поставлено в очередь (закроется пауза — сразу сохранится)";
-        } else if (cursor_index_ == 1) {
-            deferred_pause_action_.store(2, std::memory_order_release);
-            instant_notice = "Сохранение и выход поставлены в очередь (нажмите Esc для возврата из паузы)";
-        } else if (cursor_index_ == 2) {
-            show_world_markers_ = !show_world_markers_;
-            instant_notice = show_world_markers_ ? "Надписи над людьми: ВКЛ" : "Надписи над людьми: ВЫКЛ";
-        } else if (cursor_index_ == 3) {
-            show_infection_hud_ = !show_infection_hud_;
-            instant_notice = show_infection_hud_ ? "HUD заражения и аптечек: ВКЛ" : "HUD заражения и аптечек: ВЫКЛ";
-        } else if (cursor_index_ == 4) {
-            scorched_zombies_ = !scorched_zombies_;
-            atmosphere_dirty_.store(true, std::memory_order_release);
-            instant_notice = scorched_zombies_ ? "Тёмный трупный вид зомби: ВКЛ" : "Тёмный трупный вид зомби: ВЫКЛ";
-        } else if (cursor_index_ == 5) {
-            weather_preset_ = (weather_preset_ + 1) % 4;
-            atmosphere_dirty_.store(true, std::memory_order_release);
-            static constexpr const char* kW[4] = {"Обычная", "Туман", "Дождь", "Гроза"};
-            instant_notice = std::string("Погода апокалипсиса: ") + kW[weather_preset_];
-        } else if (cursor_index_ == 6) {
-            city_blackout_ = !city_blackout_;
-            atmosphere_dirty_.store(true, std::memory_order_release);
-            instant_notice = city_blackout_ ? "Блэкаут города (свет выкл): ВКЛ" : "Блэкаут города: ВЫКЛ";
-        } else if (cursor_index_ == 7) {
-            test_panel_open_ = !test_panel_open_;
-            fsm_->press_back();
-            overlay_open_ = false;
-            release_pause_ownership();
-        } else {
-            fsm_->press_back();
-            overlay_open_ = false;
-            release_pause_ownership();
+        if (pause_tab_ == 0) {
+            // GTA VI Save / Load Tab
+            if (cursor_index_ == 0) {
+                deferred_pause_action_.store(1, std::memory_order_release);
+                instant_notice = "Быстрое сохранение выполнится сразу после выхода из паузы";
+            } else if (cursor_index_ == 1) {
+                deferred_pause_action_.store(11, std::memory_order_release);
+                instant_notice = "Сохранение в Слот 1 поставлено в очередь (закройте паузу для записи)";
+            } else if (cursor_index_ == 2) {
+                deferred_pause_action_.store(12, std::memory_order_release);
+                instant_notice = "Сохранение в Слот 2 поставлено в очередь (закройте паузу для записи)";
+            } else if (cursor_index_ == 3) {
+                deferred_pause_action_.store(21, std::memory_order_release);
+                instant_notice = "Загрузка Слота 1 начнётся сразу после закрытия паузы";
+                fsm_->press_back();
+                overlay_open_ = false;
+                release_pause_ownership();
+            } else if (cursor_index_ == 4) {
+                deferred_pause_action_.store(22, std::memory_order_release);
+                instant_notice = "Загрузка Слота 2 начнётся сразу после закрытия паузы";
+                fsm_->press_back();
+                overlay_open_ = false;
+                release_pause_ownership();
+            } else if (cursor_index_ == 5) {
+                deferred_pause_action_.store(31, std::memory_order_release);
+                instant_notice = "Новая игра (Слот 1) начнётся сразу после закрытия паузы";
+                fsm_->press_back();
+                overlay_open_ = false;
+                release_pause_ownership();
+            } else if (cursor_index_ == 6) {
+                deferred_pause_action_.store(32, std::memory_order_release);
+                instant_notice = "Новая игра (Слот 2) начнётся сразу после закрытия паузы";
+                fsm_->press_back();
+                overlay_open_ = false;
+                release_pause_ownership();
+            } else if (cursor_index_ == 7) {
+                deferred_pause_action_.store(2, std::memory_order_release);
+                instant_notice = "Сохранение и выход поставлены в очередь (нажмите Esc для возврата)";
+            }
+        } else if (pause_tab_ == 1) {
+            // GTA VI Settings Tab
+            if (cursor_index_ == 0) {
+                show_world_markers_ = !show_world_markers_;
+                instant_notice = show_world_markers_ ? "3D-маркеры над людьми: ВКЛ" : "3D-маркеры над людьми: ВЫКЛ";
+            } else if (cursor_index_ == 1) {
+                show_infection_hud_ = !show_infection_hud_;
+                instant_notice = show_infection_hud_ ? "HUD заражения и аптечек: ВКЛ" : "HUD заражения и аптечек: ВЫКЛ";
+            } else if (cursor_index_ == 2) {
+                scorched_zombies_ = !scorched_zombies_;
+                atmosphere_dirty_.store(true, std::memory_order_release);
+                instant_notice = scorched_zombies_ ? "Обгорелая кожа зомби: ВКЛ" : "Обгорелая кожа зомби: ВЫКЛ";
+            } else if (cursor_index_ == 3) {
+                weather_preset_ = (weather_preset_ + 1) % 4;
+                atmosphere_dirty_.store(true, std::memory_order_release);
+                static constexpr const char* kW[4] = {"Обычная", "Туман", "Дождь", "Гроза"};
+                instant_notice = std::string("Погода апокалипсиса: ") + kW[weather_preset_];
+            } else if (cursor_index_ == 4) {
+                city_blackout_ = !city_blackout_;
+                atmosphere_dirty_.store(true, std::memory_order_release);
+                instant_notice = city_blackout_ ? "Блэкаут города (свет выкл): ВКЛ" : "Блэкаут города: ВЫКЛ";
+            } else if (cursor_index_ == 5) {
+                test_panel_open_ = !test_panel_open_;
+                fsm_->press_back();
+                overlay_open_ = false;
+                release_pause_ownership();
+            }
         }
     }
 
@@ -2098,6 +2144,7 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
         hud_snap_.state = fsm_->state();
         hud_snap_.overlay_visible = overlay_open_;
         hud_snap_.cursor_index = cursor_index_;
+        hud_snap_.pause_tab = pause_tab_;
         hud_snap_.show_world_markers = show_world_markers_;
         hud_snap_.show_infection_hud = show_infection_hud_;
         hud_snap_.scorched_zombies = scorched_zombies_;
@@ -2118,6 +2165,8 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
 
     // Immediate Pause Menu navigation even when GTA VI script ticks are paused!
     if (overlay_open_ && fsm_ && fsm_->state() == MenuState::PauseMenu) {
+        if (vk_code == VK_LEFT || vk_code == 'A' || vk_code == 'Q') { handle_pause_menu_key_immediate(UiInput::Left, false); return; }
+        if (vk_code == VK_RIGHT || vk_code == 'D' || vk_code == 'E') { handle_pause_menu_key_immediate(UiInput::Right, false); return; }
         if (vk_code == VK_UP || vk_code == 'W') { handle_pause_menu_key_immediate(UiInput::Up, false); return; }
         if (vk_code == VK_DOWN || vk_code == 'S') { handle_pause_menu_key_immediate(UiInput::Down, false); return; }
         if (vk_code == VK_RETURN || vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept, false); return; }
@@ -2264,14 +2313,14 @@ void ViseGameAdapter::process_ui_inputs() {
         }
     };
 
-    // Drain any Pause Menu save/exit action queued while GTA VI's script thread was paused!
+    // Drain any Pause Menu save/load/new-game/exit action queued while GTA VI's script thread was paused!
     const int dpa = deferred_pause_action_.exchange(0, std::memory_order_acq_rel);
     if (dpa == 1) {
         if (fsm_->state() == MenuState::InWorld) fsm_->open_pause();
         if (fsm_->state() == MenuState::PauseMenu) {
             fsm_->pause_save();
             if (!overlay_open_) fsm_->press_back();
-            show_zombie_subtitle("Мир, оружие, заражение и аптечки сохранены!", 3200);
+            show_zombie_subtitle("Быстрое сохранение выполнено (герои, стволы, заражение, аптечки)!", 3200);
         }
     } else if (dpa == 2) {
         if (fsm_->state() == MenuState::InWorld) fsm_->open_pause();
@@ -2279,6 +2328,48 @@ void ViseGameAdapter::process_ui_inputs() {
             overlay_open_ = true;
             fsm_->pause_save_and_exit();
             cursor_index_ = 0;
+        }
+    } else if (dpa == 11 || dpa == 12) {
+        const int target_slot = (dpa == 11) ? 1 : 2;
+        const std::string pid = fsm_->active_profile_id();
+        const std::string wid = fsm_->active_world_id().empty()
+                                    ? SaveEngine::generate_world_id(pid, target_slot)
+                                    : fsm_->active_world_id();
+        const auto live = capture_live_world_state(wid);
+        if (live.has_value() && saves_ && SaveEngine::is_valid_profile_id(pid)) {
+            std::string err_det;
+            const SaveError se = saves_->save_slot(pid, target_slot, *live, &err_det, true);
+            fsm_->sync_runtime_state();
+            if (se == SaveError::Ok) {
+                show_zombie_subtitle("Мир сохранён в Слот " + std::to_string(target_slot) + "!", 3200);
+            } else {
+                show_zombie_subtitle("Ошибка сохранения в Слот " + std::to_string(target_slot) + ": " + err_det, 3400);
+            }
+        }
+    } else if (dpa == 21 || dpa == 22) {
+        const int target_slot = (dpa == 21) ? 1 : 2;
+        const auto insp = saves_->inspect_slot(fsm_->active_profile_id(), target_slot);
+        if (insp.status == SaveError::Ok || insp.status == SaveError::CorruptedPrimaryBackupAvailable) {
+            curtain_alpha_ = 1.0f;
+            curtain_fading_out_ = false;
+            overlay_open_ = false;
+            fsm_->open_load_menu();
+            const auto res = fsm_->pick_load_slot(target_slot);
+            if (res.state == MenuState::BackupRecoveryConfirm) {
+                fsm_->confirm_backup_recovery(true);
+            }
+        } else {
+            show_zombie_subtitle("Слот " + std::to_string(target_slot) + " пуст — нечего загружать", 2800);
+        }
+    } else if (dpa == 31 || dpa == 32) {
+        const int target_slot = (dpa == 31) ? 1 : 2;
+        curtain_alpha_ = 1.0f;
+        curtain_fading_out_ = false;
+        overlay_open_ = false;
+        fsm_->open_new_game();
+        const auto res = fsm_->pick_new_game_slot(target_slot);
+        if (res.state == MenuState::OverwriteConfirm) {
+            fsm_->confirm_overwrite(true);
         }
     }
 
@@ -2330,9 +2421,16 @@ void ViseGameAdapter::process_ui_inputs() {
                 cursor_index_ = fsm_->default_submenu_index();
             } else if (fsm_->state() == MenuState::InWorld) {
                 fsm_->open_pause();
+                pause_tab_ = 0;
                 cursor_index_ = 0;
             }
             write_adapter_log("Zombie Mode menu opened (state=" + std::to_string(static_cast<int>(fsm_->state())) + ")");
+            continue;
+        }
+        if (overlay_open_ && fsm_->state() == MenuState::PauseMenu &&
+            (ev == UiInput::Left || ev == UiInput::Right || ev == UiInput::Up ||
+             ev == UiInput::Down || ev == UiInput::Accept || ev == UiInput::Back)) {
+            handle_pause_menu_key_immediate(ev, true);
             continue;
         }
         // Interactive F5 Zombie Test Panel navigation (when main menu overlay is closed)
@@ -3028,6 +3126,15 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.pending_spawns = static_cast<int>(pending_zombie_spawns_.size());
     s.interact_prompt = interact_prompt_text_;
     s.partner_status = partner_status_text_;
+    s.pause_tab = pause_tab_;
+    s.active_slot = fsm_->active_slot().value_or(0);
+    s.active_hero_name = (cur_hero == HeroId::Lucia) ? "Люсия" : "Джейсон";
+    if (natives_capable_) {
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        if (native_get_entity_coords(native_player_ped(), px, py, pz)) {
+            s.active_district = classify_district_1021(px, py);
+        }
+    }
     collect_zombie_screen_markers(s.zombie_markers);
 
     if (diagnostic_open_ && natives_capable_) {
@@ -3414,7 +3521,339 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
         return;
     }
 
-    // 3. Full GTA VI native-matched left sidebar (#20202C column) for Zombie Mode menus
+    // 3A. Full-Screen Native GTA VI Style Save/Load & Pause Menu (when in PauseMenu!)
+    if (snap.state == MenuState::PauseMenu && !pending_clean_exit_confirm_) {
+        // Full-screen dark translucent GTA VI Pause backdrop
+        draw->draw_rect(draw->ctx, 0.0f, 0.0f, vw, vh, 0.03f, 0.04f, 0.06f, 0.88f, 0.0f);
+        if (draw->draw_rect_gradient) {
+            draw->draw_rect_gradient(draw->ctx, 0.0f, 0.0f, vw, vh * 0.25f,
+                                     0.04f, 0.09f, 0.07f, 0.65f,
+                                     0.03f, 0.04f, 0.06f, 0.0f, VISE_GRADIENT_VERTICAL);
+        }
+
+        const float pad_x = std::max(56.0f * sc, (vw - 1420.0f * sc) * 0.5f);
+        const float cw = vw - 2.0f * pad_x;
+        const float top_y = 44.0f * sc;
+
+        // Top Header: GRAND THEFT AUTO VI • ЗОМБИ-DLC + live hero summary
+        draw_str(pad_x, top_y, "GRAND THEFT AUTO VI", 30.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.97f, 0.98f, 1.0f, 1.0f);
+        const float badge_x = pad_x + 318.0f * sc;
+        draw->draw_rect(draw->ctx, badge_x, top_y + 4.0f * sc, 136.0f * sc, 28.0f * sc, 0.08f, 0.34f, 0.18f, 0.95f, 4.0f * sc);
+        draw_str(badge_x + 68.0f * sc, top_y + 9.0f * sc, "ЗОМБИ-DLC", 15.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                 0.42f, 0.98f, 0.60f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+
+        char hdr_right[180]{};
+        std::snprintf(hdr_right, sizeof(hdr_right), "%s  •  %s  •  Аптечки: %d  •  Зараж.: %.0f%%  •  SaveGuard: OK",
+                      snap.active_hero_name.empty() ? "Джейсон" : snap.active_hero_name.c_str(),
+                      snap.active_district.empty() ? "Key Lento" : snap.active_district.c_str(),
+                      snap.zombie_stats.medkits, snap.zombie_stats.active_hero_bite_pct);
+        draw_str(pad_x + cw, top_y + 8.0f * sc, hdr_right, 16.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
+                 0.78f, 0.85f, 0.88f, 0.96f, VISE_TEXT_ALIGN_RIGHT);
+
+        // Horizontal GTA VI Tab Bar
+        const float tab_y = top_y + 52.0f * sc;
+        const float tab_h = 44.0f * sc;
+        static constexpr const char* kTabs[3] = {"СОХРАНЕНИЯ", "НАСТРОЙКИ", "УПРАВЛЕНИЕ"};
+        const float tab_w = 240.0f * sc;
+        for (int ti = 0; ti < 3; ++ti) {
+            const float tx = pad_x + static_cast<float>(ti) * (tab_w + 8.0f * sc);
+            const bool active = (snap.pause_tab == ti);
+            draw->draw_rect(draw->ctx, tx, tab_y, tab_w, tab_h,
+                            active ? 0.96f : 0.10f, active ? 0.98f : 0.12f, active ? 0.97f : 0.16f,
+                            active ? 0.96f : 0.72f, 3.0f * sc);
+            if (active) {
+                draw->draw_rect(draw->ctx, tx, tab_y + tab_h - 4.0f * sc, tab_w, 4.0f * sc,
+                                0.24f, 0.92f, 0.50f, 1.0f, 0.0f);
+            }
+            draw_str(tx + tab_w * 0.5f, tab_y + 11.0f * sc, kTabs[ti], 17.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                     active ? 0.06f : 0.82f, active ? 0.08f : 0.85f, active ? 0.08f : 0.90f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+        }
+        draw_str(pad_x + cw, tab_y + 13.0f * sc, "[← / →] Сменить вкладку", 14.5f * sc, VISE_TEXT_WEIGHT_REGULAR,
+                 0.62f, 0.68f, 0.76f, 0.90f, VISE_TEXT_ALIGN_RIGHT);
+
+        // Content area below tabs
+        const float body_y = tab_y + tab_h + 22.0f * sc;
+        const float body_h = vh - body_y - 96.0f * sc;
+        const float left_w = cw * 0.37f;
+        const float gap_x = 26.0f * sc;
+        const float right_x = pad_x + left_w + gap_x;
+        const float right_w = cw - left_w - gap_x;
+
+        // Lazy-decode DX12 preview art canvas for the right-side GTA VI card!
+        uint32_t preview_canvas_id = 0;
+        const bool has_canvas_api =
+            (draw->size >= offsetof(vise_draw_api_v1, destroy_canvas) + sizeof(void*)) &&
+            draw->create_canvas && draw->update_canvas && draw->draw_canvas;
+        if (has_canvas_api) {
+            static bool s_p_inited = false;
+            static uint32_t s_p_cids[3] = {0, 0, 0};
+            if (!s_p_inited) {
+                s_p_inited = true;
+                const wchar_t* pnames[3] = {L"mode_zombie.jpg", L"load_slide_1.jpg", L"load_slide_2.jpg"};
+                for (int i = 0; i < 3; ++i) {
+                    DecodedRgbaImage img{};
+                    if (boot_cinema_decode_art_rgba(pnames[i], 960, 540, img) && !img.rgba.empty()) {
+                        const uint32_t cid = draw->create_canvas(draw->ctx, img.width, img.height);
+                        if (cid != 0 && draw->update_canvas(draw->ctx, cid, img.rgba.data(), img.rgba.size(), img.width * 4u) == 0) {
+                            s_p_cids[i] = cid;
+                        }
+                    }
+                }
+            }
+            const int art_pick = (snap.pause_tab == 0 && (snap.cursor_index == 2 || snap.cursor_index == 4 || snap.cursor_index == 6))
+                                     ? 2
+                                     : (snap.pause_tab == 0 ? 1 : 0);
+            preview_canvas_id = s_p_cids[art_pick] ? s_p_cids[art_pick] : s_p_cids[0];
+        }
+
+        auto find_slot = [&](int num) -> const SlotInspection* {
+            for (const auto& sl : snap.slots) {
+                if (sl.slot == num) return &sl;
+            }
+            return nullptr;
+        };
+
+        auto format_utc = [](const std::string& raw) -> std::string {
+            if (raw.size() >= 16) return raw.substr(0, 10) + "  " + raw.substr(11, 5);
+            return raw.empty() ? std::string("—") : raw;
+        };
+
+        if (snap.pause_tab == 0) {
+            // === TAB 0: GTA VI SAVE / LOAD ===
+            const SlotInspection* s1 = find_slot(1);
+            const SlotInspection* s2 = find_slot(2);
+            const bool s1_loadable = s1 && (s1->status == SaveError::Ok || s1->status == SaveError::CorruptedPrimaryBackupAvailable);
+            const bool s2_loadable = s2 && (s2->status == SaveError::Ok || s2->status == SaveError::CorruptedPrimaryBackupAvailable);
+
+            struct SaveMenuRow {
+                std::string label;
+                std::string tag;
+                bool disabled;
+            };
+            const SaveMenuRow rows[8] = {
+                {"Быстрое сохранение", snap.active_slot > 0 ? ("Слот " + std::to_string(snap.active_slot)) : "Активный", false},
+                {"Сохранить в Слот 1", s1_loadable ? "Перезаписать" : "Пустой", false},
+                {"Сохранить в Слот 2", s2_loadable ? "Перезаписать" : "Пустой", false},
+                {"Загрузить Слот 1", s1_loadable ? "Готов" : "Пуст", !s1_loadable},
+                {"Загрузить Слот 2", s2_loadable ? "Готов" : "Пуст", !s2_loadable},
+                {"Новая игра — Слот 1", "День 1", false},
+                {"Новая игра — Слот 2", "День 1", false},
+                {"Сохранить и выйти", "Завершить", false},
+            };
+
+            float ry = body_y;
+            const float rh = 56.0f * sc;
+            for (int i = 0; i < 8; ++i) {
+                const bool sel = (snap.cursor_index == i);
+                draw->draw_rect(draw->ctx, pad_x, ry, left_w, rh - 5.0f * sc,
+                                sel ? 0.96f : 0.09f, sel ? 0.98f : 0.11f, sel ? 0.97f : 0.15f,
+                                sel ? 0.96f : 0.80f, 4.0f * sc);
+                if (sel) {
+                    draw->draw_rect(draw->ctx, pad_x, ry + 5.0f * sc, 5.0f * sc, rh - 15.0f * sc,
+                                    0.22f, 0.92f, 0.50f, 1.0f, 0.0f);
+                }
+                const float alpha = rows[i].disabled ? 0.42f : 1.0f;
+                draw_str(pad_x + 20.0f * sc, ry + 14.0f * sc, rows[i].label, 19.0f * sc,
+                         sel ? VISE_TEXT_WEIGHT_BOLD : VISE_TEXT_WEIGHT_SEMIBOLD,
+                         sel ? 0.06f : 0.94f, sel ? 0.08f : 0.96f, sel ? 0.08f : 0.98f, alpha);
+                draw_str(pad_x + left_w - 18.0f * sc, ry + 16.0f * sc, rows[i].tag, 14.5f * sc,
+                         VISE_TEXT_WEIGHT_SEMIBOLD,
+                         sel ? 0.14f : 0.56f, sel ? 0.48f : 0.72f, sel ? 0.28f : 0.70f, alpha, VISE_TEXT_ALIGN_RIGHT);
+                ry += rh;
+            }
+
+            // Right side: GTA VI Artwork Preview Banner + Two Rich Save Slot Cards!
+            draw->draw_rect(draw->ctx, right_x, body_y, right_w, body_h, 0.07f, 0.09f, 0.12f, 0.88f, 6.0f * sc);
+            if (draw->draw_rect_outline) {
+                draw->draw_rect_outline(draw->ctx, right_x, body_y, right_w, body_h, 0.28f, 0.90f, 0.52f, 0.35f, 6.0f * sc, 1.2f * sc);
+            }
+
+            const float ban_h = std::min(220.0f * sc, body_h * 0.38f);
+            if (preview_canvas_id != 0) {
+                draw->draw_canvas(draw->ctx, preview_canvas_id, right_x, body_y, right_w, ban_h, 1.0f, 1.0f, 1.0f, 0.95f);
+            }
+            if (draw->draw_rect_gradient) {
+                draw->draw_rect_gradient(draw->ctx, right_x, body_y + ban_h * 0.25f, right_w, ban_h * 0.75f,
+                                         0.07f, 0.09f, 0.12f, 0.0f,
+                                         0.07f, 0.09f, 0.12f, 0.98f, VISE_GRADIENT_VERTICAL);
+            }
+            draw_str(right_x + 26.0f * sc, body_y + ban_h - 68.0f * sc, "СОХРАНЕНИЯ ВЫЖИВАНИЯ",
+                     28.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.98f, 0.99f, 1.0f, 1.0f);
+            draw_str(right_x + 26.0f * sc, body_y + ban_h - 32.0f * sc,
+                     "Профиль " + snap.profile_id + "  •  Полностью изолированы от сюжетной кампании GTA VI",
+                     15.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.88f, 0.76f, 0.95f);
+
+            // Render Slot 1 & Slot 2 GTA VI Detail Cards!
+            const int focused_slot =
+                (snap.cursor_index == 1 || snap.cursor_index == 3 || snap.cursor_index == 5) ? 1
+              : (snap.cursor_index == 2 || snap.cursor_index == 4 || snap.cursor_index == 6) ? 2
+                                                                                              : snap.active_slot;
+            float card_y = body_y + ban_h + 18.0f * sc;
+            const float card_h = std::min(156.0f * sc, (body_h - ban_h - 48.0f * sc) * 0.5f);
+            for (int slot_num = 1; slot_num <= 2; ++slot_num) {
+                const SlotInspection* sl = find_slot(slot_num);
+                const bool hi = (focused_slot == slot_num);
+                const bool is_active = (snap.active_slot == slot_num);
+                const float cx = right_x + 24.0f * sc;
+                const float card_w = right_w - 48.0f * sc;
+
+                draw->draw_rect(draw->ctx, cx, card_y, card_w, card_h,
+                                hi ? 0.10f : 0.06f, hi ? 0.16f : 0.08f, hi ? 0.14f : 0.11f, 0.95f, 6.0f * sc);
+                if (draw->draw_rect_outline) {
+                    draw->draw_rect_outline(draw->ctx, cx, card_y, card_w, card_h,
+                                            hi ? 0.28f : 0.35f, hi ? 0.94f : 0.40f, hi ? 0.54f : 0.48f,
+                                            hi ? 0.92f : 0.32f, 6.0f * sc, hi ? 2.0f * sc : 1.0f * sc);
+                }
+
+                // Slot header + pill badge
+                draw_str(cx + 20.0f * sc, card_y + 14.0f * sc, "СЛОТ " + std::to_string(slot_num),
+                         22.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.98f, 0.99f, 1.0f, 1.0f);
+
+                const std::string badge_txt = is_active ? "АКТИВНЫЙ МИР"
+                                            : (sl && sl->status == SaveError::Ok) ? "СОХРАНЕНО"
+                                            : (sl && sl->status == SaveError::CorruptedPrimaryBackupAvailable) ? "РЕЗЕРВНАЯ КОПИЯ"
+                                                                                                               : "ПУСТОЙ СЛОТ";
+                const float bdg_w = 156.0f * sc;
+                draw->draw_rect(draw->ctx, cx + card_w - bdg_w - 18.0f * sc, card_y + 14.0f * sc, bdg_w, 26.0f * sc,
+                                is_active ? 0.10f : 0.14f, is_active ? 0.42f : 0.18f, is_active ? 0.22f : 0.24f, 0.95f, 4.0f * sc);
+                draw_str(cx + card_w - bdg_w * 0.5f - 18.0f * sc, card_y + 18.0f * sc, badge_txt,
+                         13.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         is_active ? 0.44f : 0.80f, is_active ? 0.98f : 0.86f, is_active ? 0.62f : 0.92f,
+                         1.0f, VISE_TEXT_ALIGN_CENTER);
+
+                if (sl && sl->summary.has_value()) {
+                    const auto& w = *sl->summary;
+                    const char* hname = (w.active_hero == HeroId::Lucia) ? "Люсия" : "Джейсон";
+                    const size_t weap_cnt = w.jason.weapons.size() + w.lucia.weapons.size();
+                    const float inf_v = (w.active_hero == HeroId::Lucia) ? w.lucia.infection_pct : w.jason.infection_pct;
+                    char l1[160]{};
+                    std::snprintf(l1, sizeof(l1), "%s  •  %s  •  Сохранено: %s",
+                                  hname, w.district.c_str(), format_utc(w.saved_at_utc).c_str());
+                    draw_str(cx + 20.0f * sc, card_y + 52.0f * sc, l1, 16.5f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
+                             0.84f, 0.90f, 0.94f, 1.0f);
+
+                    char l2[160]{};
+                    std::snprintf(l2, sizeof(l2), "Аптечки: %d шт.   •   Заражение: %.0f%%   •   Оружия сохранено: %zu",
+                                  w.medkits, inf_v, weap_cnt);
+                    draw_str(cx + 20.0f * sc, card_y + 84.0f * sc, l2, 15.0f * sc, VISE_TEXT_WEIGHT_REGULAR,
+                             0.56f, 0.88f, 0.68f, 0.96f);
+
+                    draw_str(cx + 20.0f * sc, card_y + 114.0f * sc,
+                             "Автозапуск загружает последний активный слот автоматически",
+                             13.5f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.56f, 0.62f, 0.70f, 0.92f);
+                } else {
+                    draw_str(cx + 20.0f * sc, card_y + 58.0f * sc,
+                             "Свободный слот выживания — можно сохранить текущий мир или начать День 1",
+                             15.5f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.62f, 0.68f, 0.76f, 0.92f);
+                }
+                card_y += card_h + 14.0f * sc;
+            }
+        } else if (snap.pause_tab == 1) {
+            // === TAB 1: GTA VI SETTINGS ===
+            static constexpr const char* kWeatherLabels[4] = {"Обычная", "Туман", "Дождь", "Гроза"};
+            const int wi = std::clamp(snap.weather_preset, 0, 3);
+            struct SetRow {
+                std::string label;
+                std::string val;
+                std::string desc;
+                bool on;
+            };
+            const SetRow srows[6] = {
+                {"3D-маркеры над людьми", snap.show_world_markers ? "ВКЛ" : "ВЫКЛ",
+                 "Показывает классы зомби (Обычный, Быстрый, Бегунок, Тяжёлый), таймер превращения и вооружённых выживших.",
+                 snap.show_world_markers},
+                {"HUD заражения и аптечек", snap.show_infection_hud ? "ВКЛ" : "ВЫКЛ",
+                 "Отображает зелёную шкалу укусов, счётчик аптечек [H], индикатор шума и статус напарника.",
+                 snap.show_infection_hud},
+                {"Обгорелая кожа зомби", snap.scorched_zombies ? "ВКЛ" : "ВЫКЛ",
+                 "Усиленный тёмный трупный вид (RenderScorched) поверх трупной синевы ECS_04E726B0 и крови.",
+                 snap.scorched_zombies},
+                {"Погода апокалипсиса", std::string("< ") + kWeatherLabels[wi] + " >",
+                 "Переключает атмосферу Key Lento: Обычная -> Туман -> Дождь -> Гроза (нажмите Enter для смены).",
+                 wi != 0},
+                {"Блэкаут города", snap.city_blackout ? "ВКЛ" : "ВЫКЛ",
+                 "Отключает уличное освещение и огни города для хардкорного ночного выживания.",
+                 snap.city_blackout},
+                {"Панель тестов зомби [F5]", "ОТКРЫТЬ",
+                 "Закрывает меню и открывает компактную правую панель спавна зомби, тестов укуса и шума.",
+                 true},
+            };
+
+            float ry = body_y;
+            const float rh = 62.0f * sc;
+            for (int i = 0; i < 6; ++i) {
+                const bool sel = (snap.cursor_index == i);
+                draw->draw_rect(draw->ctx, pad_x, ry, left_w, rh - 6.0f * sc,
+                                sel ? 0.96f : 0.09f, sel ? 0.98f : 0.11f, sel ? 0.97f : 0.15f,
+                                sel ? 0.96f : 0.80f, 4.0f * sc);
+                if (sel) {
+                    draw->draw_rect(draw->ctx, pad_x, ry + 5.0f * sc, 5.0f * sc, rh - 16.0f * sc,
+                                    0.22f, 0.92f, 0.50f, 1.0f, 0.0f);
+                }
+                draw_str(pad_x + 20.0f * sc, ry + 16.0f * sc, srows[i].label, 19.0f * sc,
+                         sel ? VISE_TEXT_WEIGHT_BOLD : VISE_TEXT_WEIGHT_SEMIBOLD,
+                         sel ? 0.06f : 0.94f, sel ? 0.08f : 0.96f, sel ? 0.08f : 0.98f, 1.0f);
+                draw_str(pad_x + left_w - 18.0f * sc, ry + 17.0f * sc, srows[i].val, 16.0f * sc,
+                         VISE_TEXT_WEIGHT_BOLD,
+                         srows[i].on ? (sel ? 0.08f : 0.34f) : (sel ? 0.45f : 0.60f),
+                         srows[i].on ? (sel ? 0.52f : 0.95f) : (sel ? 0.45f : 0.64f),
+                         srows[i].on ? (sel ? 0.28f : 0.56f) : (sel ? 0.48f : 0.70f),
+                         1.0f, VISE_TEXT_ALIGN_RIGHT);
+                ry += rh;
+            }
+
+            // Right preview card for active setting
+            const int si = std::clamp(snap.cursor_index, 0, 5);
+            draw->draw_rect(draw->ctx, right_x, body_y, right_w, body_h, 0.07f, 0.09f, 0.12f, 0.88f, 6.0f * sc);
+            const float ban_h = std::min(240.0f * sc, body_h * 0.42f);
+            if (preview_canvas_id != 0) {
+                draw->draw_canvas(draw->ctx, preview_canvas_id, right_x, body_y, right_w, ban_h, 1.0f, 1.0f, 1.0f, 0.92f);
+            }
+            draw_str(right_x + 28.0f * sc, body_y + ban_h + 26.0f * sc, srows[si].label,
+                     26.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.97f, 0.99f, 1.0f, 1.0f);
+            draw_str(right_x + 28.0f * sc, body_y + ban_h + 68.0f * sc, srows[si].desc,
+                     17.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.80f, 0.86f, 0.90f, 0.96f);
+        } else {
+            // === TAB 2: GTA VI CONTROLS ===
+            draw->draw_rect(draw->ctx, pad_x, body_y, cw, body_h, 0.07f, 0.09f, 0.12f, 0.88f, 6.0f * sc);
+            draw_str(pad_x + 32.0f * sc, body_y + 24.0f * sc, "УПРАВЛЕНИЕ ЗОМБИ-DLC",
+                     26.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.42f, 0.96f, 0.58f, 1.0f);
+            static constexpr const char* kKeys[9][2] = {
+                {"[H]", "Использовать аптечку — полностью обнуляет зелёную шкалу укусов и лечит героя"},
+                {"[F7]", "Переключить активного героя (Джейсон <-> Люсия); прошлый герой становится напарником"},
+                {"[B]", "Команда напарнику: «Охранять позицию» <-> «Следовать за мной»"},
+                {"[E]", "Обыскать брошенную машину Дня 1 (открывает багажник: +1 аптечка и +24 патрона)"},
+                {"[K]", "Поставить 3D-баррикаду перед собой (до 6 штук с коллизией)"},
+                {"[L]", "Запереть или отпереть ближайшую дверь убежища / магазина 24/7"},
+                {"[F5]", "Открыть / закрыть интерактивную панель тестов зомби"},
+                {"[F6]", "Открыть / закрыть это меню сохранений и настроек Зомби-DLC"},
+                {"[F8]", "Диагностическая телеметрия и дамп клипсетов в vise.log"},
+            };
+            float ky = body_y + 76.0f * sc;
+            for (int i = 0; i < 9; ++i) {
+                draw->draw_rect(draw->ctx, pad_x + 32.0f * sc, ky, 76.0f * sc, 34.0f * sc, 0.14f, 0.22f, 0.18f, 0.95f, 4.0f * sc);
+                draw_str(pad_x + 70.0f * sc, ky + 6.0f * sc, kKeys[i][0], 16.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         0.44f, 0.98f, 0.62f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+                draw_str(pad_x + 128.0f * sc, ky + 7.0f * sc, kKeys[i][1], 17.5f * sc, VISE_TEXT_WEIGHT_REGULAR,
+                         0.90f, 0.93f, 0.96f, 1.0f);
+                ky += 46.0f * sc;
+            }
+        }
+
+        // Bottom Rockstar Legend Bar
+        const float foot_y = vh - 68.0f * sc;
+        draw->draw_rect(draw->ctx, pad_x, foot_y - 10.0f * sc, cw, 1.5f * sc, 1.0f, 1.0f, 1.0f, 0.20f, 0.0f);
+        draw_str(pad_x, foot_y + 6.0f * sc,
+                 "[← / →] Вкладка   •   [↑ / ↓] Выбор   •   [Enter] Применить   •   [Esc / F6] Вернуться в игру",
+                 16.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.72f, 0.76f, 0.84f, 0.95f);
+        if (!snap.notice.empty()) {
+            draw_str(pad_x + cw, foot_y + 6.0f * sc, snap.notice, 16.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                     0.42f, 0.96f, 0.58f, 1.0f, VISE_TEXT_ALIGN_RIGHT);
+        }
+        return;
+    }
+
+    // 3B. Fallback sidebar for DeathPrompt / OverwriteConfirm / CleanExitConfirm / Submenu states
     const float sidebar_w = std::min(vw * 0.42f, 540.0f * sc);
     draw->draw_rect(draw->ctx, 0.0f, 0.0f, sidebar_w, vh, 32.0f / 255.0f, 32.0f / 255.0f, 44.0f / 255.0f, 0.96f, 0.0f);
 
