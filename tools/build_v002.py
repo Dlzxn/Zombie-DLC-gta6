@@ -86,10 +86,12 @@ def main() -> int:
         NATIVE_DIR / "src" / "zm_menu_fsm.cpp",
         NATIVE_DIR / "src" / "zm_zombie_engine.cpp",
         NATIVE_DIR / "src" / "zm_inventory_engine.cpp",
+        NATIVE_DIR / "src" / "zm_safehouse_engine.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_boot_cinema.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_vise_adapter.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_zombie_runtime.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_survival_world.cpp",
+        NATIVE_DIR / "vise_adapter" / "zm_safehouse_bridge.cpp",
         NATIVE_DIR / "vise_adapter" / "vise_plugin_main.cpp",
     ]
     asi_out = OUT_DIR / "ZombieMode.asi"
@@ -144,6 +146,26 @@ def main() -> int:
     print(tproc.stdout.strip())
     if tproc.returncode != 0:
         print(tproc.stderr, file=sys.stderr)
+        return 1
+
+    # 2b. Build & run TASK-01 Safehouse Fortification C++ unit tests (8 tests!)
+    src_sh_tests = [
+        NATIVE_DIR / "src" / "zm_safehouse_engine.cpp",
+        NATIVE_DIR / "tests" / "zm_safehouse_tests.cpp",
+    ]
+    sh_tests_out = OUT_DIR / "zm_safehouse_tests.exe"
+    print("2b) Compiling and running TASK-01 Safehouse Fortification unit tests (zm_safehouse_tests.exe)...")
+    cl_sh_tests = (
+        f'cl.exe /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W4 '
+        f'/I"{inc}" '
+        + " ".join(f'"{s}"' for s in src_sh_tests)
+        + f' /Fo"{obj_dir}\\\\" /Fe"{sh_tests_out}"'
+    )
+    run_with_vcvars(vcvars, cl_sh_tests, REPO_ROOT)
+    stproc = subprocess.run([str(sh_tests_out)], capture_output=True, text=True)
+    print(stproc.stdout.strip())
+    if stproc.returncode != 0:
+        print(stproc.stderr, file=sys.stderr)
         return 1
 
     # 3. Verify ASI exports & OS-only DLL dependencies via dumpbin

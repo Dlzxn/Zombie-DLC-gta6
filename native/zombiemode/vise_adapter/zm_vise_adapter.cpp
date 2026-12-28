@@ -1222,11 +1222,16 @@ void ViseGameAdapter::install_save_guard_hooks() {
         return;
     }
 
+    static constexpr std::array<uint8_t, 12> kSaveNativeWrapperPrologue{
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89};
+
     vise_hook_desc_v1 plm_desc{};
     plm_desc.size = sizeof(plm_desc);
     plm_desc.target_rva = vise_natives_1021::RVA_PLM_QUEUE_SAVEGAME_OP;
     plm_desc.detour = reinterpret_cast<void*>(&detour_plm_queue_savegame_op);
     plm_desc.original = reinterpret_cast<void**>(&g_orig_plm_save);
+    plm_desc.expected = kSaveNativeWrapperPrologue.data();
+    plm_desc.expected_len = static_cast<uint32_t>(kSaveNativeWrapperPrologue.size());
     const vise_status_t s1 = host_->register_hook(host_->ctx, &plm_desc, &hook_plm_save_);
 
     vise_hook_desc_v1 auto_desc{};
@@ -1234,6 +1239,8 @@ void ViseGameAdapter::install_save_guard_hooks() {
     auto_desc.target_rva = vise_natives_1021::RVA_REQUEST_SCRIPT_SAVE;
     auto_desc.detour = reinterpret_cast<void*>(&detour_request_script_save);
     auto_desc.original = reinterpret_cast<void**>(&g_orig_script_save);
+    auto_desc.expected = kSaveNativeWrapperPrologue.data();
+    auto_desc.expected_len = static_cast<uint32_t>(kSaveNativeWrapperPrologue.size());
     const vise_status_t s2 = host_->register_hook(host_->ctx, &auto_desc, &hook_script_save_);
 
     static constexpr std::array<uint8_t, 16> kLowLevelWriterPrologue{
@@ -1247,7 +1254,11 @@ void ViseGameAdapter::install_save_guard_hooks() {
     low_desc.expected_len = static_cast<uint32_t>(kLowLevelWriterPrologue.size());
     const vise_status_t s3 = host_->register_hook(host_->ctx, &low_desc, &hook_lowlevel_save_writer_);
 
-    save_hooks_installed_ = (s1 == VISE_OK && s2 == VISE_OK);
+    // REVIEW-01 P0-06 + P1-02 FIX: Require ALL 3 save guard hooks (with verified byte prologues!) to succeed!
+    save_hooks_installed_ = (s1 == VISE_OK && s2 == VISE_OK && s3 == VISE_OK);
+    if (!save_hooks_installed_) {
+        save_guard_compromised_ = true;
+    }
     write_adapter_log(
         "SaveGuardExtension: plm_hook=" + std::to_string(static_cast<int>(s1)) +
         " script_save_hook=" + std::to_string(static_cast<int>(s2)) +
@@ -1625,14 +1636,54 @@ bool ViseGameAdapter::initialize() {
     return true;
 }
 
+void ViseGameAdapter::start_hud_art_decode_async() {
+    if (hud_art_started_.exchange(true, std::memory_order_acq_rel)) return;
+    hud_art_stop_.store(false, std::memory_order_release);
+    hud_art_thread_ = std::thread([this]() {
+        const wchar_t* names[4] = {L"mode_zombie.jpg", L"load_slide_1.jpg", L"load_slide_2.jpg", L"load_slide_3.jpg"};
+        const uint32_t max_w[4] = {640u, 1280u, 1280u, 1280u};
+        const uint32_t max_h[4] = {360u, 720u, 720u, 720u};
+        for (int i = 0; i < 4; ++i) {
+            if (hud_art_stop_.load(std::memory_order_acquire)) return;
+            DecodedRgbaImage img{};
+            if (boot_cinema_decode_art_rgba(names[i], max_w[i], max_h[i], img) && !img.rgba.empty()) {
+                std::lock_guard<std::mutex> lk(hud_art_mu_);
+                hud_art_slots_[i].rgba = std::move(img.rgba);
+                hud_art_slots_[i].width = img.width;
+                hud_art_slots_[i].height = img.height;
+            }
+        }
+        hud_art_ready_.store(true, std::memory_order_release);
+    });
+}
+
+void ViseGameAdapter::stop_hud_art_decode_async() {
+    hud_art_stop_.store(true, std::memory_order_release);
+    if (hud_art_thread_.joinable() && hud_art_thread_.get_id() != std::this_thread::get_id()) {
+        hud_art_thread_.join();
+    }
+    std::lock_guard<std::mutex> lk(hud_art_mu_);
+    for (auto& sl : hud_art_slots_) {
+        sl.rgba.clear();
+        sl.rgba.shrink_to_fit();
+        sl.canvas_id = 0;
+    }
+    hud_art_uploaded_ = false;
+    hud_art_ready_.store(false, std::memory_order_release);
+    hud_art_started_.store(false, std::memory_order_release);
+}
+
 void ViseGameAdapter::shutdown() {
     if (dormant_campaign_mode_) {
         host_ = nullptr;
         return;
     }
-    // Clean up GPS POI, Key Lento radar blips, Day-1 wrecks/barricades, restore traffic/law caps & city lights!
+    // Clean up GPS POI, Key Lento radar blips, Day-1 wrecks/barricades, 3D bags, restore traffic/law caps & city lights!
     clear_active_gps_poi();
     cleanup_day1_wrecks_and_barricades();
+    cleanup_bag_props();
+    close_active_vehicle_trunk();
+    reset_safehouse_systems();
     restore_vanilla_traffic_and_law();
     remove_keylento_survival_blips();
     if (city_blackout_ && natives_capable_) {
@@ -1644,6 +1695,7 @@ void ViseGameAdapter::shutdown() {
     restore_paused_story_threads();
     cleanup_active_load_resources();
     boot_cinema_force_close();
+    stop_hud_art_decode_async();
     g_boot_gate_state.store(static_cast<int32_t>(BootGateState::Disabled), std::memory_order_release);
     g_block_story_threads.store(false, std::memory_order_release);
     g_fade_guard_armed.store(false, std::memory_order_release);
@@ -1939,15 +1991,20 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
     snap.jason.infection_pct = zombie_engine_.hero_infection_pct(HeroId::Jason);
     snap.lucia.infection_pct = zombie_engine_.hero_infection_pct(HeroId::Lucia);
     snap.medkits = zombie_engine_.medkit_count();
+    snap.fuel_cans = fuel_cans_;
+    snap.survival_day = survival_day_;
     snap.inventory_blob = inventory_engine_.serialize_blob();
+    snap.safehouse_kv = serialize_safehouse_kv();
     return snap;
 }
 
 ExitResult ViseGameAdapter::exit_zombie_world() {
-    // Clean up GPS POI, Key Lento radar blips, Day-1 wrecks/barricades, 3D bags, restore traffic/law caps & city lights!
+    // Clean up GPS POI, Key Lento radar blips, Day-1 wrecks/barricades, 3D bags, safehouse, restore traffic/law caps & city lights!
     clear_active_gps_poi();
     cleanup_day1_wrecks_and_barricades();
     cleanup_bag_props();
+    close_active_vehicle_trunk();
+    reset_safehouse_systems();
     inventory_open_ = false;
     restore_vanilla_traffic_and_law();
     remove_keylento_survival_blips();
@@ -2069,12 +2126,16 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
 
     auto release_pause_ownership = [&]() {
         if (pause_page_owned_ && host_ && pause_handle_.id != 0) {
-            if (host_->set_pause_page_active) {
-                host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
-            }
-            // Per VISE ABI vise.h:568, return_to_pause_entry MUST ONLY be called from on_command or script tick!
+            // REVIEW-01 P0-01 FIX: Always invoke return_to_pause_entry (immediately if legal from on_command/tick,
+            // or arm pending_return_to_pause_entry_ so the next on_pause_command/tick restores native pause focus!)
             if (allow_return_to_pause_entry && host_->return_to_pause_entry) {
                 host_->return_to_pause_entry(host_->ctx, pause_handle_);
+                pending_return_to_pause_entry_.store(false, std::memory_order_release);
+            } else {
+                pending_return_to_pause_entry_.store(true, std::memory_order_release);
+            }
+            if (host_->set_pause_page_active) {
+                host_->set_pause_page_active(host_->ctx, pause_handle_, 0);
             }
             pause_page_owned_ = false;
         }
@@ -2104,34 +2165,31 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
         release_pause_ownership();
     } else if (ev == UiInput::Accept) {
         if (pause_tab_ == 0) {
-            // GTA VI Save / Load Tab
+            // GTA VI Save / Load Tab (REVIEW-01 P0-01 FIX: ALWAYS close pause page immediately so GTA VI can resume script ticks!)
             if (cursor_index_ == 0) {
                 deferred_pause_action_.store(1, std::memory_order_release);
                 instant_notice = pause_page_owned_
-                                     ? "Быстрое сохранение выполнится сразу после выхода из паузы (нажмите Esc)"
+                                     ? "Быстрое сохранение поставлено в очередь — выйдите из паузы GTA VI (Esc)"
                                      : "Выполняется быстрое сохранение...";
-                if (!pause_page_owned_) {
-                    fsm_->press_back();
-                    overlay_open_ = false;
-                }
+                fsm_->press_back();
+                overlay_open_ = false;
+                release_pause_ownership();
             } else if (cursor_index_ == 1) {
                 deferred_pause_action_.store(11, std::memory_order_release);
                 instant_notice = pause_page_owned_
-                                     ? "Сохранение в Слот 1 поставлено в очередь (нажмите Esc для возврата)"
+                                     ? "Сохранение в Слот 1 поставлено в очередь — выйдите из паузы GTA VI (Esc)"
                                      : "Сохранение в Слот 1...";
-                if (!pause_page_owned_) {
-                    fsm_->press_back();
-                    overlay_open_ = false;
-                }
+                fsm_->press_back();
+                overlay_open_ = false;
+                release_pause_ownership();
             } else if (cursor_index_ == 2) {
                 deferred_pause_action_.store(12, std::memory_order_release);
                 instant_notice = pause_page_owned_
-                                     ? "Сохранение в Слот 2 поставлено в очередь (нажмите Esc для возврата)"
+                                     ? "Сохранение в Слот 2 поставлено в очередь — выйдите из паузы GTA VI (Esc)"
                                      : "Сохранение в Слот 2...";
-                if (!pause_page_owned_) {
-                    fsm_->press_back();
-                    overlay_open_ = false;
-                }
+                fsm_->press_back();
+                overlay_open_ = false;
+                release_pause_ownership();
             } else if (cursor_index_ == 3) {
                 deferred_pause_action_.store(21, std::memory_order_release);
                 instant_notice = "Загрузка Слота 1 начнётся сразу после закрытия паузы";
@@ -2158,7 +2216,10 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
                 release_pause_ownership();
             } else if (cursor_index_ == 7) {
                 deferred_pause_action_.store(2, std::memory_order_release);
-                instant_notice = "Сохранение и выход поставлены в очередь (нажмите Esc для возврата)";
+                instant_notice = "Сохранение и выход поставлены в очередь — выйдите из паузы GTA VI (Esc)";
+                fsm_->press_back();
+                overlay_open_ = false;
+                release_pause_ownership();
             }
         } else if (pause_tab_ == 1) {
             // GTA VI Settings Tab
@@ -2197,17 +2258,15 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
 void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers) {
     if (!down || (modifiers & VISE_KEY_MOD_REPEAT)) return;
 
-    // Immediate Pause Menu navigation even when GTA VI script ticks are paused (guarded by fsm_mu_)!
-    {
-        std::lock_guard<std::recursive_mutex> fsm_lk(fsm_mu_);
-        if (overlay_open_ && fsm_ && fsm_->state() == MenuState::PauseMenu) {
-            if (vk_code == VK_LEFT || vk_code == 'A' || vk_code == 'Q') { handle_pause_menu_key_immediate(UiInput::Left, false); return; }
-            if (vk_code == VK_RIGHT || vk_code == 'D' || vk_code == 'E') { handle_pause_menu_key_immediate(UiInput::Right, false); return; }
-            if (vk_code == VK_UP || vk_code == 'W') { handle_pause_menu_key_immediate(UiInput::Up, false); return; }
-            if (vk_code == VK_DOWN || vk_code == 'S') { handle_pause_menu_key_immediate(UiInput::Down, false); return; }
-            if (vk_code == VK_RETURN || vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept, false); return; }
-            if (vk_code == VK_ESCAPE || vk_code == VK_BACK || vk_code == VK_F6) { handle_pause_menu_key_immediate(UiInput::Back, false); return; }
-        }
+    // REVIEW-01 P1-03 FIX: Hold fsm_mu_ across ALL reads of overlay_open_, test_panel_open_, inventory_open_, and fsm_!
+    std::lock_guard<std::recursive_mutex> fsm_lk(fsm_mu_);
+    if (overlay_open_ && fsm_ && fsm_->state() == MenuState::PauseMenu) {
+        if (vk_code == VK_LEFT || vk_code == 'A' || vk_code == 'Q') { handle_pause_menu_key_immediate(UiInput::Left, false); return; }
+        if (vk_code == VK_RIGHT || vk_code == 'D' || vk_code == 'E') { handle_pause_menu_key_immediate(UiInput::Right, false); return; }
+        if (vk_code == VK_UP || vk_code == 'W') { handle_pause_menu_key_immediate(UiInput::Up, false); return; }
+        if (vk_code == VK_DOWN || vk_code == 'S') { handle_pause_menu_key_immediate(UiInput::Down, false); return; }
+        if (vk_code == VK_RETURN || vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept, false); return; }
+        if (vk_code == VK_ESCAPE || vk_code == VK_BACK || vk_code == VK_F6) { handle_pause_menu_key_immediate(UiInput::Back, false); return; }
     }
 
     std::lock_guard<std::mutex> lk(input_mu_);
@@ -2352,11 +2411,17 @@ int32_t ViseGameAdapter::on_pause_select(vise_handle_t entry) {
     return 1;
 }
 
-int32_t ViseGameAdapter::on_pause_command(vise_handle_t /*entry*/, const vise_pause_command_v1* command) {
+int32_t ViseGameAdapter::on_pause_command(vise_handle_t entry, const vise_pause_command_v1* command) {
     std::lock_guard<std::recursive_mutex> fsm_lk(fsm_mu_);
-    if (!overlay_open_) return 0;
-    // Consume pause commands while ZombieMode settings page is active so game campaign actions never fire underneath!
-    if (command && command->kind == 1) {
+    // REVIEW-01 P0-01 + P1-14 FIX: Complete deferred return_to_pause_entry & strictly return 0 for unhandled commands!
+    if (pending_return_to_pause_entry_.exchange(false, std::memory_order_acq_rel)) {
+        if (host_ && host_->return_to_pause_entry && entry.id != 0) {
+            host_->return_to_pause_entry(host_->ctx, entry);
+        }
+    }
+    if (!overlay_open_ || !command) return 0;
+
+    if (command->kind == 1) {
         if (fsm_ && fsm_->state() == MenuState::PauseMenu) {
             handle_pause_menu_key_immediate(UiInput::Accept, true);
         } else {
@@ -2365,7 +2430,14 @@ int32_t ViseGameAdapter::on_pause_command(vise_handle_t /*entry*/, const vise_pa
         }
         return 1;
     }
-    return 1;
+    if (command->kind == 2) {
+        if (fsm_ && fsm_->state() == MenuState::PauseMenu) {
+            handle_pause_menu_key_immediate(UiInput::Back, true);
+            return 1;
+        }
+    }
+    // Per VISE ABI vise.h:299-306: return 0 for ALL unhandled commands so GTA VI can close Pause cleanly!
+    return 0;
 }
 
 void ViseGameAdapter::process_ui_inputs() {
@@ -2392,39 +2464,45 @@ void ViseGameAdapter::process_ui_inputs() {
         }
     };
 
+    // Complete any pending native pause return cleanly on script tick (REVIEW-01 P0-01 FIX)
+    if (pending_return_to_pause_entry_.exchange(false, std::memory_order_acq_rel)) {
+        if (host_ && host_->return_to_pause_entry && pause_handle_.id != 0) {
+            host_->return_to_pause_entry(host_->ctx, pause_handle_);
+        }
+    }
+
     // Drain any Pause Menu save/load/new-game/exit action queued while GTA VI's script thread was paused!
     const int dpa = deferred_pause_action_.exchange(0, std::memory_order_acq_rel);
     if (dpa == 1) {
+        write_adapter_log("DeferredPauseAction=1 (QuickSave) begin");
         if (fsm_->state() == MenuState::InWorld) fsm_->open_pause();
         if (fsm_->state() == MenuState::PauseMenu) {
-            fsm_->pause_save();
+            const auto out = fsm_->pause_save();
             if (!overlay_open_) fsm_->press_back();
-            show_zombie_subtitle("Быстрое сохранение выполнено (герои, стволы, заражение, аптечки)!", 3200);
+            write_adapter_log("DeferredPauseAction=1 (QuickSave) accepted=" + std::string(out.accepted ? "YES" : "NO") +
+                              " msg=" + out.message);
+            show_zombie_subtitle(out.accepted ? "Быстрое сохранение выполнено (герои, стволы, инвентарь, убежище)!"
+                                              : ("Ошибка сохранения: " + out.message), 3400);
         }
     } else if (dpa == 2) {
+        write_adapter_log("DeferredPauseAction=2 (SaveAndExit) begin");
         if (fsm_->state() == MenuState::InWorld) fsm_->open_pause();
         if (fsm_->state() == MenuState::PauseMenu) {
             overlay_open_ = true;
-            fsm_->pause_save_and_exit();
+            const auto out = fsm_->pause_save_and_exit();
+            write_adapter_log("DeferredPauseAction=2 (SaveAndExit) accepted=" + std::string(out.accepted ? "YES" : "NO") +
+                              " msg=" + out.message);
             cursor_index_ = 0;
         }
     } else if (dpa == 11 || dpa == 12) {
+        // REVIEW-01 P0-03 + P2-07 FIX: Save via FSM pause_save_to_slot (preserves .bak & binds active_slot_/world_id!)
         const int target_slot = (dpa == 11) ? 1 : 2;
-        const std::string pid = fsm_->active_profile_id();
-        const std::string wid = fsm_->active_world_id().empty()
-                                    ? SaveEngine::generate_world_id(pid, target_slot)
-                                    : fsm_->active_world_id();
-        const auto live = capture_live_world_state(wid);
-        if (live.has_value() && saves_ && SaveEngine::is_valid_profile_id(pid)) {
-            std::string err_det;
-            const SaveError se = saves_->save_slot(pid, target_slot, *live, &err_det, true);
-            fsm_->sync_runtime_state();
-            if (se == SaveError::Ok) {
-                show_zombie_subtitle("Мир сохранён в Слот " + std::to_string(target_slot) + "!", 3200);
-            } else {
-                show_zombie_subtitle("Ошибка сохранения в Слот " + std::to_string(target_slot) + ": " + err_det, 3400);
-            }
-        }
+        write_adapter_log("DeferredPauseAction=" + std::to_string(dpa) + " (SaveSlot " + std::to_string(target_slot) + ") begin");
+        const auto out = fsm_->pause_save_to_slot(target_slot);
+        write_adapter_log("DeferredPauseAction=" + std::to_string(dpa) + " accepted=" + std::string(out.accepted ? "YES" : "NO") +
+                          " msg=" + out.message);
+        show_zombie_subtitle(out.accepted ? ("Мир сохранён в Слот " + std::to_string(target_slot) + "!")
+                                          : out.message, 3400);
     } else if (dpa == 21 || dpa == 22) {
         const int target_slot = (dpa == 21) ? 1 : 2;
         const auto insp = saves_->inspect_slot(fsm_->active_profile_id(), target_slot);
@@ -2435,20 +2513,30 @@ void ViseGameAdapter::process_ui_inputs() {
             fsm_->open_load_menu();
             const auto res = fsm_->pick_load_slot(target_slot);
             if (res.state == MenuState::BackupRecoveryConfirm) {
-                fsm_->confirm_backup_recovery(true);
+                curtain_alpha_ = 0.0f;
+                overlay_open_ = true;
+                cursor_index_ = 0;
             }
         } else {
             show_zombie_subtitle("Слот " + std::to_string(target_slot) + " пуст — нечего загружать", 2800);
         }
     } else if (dpa == 31 || dpa == 32) {
+        // REVIEW-01 P0-02 FIX: NEVER auto-confirm overwrite! Show OverwriteConfirm dialog cleanly!
         const int target_slot = (dpa == 31) ? 1 : 2;
-        curtain_alpha_ = 1.0f;
-        curtain_fading_out_ = false;
-        overlay_open_ = false;
         fsm_->open_new_game();
         const auto res = fsm_->pick_new_game_slot(target_slot);
-        if (res.state == MenuState::OverwriteConfirm) {
-            fsm_->confirm_overwrite(true);
+        if (res.state == MenuState::Loading) {
+            curtain_alpha_ = 1.0f;
+            curtain_fading_out_ = false;
+            overlay_open_ = false;
+        } else if (res.state == MenuState::OverwriteConfirm) {
+            curtain_alpha_ = 0.0f;
+            overlay_open_ = true;
+            cursor_index_ = 1; // Default cursor on "Отмена" for safety!
+        } else {
+            curtain_alpha_ = 0.0f;
+            overlay_open_ = true;
+            cursor_index_ = 0;
         }
     }
 
@@ -3298,6 +3386,7 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.clock_min = clock_min_;
     s.survival_day = survival_day_;
     s.gps_target_label = gps_target_label_;
+    s.safehouse_tier = safehouse_tier();
     s.inventory_open = inventory_open_ && !overlay_open_ && (s.state == MenuState::InWorld);
     s.inv_container_cursor = inv_container_cursor_;
     s.inv_item_cursor = inv_item_cursor_;
@@ -3305,7 +3394,7 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.inv_near_safehouse = inv_near_safehouse_;
     s.inv_status_msg = inv_status_msg_;
     if (s.inventory_open) {
-        const auto cids = inventory_engine_.accessible_containers_for_hero(cur_hero, inv_near_safehouse_);
+        const auto cids = inventory_engine_.accessible_containers_for_hero(cur_hero, inv_near_safehouse_, active_trunk_container_id_);
         for (uint32_t cid : cids) {
             if (const auto* c = inventory_engine_.find_container(cid)) {
                 s.inv_containers.push_back(*c);
@@ -3394,38 +3483,40 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             (draw->size >= offsetof(vise_draw_api_v1, destroy_canvas) + sizeof(void*)) &&
             draw->create_canvas && draw->update_canvas && draw->draw_canvas;
         if (has_canvas_api) {
-            struct DxSlide {
-                uint32_t id = 0;
-                uint32_t w = 0;
-                uint32_t h = 0;
-            };
-            static bool s_slides_inited = false;
-            static std::array<DxSlide, 3> s_dx_slides{};
-            static int s_dx_count = 0;
-            if (!s_slides_inited) {
-                s_slides_inited = true;
-                const wchar_t* names[3] = {L"load_slide_1.jpg", L"load_slide_2.jpg", L"load_slide_3.jpg"};
-                for (int i = 0; i < 3; ++i) {
-                    DecodedRgbaImage img{};
-                    if (boot_cinema_decode_art_rgba(names[i], 1280, 720, img) && !img.rgba.empty()) {
-                        const uint32_t cid = draw->create_canvas(draw->ctx, img.width, img.height);
-                        if (cid != 0 &&
-                            draw->update_canvas(draw->ctx, cid, img.rgba.data(), img.rgba.size(), img.width * 4u) == 0) {
-                            s_dx_slides[static_cast<size_t>(s_dx_count++)] = {cid, img.width, img.height};
+            // REVIEW-01 P1-04 / P1-05 FIX: NEVER decode JPEGs synchronously on DX12 Present thread!
+            start_hud_art_decode_async();
+            if (!hud_art_uploaded_ && hud_art_ready_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(hud_art_mu_);
+                hud_art_uploaded_ = true;
+                for (int i = 0; i < 4; ++i) {
+                    auto& sl = hud_art_slots_[i];
+                    if (!sl.rgba.empty() && sl.width > 0 && sl.height > 0) {
+                        const uint32_t cid = draw->create_canvas(draw->ctx, sl.width, sl.height);
+                        if (cid != 0 && draw->update_canvas(draw->ctx, cid, sl.rgba.data(), sl.rgba.size(), sl.width * 4u) == 0) {
+                            sl.canvas_id = cid;
                         }
+                        sl.rgba.clear();
+                        sl.rgba.shrink_to_fit();
                     }
                 }
             }
-            if (s_dx_count > 0) {
+            uint32_t ready_slides[3]{};
+            int slide_cnt = 0;
+            for (int i = 1; i <= 3; ++i) {
+                if (hud_art_slots_[i].canvas_id != 0) {
+                    ready_slides[slide_cnt++] = hud_art_slots_[i].canvas_id;
+                }
+            }
+            if (slide_cnt > 0) {
                 const float t_sec = static_cast<float>(GetTickCount64() % 600000ULL) * 0.001f;
-                const int idx = static_cast<int>(t_sec / 5.0f) % s_dx_count;
+                const int idx = static_cast<int>(t_sec / 5.0f) % slide_cnt;
                 const float frac = std::fmod(t_sec, 5.0f) / 5.0f;
                 const float zoom = 1.03f + 0.05f * frac;
                 const float dw = vw * zoom;
                 const float dh = vh * zoom;
                 const float ox = -(dw - vw) * (0.35f + 0.30f * frac);
                 const float oy = -(dh - vh) * 0.5f;
-                draw->draw_canvas(draw->ctx, s_dx_slides[static_cast<size_t>(idx)].id,
+                draw->draw_canvas(draw->ctx, ready_slides[idx],
                                   ox, oy, dw, dh, 1.0f, 1.0f, 1.0f, snap.curtain_alpha);
                 if (draw->draw_rect_gradient) {
                     draw->draw_rect_gradient(draw->ctx, 0.0f, vh * 0.58f, vw, vh * 0.42f,
@@ -3585,10 +3676,17 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                 draw->draw_rect_outline(draw->ctx, px, py, pw, ph, 0.92f, 0.24f, 0.28f, 0.78f, 6.0f * sc, 1.3f * sc);
             }
             char day_hdr[128]{};
-            std::snprintf(day_hdr, sizeof(day_hdr), "%s %d  •  %02d:%02d  •  %s",
-                          snap.is_night_time ? "НОЧЬ (ОПАСНО)" : "ДЕНЬ",
-                          snap.survival_day, snap.clock_hour, snap.clock_min,
-                          snap.active_district.empty() ? "Key Lento" : snap.active_district.c_str());
+            if (snap.safehouse_tier > 0) {
+                std::snprintf(day_hdr, sizeof(day_hdr), "%s %d • %02d:%02d • Дом:T%d • %s",
+                              snap.is_night_time ? "НОЧЬ" : "ДЕНЬ",
+                              snap.survival_day, snap.clock_hour, snap.clock_min, snap.safehouse_tier,
+                              snap.active_district.empty() ? "Key Lento" : snap.active_district.c_str());
+            } else {
+                std::snprintf(day_hdr, sizeof(day_hdr), "%s %d  •  %02d:%02d  •  %s",
+                              snap.is_night_time ? "НОЧЬ (ОПАСНО)" : "ДЕНЬ",
+                              snap.survival_day, snap.clock_hour, snap.clock_min,
+                              snap.active_district.empty() ? "Key Lento" : snap.active_district.c_str());
+            }
             draw_str(px + 12.0f * sc, py + 7.0f * sc, day_hdr, 12.5f * sc, VISE_TEXT_WEIGHT_BOLD,
                      snap.is_night_time ? 0.98f : 0.94f,
                      snap.is_night_time ? 0.36f : 0.86f,
@@ -3982,48 +4080,27 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             (draw->size >= offsetof(vise_draw_api_v1, destroy_canvas) + sizeof(void*)) &&
             draw->create_canvas && draw->update_canvas && draw->draw_canvas;
         if (has_canvas_api) {
-            struct AsyncPreviewCache {
-                std::atomic<bool> started{false};
-                std::atomic<bool> ready{false};
-                std::mutex mu;
-                DecodedRgbaImage imgs[3];
-                uint32_t cids[3] = {0, 0, 0};
-                bool uploaded = false;
-            };
-            static AsyncPreviewCache s_pc;
-            if (!s_pc.started.exchange(true, std::memory_order_acq_rel)) {
-                std::thread([]() {
-                    const wchar_t* pnames[3] = {L"mode_zombie.jpg", L"load_slide_1.jpg", L"load_slide_2.jpg"};
-                    DecodedRgbaImage tmp[3];
-                    for (int i = 0; i < 3; ++i) {
-                        boot_cinema_decode_art_rgba(pnames[i], 640, 360, tmp[i]);
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(s_pc.mu);
-                        for (int i = 0; i < 3; ++i) s_pc.imgs[i] = std::move(tmp[i]);
-                    }
-                    s_pc.ready.store(true, std::memory_order_release);
-                }).detach();
-            }
-            if (!s_pc.uploaded && s_pc.ready.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> lk(s_pc.mu);
-                s_pc.uploaded = true;
-                for (int i = 0; i < 3; ++i) {
-                    auto& img = s_pc.imgs[i];
-                    if (!img.rgba.empty() && img.width > 0 && img.height > 0) {
-                        const uint32_t cid = draw->create_canvas(draw->ctx, img.width, img.height);
-                        if (cid != 0 && draw->update_canvas(draw->ctx, cid, img.rgba.data(), img.rgba.size(), img.width * 4u) == 0) {
-                            s_pc.cids[i] = cid;
+            // REVIEW-01 P1-04 / P1-05 FIX: Reuse managed joinable hud_art_slots_ (zero detached threads!)
+            start_hud_art_decode_async();
+            if (!hud_art_uploaded_ && hud_art_ready_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(hud_art_mu_);
+                hud_art_uploaded_ = true;
+                for (int i = 0; i < 4; ++i) {
+                    auto& sl = hud_art_slots_[i];
+                    if (!sl.rgba.empty() && sl.width > 0 && sl.height > 0) {
+                        const uint32_t cid = draw->create_canvas(draw->ctx, sl.width, sl.height);
+                        if (cid != 0 && draw->update_canvas(draw->ctx, cid, sl.rgba.data(), sl.rgba.size(), sl.width * 4u) == 0) {
+                            sl.canvas_id = cid;
                         }
-                        img.rgba.clear();
-                        img.rgba.shrink_to_fit();
+                        sl.rgba.clear();
+                        sl.rgba.shrink_to_fit();
                     }
                 }
             }
             const int art_pick = (snap.pause_tab == 0 && (snap.cursor_index == 2 || snap.cursor_index == 4 || snap.cursor_index == 6))
                                      ? 2
                                      : (snap.pause_tab == 0 ? 1 : 0);
-            preview_canvas_id = s_pc.cids[art_pick] ? s_pc.cids[art_pick] : s_pc.cids[0];
+            preview_canvas_id = hud_art_slots_[art_pick].canvas_id ? hud_art_slots_[art_pick].canvas_id : hud_art_slots_[0].canvas_id;
         }
 
         auto find_slot = [&](int num) -> const SlotInspection* {

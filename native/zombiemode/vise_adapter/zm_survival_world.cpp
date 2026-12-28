@@ -190,6 +190,28 @@ bool seh_is_vehicle_fully_initialized_sw(uint64_t image_base, uint64_t lo, uint6
     }
 }
 
+// Safe SEH reader for GTA VI 1.0.2.1 PED::GET_PED_NEARBY_VEHICLES scrArray (used for [R] outside car & RE #Q Trunk!)
+__declspec(noinline)
+int seh_copy_nearby_vehicles_sw(uint64_t arr_ptr, uint64_t* out_pairs, int max_count) noexcept {
+    if (arr_ptr < 0x10000ULL || !out_pairs || max_count <= 0) return 0;
+    __try {
+        const auto* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(arr_ptr));
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(base + 0);
+        const uint32_t cap = *reinterpret_cast<const uint32_t*>(base + 4);
+        const uint32_t elem_sz = *reinterpret_cast<const uint32_t*>(base + 8);
+        if (count == 0 || count > 256u || cap < count || elem_sz < 16u || elem_sz > 64u) return 0;
+        const int n = std::min<int>(static_cast<int>(count), max_count);
+        for (int i = 0; i < n; ++i) {
+            const auto* elem = base + 16u + static_cast<size_t>(i) * elem_sz;
+            out_pairs[i * 2 + 0] = *reinterpret_cast<const uint64_t*>(elem + 0);
+            out_pairs[i * 2 + 1] = *reinterpret_cast<const uint64_t*>(elem + 8);
+        }
+        return n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 // Pure-POD SEH dumper for fwClipSetManager (0x0AB73AE8) & fwAnimDictionaryStore (0x0AB3CE78) (RE Report #G [PROVEN])
 struct ClipAnimDumpResult {
     uint32_t clipset_count = 0;
@@ -258,6 +280,15 @@ void ViseGameAdapter::reset_survival_world_systems() {
     clear_active_gps_poi();
     cleanup_day1_wrecks_and_barricades();
     cleanup_bag_props();
+    close_active_vehicle_trunk();
+    reset_safehouse_systems();
+    if (notif_soundbank_idx_ >= 0 && natives_capable_) {
+        vise_native_ctx_v1 cl{};
+        cl.arg_count = 1;
+        cl.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(notif_soundbank_idx_));
+        invoke_native_checked(vise_natives_1021::AUDIO_SOUNDBANK_CLEANUP, cl);
+        notif_soundbank_idx_ = -1;
+    }
     inventory_open_ = false;
     inv_container_cursor_ = 0;
     inv_item_cursor_ = 0;
@@ -564,6 +595,13 @@ void ViseGameAdapter::handle_loot_nearby_wreck() {
                                    ? HeroId::Lucia
                                    : HeroId::Jason;
 
+    // Priority 0: TASK-01 Jason's House Fortification workbench / upgrade / repair / generator [E]
+    if (!safehouse_interact_prompt().empty()) {
+        handle_safehouse_interact();
+        play_ui_notification_sound();
+        return;
+    }
+
     // Priority 1: Pick up a nearby dropped 3D physical bag (RE #N / R03)
     if (try_pickup_nearest_bag(player_ped, active_hero)) {
         return;
@@ -615,6 +653,8 @@ void ViseGameAdapter::handle_loot_nearby_wreck() {
     fuel_cans_ = std::min(9, fuel_cans_ + 1);
 
     const int lroll = wreck_loot_counter_++;
+    // TASK-01 economy bridge: scavenge wood & metal scrap for Jason's House fortification (Tier 0 -> 3)!
+    add_safehouse_scavenged_materials(2, 1, ((lroll % 3) == 0) ? 1 : 0, best->is_emergency ? 1 : 0);
     const ItemType food_drop = ((lroll % 3) == 0) ? ItemType::RationBread
                              : ((lroll % 3) == 1) ? ItemType::EnergyDrink
                                                   : ItemType::SodaCan;
@@ -711,10 +751,11 @@ void ViseGameAdapter::handle_loot_nearby_wreck() {
         }
     }
 
-    std::string loot_msg = std::string("Обыск [I]: +") + InventoryEngine::item_spec(food_drop).name_ru + ", +канистра";
+    std::string loot_msg = std::string("Обыск [I]: +") + InventoryEngine::item_spec(food_drop).name_ru + ", +канистра, +2 дер./+1 мет.";
     if (added_ammo) loot_msg += ", +24 патр.";
     if (added_armour) loot_msg += ", +броня (6 зон)";
-    if (spawned_bag) loot_msg += ", рядом выпала 3D-сумка [E]!";
+    if (spawned_bag) loot_msg += ", рядом 3D-сумка [E]!";
+    play_ui_notification_sound();
     show_zombie_subtitle(loot_msg, 3800);
     write_adapter_log("Day1 Wreck looted into InventoryEngine: food=" + std::to_string(static_cast<int>(food_drop)) +
                       (added_ammo ? " +24 ammo" : "") + (added_armour ? " +armour6z" : "") +
@@ -725,6 +766,42 @@ void ViseGameAdapter::handle_refuel_or_repair_vehicle() {
     if (!fsm_ || fsm_->state() != MenuState::InWorld || !natives_capable_) return;
     const EntityGuid player_ped = native_player_ped();
     if (!native_does_entity_exist(player_ped) || native_is_entity_dead(player_ped)) return;
+    EntityGuid veh = native_vehicle_ped_is_using(player_ped);
+    if (!veh.valid()) {
+        // REVIEW-01 P2-01 FIX: Actually parse PED_GET_PED_NEARBY_VEHICLES and select closest car <= 4.5m!
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        if (native_get_entity_coords(player_ped, px, py, pz)) {
+            const Vec3f ppos{px, py, pz};
+            uint64_t out_ptr = 0;
+            vise_native_ctx_v1 gnv{};
+            gnv.arg_count = 3;
+            gnv.args[0] = player_ped.lo; gnv.args[1] = player_ped.hi;
+            gnv.args[2] = reinterpret_cast<uint64_t>(&out_ptr);
+            if (invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) && out_ptr >= 0x10000ULL) {
+                uint64_t pairs[32]{};
+                const int cnt = seh_copy_nearby_vehicles_sw(out_ptr, pairs, 16);
+                float best_d = 4.5f;
+                for (int i = 0; i < cnt; ++i) {
+                    const EntityGuid cand{pairs[i * 2 + 0], pairs[i * 2 + 1]};
+                    if (!cand.valid() || !native_does_entity_exist(cand)) continue;
+                    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+                    if (!native_get_entity_coords(cand, vx, vy, vz)) continue;
+                    const float d = ZombieOutbreakEngine::distance_3d(ppos, {vx, vy, vz});
+                    if (d < best_d) {
+                        best_d = d;
+                        veh = cand;
+                    }
+                }
+            }
+        }
+    }
+    if (!veh.valid() || !native_does_entity_exist(veh)) {
+        show_zombie_subtitle("Подойдите вплотную к машине или сядьте в неё для заправки/ремонта [R]", 2800);
+        return;
+    }
+
+    // Check fuel can / repair supply ONLY AFTER valid vehicle is found (REVIEW-01 P2-01 FIX!)
+    bool used_from_inv = false;
     if (fuel_cans_ <= 0) {
         const HeroId cur_h = (native_get_player_character_hash() == vise_natives_1021::PERSCHAR_PLAYER_LUCIA)
                                  ? HeroId::Lucia
@@ -735,34 +812,11 @@ void ViseGameAdapter::handle_refuel_or_repair_vehicle() {
             show_zombie_subtitle("Нет канистр/ремкомплектов! Обыскивайте брошенные машины [E] или откройте [I]", 2800);
             return;
         }
-        fuel_cans_ = 1; // consumed from InventoryEngine
+        used_from_inv = true;
+    } else {
+        --fuel_cans_;
     }
-
-    EntityGuid veh = native_vehicle_ped_is_using(player_ped);
-    if (!veh.valid()) {
-        // Also allow refueling/repairing the closest car standing right next to player (<= 4.5m)
-        float px = 0.0f, py = 0.0f, pz = 0.0f;
-        if (!native_get_entity_coords(player_ped, px, py, pz)) return;
-        const Vec3f ppos{px, py, pz};
-        uint64_t out_ptr = 0;
-        vise_native_ctx_v1 gnv{};
-        gnv.arg_count = 3;
-        gnv.args[0] = player_ped.lo; gnv.args[1] = player_ped.hi;
-        gnv.args[2] = reinterpret_cast<uint64_t>(&out_ptr);
-        if (invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) && out_ptr >= 0x10000ULL) {
-            float best_d = 4.5f;
-            const auto* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(out_ptr));
-            uint32_t cnt = 0, cap = 0, esz = 0;
-            // Read safely via seh_find_vehicle_by_key style check? Keep simple: only use current vehicle if invalid!
-            (void)base; (void)cnt; (void)cap; (void)esz; (void)best_d; (void)ppos;
-        }
-    }
-    if (!veh.valid() || !native_does_entity_exist(veh)) {
-        show_zombie_subtitle("Сядьте в автомобиль, чтобы заправить бак и починить двигатель [R]", 2800);
-        return;
-    }
-
-    --fuel_cans_;
+    (void)used_from_inv;
     // RE Report #J + #S [PROVEN]: Guard petrol natives with lock-free C12 pre-check so bikes/boats NEVER fault!
     float new_frac = 0.75f;
     if (is_veh_c12_ready_safe(veh)) {
@@ -830,6 +884,12 @@ void ViseGameAdapter::handle_sleep_in_safehouse() {
     if (!native_does_entity_exist(player_ped) || native_is_entity_dead(player_ped)) return;
 
     // RE Report #L [PROVEN]: CLOCK::ADD_TO_CLOCK_TIME(8, 0, 0) advances +8h WITHOUT firing SKIP_TIME story event!
+    // REVIEW-01 P1-11 FIX: Correctly advance survival_day_ on midnight crossing (e.g. 18:00 -> 02:00)!
+    const int next_hour_total = clock_hour_ + 8;
+    survival_day_ += (next_hour_total / 24);
+    clock_hour_ = next_hour_total % 24;
+    prev_clock_hour_ = clock_hour_;
+
     vise_native_ctx_v1 add_clk{};
     add_clk.arg_count = 3;
     add_clk.args[0] = 8;
@@ -853,7 +913,10 @@ void ViseGameAdapter::handle_sleep_in_safehouse() {
     rs.args[2] = f32_to_cell_sw(1.0f);
     invoke_native_checked(vise_natives_1021::PED_RESTORE_STAMINA, rs);
 
-    // Trigger safe isolated ZombieMode save directly without flipping FSM into PauseMenu!
+    // REVIEW-01 P0-04 + P2-06 + P2-07 FIX: NEVER pass replace_world_clear_old_backup=true on same-world sleep save,
+    // check SaveError, and log result!
+    bool save_ok = false;
+    std::string save_err;
     if (saves_ && fsm_) {
         const std::string pid = fsm_->active_profile_id();
         const int target_slot = fsm_->active_slot().value_or(1);
@@ -862,14 +925,19 @@ void ViseGameAdapter::handle_sleep_in_safehouse() {
                                     : fsm_->active_world_id();
         const auto live = capture_live_world_state(wid);
         if (live.has_value() && SaveEngine::is_valid_profile_id(pid)) {
-            std::string err_det;
-            (void)saves_->save_slot(pid, target_slot, *live, &err_det, true);
+            const SaveError se = saves_->save_slot(pid, target_slot, *live, &save_err, false);
+            save_ok = (se == SaveError::Ok);
             fsm_->sync_runtime_state();
+            write_adapter_log("Safehouse Sleep Save slot=" + std::to_string(target_slot) +
+                              " wid=" + wid + " ok=" + (save_ok ? "YES" : ("NO:" + save_err)));
         }
     }
 
-    show_zombie_subtitle("Вы проспали 8 часов в убежище — силы восстановлены, мир сохранён!", 3600);
-    write_adapter_log("Safehouse Sleep +8h OK (CLOCK::ADD_TO_CLOCK_TIME without SKIP_TIME)");
+    if (save_ok) {
+        show_zombie_subtitle("Вы проспали 8 часов (День " + std::to_string(survival_day_) + ") — силы восстановлены, мир сохранён!", 3600);
+    } else {
+        show_zombie_subtitle("Вы проспали 8 часов, но автосохранение не удалось — сохраните через [F6]!", 4200);
+    }
 }
 
 void ViseGameAdapter::handle_cycle_gps_poi() {
@@ -1684,6 +1752,15 @@ void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, 
 
     // 5. v0.2.0 Container Inventory, 3D Physical Bags & Interruptible Food tick (RE #N, R03, R04)
     tick_inventory_and_bags(player_ped, active_hero, dt_seconds);
+
+    // 6. TASK-01 Jason's House 3-Tier Fortification tick (30 props, generator, night dynamic lights!)
+    tick_safehouse_systems(player_ped, dt_seconds);
+    if (interact_prompt_text_.empty()) {
+        const std::string shp = safehouse_interact_prompt();
+        if (!shp.empty()) {
+            interact_prompt_text_ = shp;
+        }
+    }
 }
 
 namespace {
@@ -1747,6 +1824,59 @@ bool ViseGameAdapter::try_pickup_nearest_bag(const EntityGuid& player_ped, HeroI
     return false;
 }
 
+void ViseGameAdapter::close_active_vehicle_trunk() {
+    if (natives_capable_ && active_trunk_veh_.valid() && native_does_entity_exist(active_trunk_veh_)) {
+        // RE Report #Q [PROVEN]: VEHICLE::SET_VEHICLE_DOOR_SHUT(veh, 5=Boot, instant=false) (4 cells)
+        vise_native_ctx_v1 sh{};
+        sh.arg_count = 4;
+        sh.args[0] = active_trunk_veh_.lo;
+        sh.args[1] = active_trunk_veh_.hi;
+        sh.args[2] = 5; // Boot/Cargo door index 5 [PROVEN]
+        sh.args[3] = 0; // smooth close
+        invoke_native_checked(vise_natives_1021::VEH_SET_DOOR_SHUT, sh);
+    }
+    active_trunk_veh_ = {};
+    active_trunk_container_id_ = 0;
+}
+
+void ViseGameAdapter::play_ui_notification_sound() {
+    if (!natives_capable_) return;
+    // RE Report #P [PROVEN: VISE live]: _AUDIO_SOUNDBANK_* with Phone_SoundSet_Default (0x028C8633) -> notification (0x175D347A)!
+    if (notif_soundbank_idx_ < 0) {
+        vise_native_ctx_v1 cb{};
+        cb.arg_count = 2;
+        cb.args[0] = vise_natives_1021::SOUNDBANK_PHONE_DEFAULT;
+        cb.args[1] = 0;
+        if (invoke_native_checked(vise_natives_1021::AUDIO_SOUNDBANK_CREATE, cb) && cb.return_count >= 1) {
+            notif_soundbank_idx_ = static_cast<int32_t>(cb.returns[0] & 0xFFFFFFFFULL);
+        }
+    }
+    if (notif_soundbank_idx_ < 0) return;
+
+    // 11-qword alignas(16) options buffer; pass &opts[1] per VISE game_ui.cpp [PROVEN: VISE]
+    alignas(16) std::array<uint64_t, 11> opts{};
+    const uint64_t opts_ptr = reinterpret_cast<uint64_t>(&opts[1]);
+    vise_native_ctx_v1 sc{};
+    sc.arg_count = 3;
+    sc.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(notif_soundbank_idx_));
+    sc.args[1] = vise_natives_1021::SOUND_HASH_NOTIFICATION;
+    sc.args[2] = opts_ptr;
+    if (!invoke_native_checked(vise_natives_1021::AUDIO_SOUNDBANK_SOUND_CREATE, sc) || sc.return_count < 1) return;
+    const int32_t snd_h = static_cast<int32_t>(sc.returns[0] & 0xFFFFFFFFULL);
+    if (snd_h < 0) return;
+
+    vise_native_ctx_v1 pr{};
+    pr.arg_count = 1;
+    pr.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(snd_h));
+    invoke_native_checked(vise_natives_1021::AUDIO_SOUNDBANK_SOUND_PREPARE, pr);
+
+    vise_native_ctx_v1 pl{};
+    pl.arg_count = 2;
+    pl.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(snd_h));
+    pl.args[1] = opts_ptr;
+    invoke_native_checked(vise_natives_1021::AUDIO_SOUNDBANK_SOUND_PLAY, pl);
+}
+
 void ViseGameAdapter::handle_inventory_input(UiInput ev) {
     if (!fsm_ || fsm_->state() != MenuState::InWorld || !natives_capable_) return;
     const EntityGuid player_ped = native_player_ped();
@@ -1760,6 +1890,68 @@ void ViseGameAdapter::handle_inventory_input(UiInput ev) {
         if (inventory_open_) {
             test_panel_open_ = false;
             inv_status_msg_.clear();
+            close_active_vehicle_trunk();
+
+            // RE Report #Q [PROVEN]: If standing next to a vehicle with Boot (door 5), pop trunk open & expose it in [I]!
+            if (!native_is_ped_in_any_vehicle(player_ped)) {
+                float px = 0.0f, py = 0.0f, pz = 0.0f;
+                if (native_get_entity_coords(player_ped, px, py, pz)) {
+                    const Vec3f ppos{px, py, pz};
+                    uint64_t out_ptr = 0;
+                    vise_native_ctx_v1 gnv{};
+                    gnv.arg_count = 3;
+                    gnv.args[0] = player_ped.lo; gnv.args[1] = player_ped.hi;
+                    gnv.args[2] = reinterpret_cast<uint64_t>(&out_ptr);
+                    if (invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) && out_ptr >= 0x10000ULL) {
+                        uint64_t pairs[32]{};
+                        const int cnt = seh_copy_nearby_vehicles_sw(out_ptr, pairs, 16);
+                        EntityGuid best_veh{};
+                        float best_d = 4.5f;
+                        for (int i = 0; i < cnt; ++i) {
+                            const EntityGuid cand{pairs[i * 2 + 0], pairs[i * 2 + 1]};
+                            if (!cand.valid() || !native_does_entity_exist(cand)) continue;
+                            vise_native_ctx_v1 hd{};
+                            hd.arg_count = 3;
+                            hd.args[0] = cand.lo; hd.args[1] = cand.hi; hd.args[2] = 5; // door 5 = Boot!
+                            if (!invoke_native_checked(vise_natives_1021::VEH_DOES_VEHICLE_HAVE_DOOR, hd) ||
+                                hd.return_count < 1 || (hd.returns[0] & 0xFFULL) == 0) {
+                                continue;
+                            }
+                            float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+                            if (!native_get_entity_coords(cand, vx, vy, vz)) continue;
+                            const float d = ZombieOutbreakEngine::distance_3d(ppos, {vx, vy, vz});
+                            if (d < best_d) {
+                                best_d = d;
+                                best_veh = cand;
+                            }
+                        }
+                        if (best_veh.valid()) {
+                            int vclass = 1;
+                            vise_native_ctx_v1 vc{};
+                            vc.arg_count = 2;
+                            vc.args[0] = best_veh.lo; vc.args[1] = best_veh.hi;
+                            if (invoke_native_checked(vise_natives_1021::VEH_GET_VEHICLE_CLASS, vc) && vc.return_count >= 1) {
+                                vclass = static_cast<int>(vc.returns[0] & 0xFFULL);
+                            }
+                            const int slots = std::max(3, InventoryEngine::trunk_slots_for_vehicle_class(vclass));
+                            const uint64_t vkey = best_veh.lo ^ (best_veh.hi * 0x9E3779B97F4A7C15ULL);
+                            active_trunk_container_id_ = inventory_engine_.get_or_create_vehicle_trunk(vkey, slots, "Багажник авто");
+                            active_trunk_veh_ = best_veh;
+
+                            vise_native_ctx_v1 op{};
+                            op.arg_count = 5;
+                            op.args[0] = best_veh.lo; op.args[1] = best_veh.hi;
+                            op.args[2] = 5; // Boot
+                            op.args[3] = 0; // loose=false
+                            op.args[4] = 0; // instant=false
+                            invoke_native_checked(vise_natives_1021::VEH_SET_DOOR_OPEN, op);
+                            inv_status_msg_ = "Багажник открыт (" + std::to_string(slots) + " слотов) — переключайтесь [← / →]";
+                        }
+                    }
+                }
+            }
+        } else {
+            close_active_vehicle_trunk();
         }
         return;
     }
@@ -1767,10 +1959,11 @@ void ViseGameAdapter::handle_inventory_input(UiInput ev) {
 
     if (ev == UiInput::Back) {
         inventory_open_ = false;
+        close_active_vehicle_trunk();
         return;
     }
 
-    const auto cids = inventory_engine_.accessible_containers_for_hero(active_hero, inv_near_safehouse_);
+    const auto cids = inventory_engine_.accessible_containers_for_hero(active_hero, inv_near_safehouse_, active_trunk_container_id_);
     if (cids.empty()) return;
     inv_container_cursor_ = std::clamp(inv_container_cursor_, 0, static_cast<int>(cids.size()) - 1);
     const uint32_t cur_cid = cids[static_cast<size_t>(inv_container_cursor_)];

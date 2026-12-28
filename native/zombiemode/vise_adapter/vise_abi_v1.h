@@ -634,6 +634,23 @@ inline constexpr uint64_t GRAPHICS_DRAW_LIGHT_WITH_RANGE     = 0xF206D80B2D261FB
 inline constexpr uint64_t PATH_ADD_NAVMESH_BLOCKING_OBJECT   = 0x91AFD0A5032A371FULL; // (Vec3 a(2), Vec3 b(2), f32 f, pad(1), u32 flags) -> i32 handle (7 cells)
 inline constexpr uint64_t PATH_REMOVE_NAVMESH_BLOCKING_OBJ   = 0x6A6A83F1B9C66587ULL; // (u32* handlePtr) -> void (1 cell ptr!)
 
+// Verified GTA VI 1.0.2.1 RE #Q (Ped Cleanup, Vehicle Trunks & Classes — 100% verified vs natives.1.0.2.1.json) [PROVEN]
+inline constexpr uint64_t PED_DELETE_PED                     = 0x066C9A3A33F10EBFULL; // (alignas(16) EntityGuid* ptr) -> void (1 cell!)
+inline constexpr uint64_t VEH_DOES_VEHICLE_HAVE_DOOR         = 0x668E1BDBC2DA5019ULL; // (Veh(2), i32 doorIdx 5=Boot) -> b (3 cells)
+inline constexpr uint64_t VEH_SET_DOOR_SHUT                  = 0xE02F15F695C3DB46ULL; // (Veh(2), i32 doorIdx, b instant) -> void (4 cells)
+inline constexpr uint64_t VEH_GET_VEHICLE_CLASS              = 0xB9A1D69F41F0839EULL; // (Veh(2)) -> i32 0..29 (2 cells)
+inline constexpr uint64_t ENTITY_GET_OFFSET_IN_WORLD_COORDS  = 0x4F1ED7B7E7660CD7ULL; // (Ent(2), Vec3 offset(2)) -> Vec3(2) (4 cells)
+
+// Verified GTA VI 1.0.2.1 RE #P (Live-Verified Audio SoundBank Notifications) [PROVEN: VISE live]
+inline constexpr uint64_t AUDIO_SOUNDBANK_CREATE             = 0x75974C32670BA685ULL; // (u32 bankHash, b flag) -> i32 bankIdx
+inline constexpr uint64_t AUDIO_SOUNDBANK_SOUND_CREATE       = 0xEA8BDD2E7DA931BAULL; // (i32 bank, u32 sndHash, u64 optsPtr) -> i32 h
+inline constexpr uint64_t AUDIO_SOUNDBANK_SOUND_PREPARE      = 0x7D02B81E75B54F63ULL; // (i32 h) -> void
+inline constexpr uint64_t AUDIO_SOUNDBANK_SOUND_PLAY         = 0x8EC3AB43B3C128B2ULL; // (i32 h, u64 optsPtr) -> void
+inline constexpr uint64_t AUDIO_SOUNDBANK_SOUND_CLEANUP      = 0x06400395719392FDULL; // (i32 h) -> void
+inline constexpr uint64_t AUDIO_SOUNDBANK_CLEANUP            = 0x8CEF1452C8BFAFA2ULL; // (i32 bank) -> void
+inline constexpr uint32_t SOUNDBANK_PHONE_DEFAULT            = 0x028C8633u;           // joaat("Phone_SoundSet_Default")
+inline constexpr uint32_t SOUND_HASH_NOTIFICATION            = 0x175D347Au;           // joaat("notification")
+
 // Verified GTA VI 1.0.2.1 RE #S (Lock-Free ECS Pre-Check RVAs) [PROVEN]
 inline constexpr uint64_t RVA_RESOLVE_VEH_FROM_GUID          = 0x00D35050ULL;
 inline constexpr uint64_t RVA_PED_ECS_C14_GETTER             = 0x04FA1020ULL;

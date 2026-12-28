@@ -58,6 +58,7 @@ enum class ContainerLocation : uint8_t {
     EquippedLucia  = 3,
     DroppedInWorld = 4,
     SafehouseStash = 5,
+    VehicleTrunk   = 6, // RE Report #Q [PROVEN]: Physical vehicle trunk (doorIdx = 5)
 };
 
 struct InventoryContainer {
@@ -66,6 +67,7 @@ struct InventoryContainer {
     BagTier bag_tier = BagTier::None;
     ContainerLocation location = ContainerLocation::PocketsJason;
     int capacity_slots = 6;
+    uint64_t vehicle_key = 0; // Non-zero for VehicleTrunk containers
     double world_x = 0.0;
     double world_y = 0.0;
     double world_z = 0.0;
@@ -121,7 +123,9 @@ public:
     uint32_t pockets_id(HeroId hero) const;
     uint32_t stash_id() const { return stash_id_; }
     uint32_t equipped_bag_id(HeroId hero) const; // 0 if no bag equipped
-    std::vector<uint32_t> accessible_containers_for_hero(HeroId hero, bool near_safehouse) const;
+    uint32_t get_or_create_vehicle_trunk(uint64_t vehicle_key, int capacity_slots, const std::string& label_ru);
+    static int trunk_slots_for_vehicle_class(int veh_class); // RE #Q §4.3 eVehicleClass 0..29
+    std::vector<uint32_t> accessible_containers_for_hero(HeroId hero, bool near_safehouse, uint32_t nearby_trunk_id = 0) const;
 
     // Add/Remove items
     bool add_item_to_container(uint32_t container_id, ItemType type, int count = 1);

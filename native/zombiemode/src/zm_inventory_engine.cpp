@@ -170,11 +170,75 @@ uint32_t InventoryEngine::equipped_bag_id(HeroId hero) const {
     return 0;
 }
 
-std::vector<uint32_t> InventoryEngine::accessible_containers_for_hero(HeroId hero, bool near_safehouse) const {
+int InventoryEngine::trunk_slots_for_vehicle_class(int veh_class) {
+    // RE Report #Q §4.3 eVehicleClass 0..29 capacity table
+    switch (veh_class) {
+        case 0: return 4;  // Compact
+        case 1: return 6;  // Sedan
+        case 2: return 8;  // SUV
+        case 3: return 4;  // Coupe
+        case 4: return 4;  // Muscle
+        case 5: return 4;  // Sports Classics
+        case 6: return 3;  // Sports
+        case 7: return 2;  // Super
+        case 8: return 0;  // Motorcycle
+        case 9: return 6;  // Off-road
+        case 10: return 14; // Industrial
+        case 11: return 10; // Utility
+        case 12: return 12; // Van
+        case 13: return 0;  // Cycle
+        case 14: return 4;  // Boat
+        case 15: return 3;  // Helicopter
+        case 16: return 6;  // Plane
+        case 17: return 10; // Service
+        case 18: return 6;  // Emergency
+        case 19: return 8;  // Military
+        case 20: return 14; // Commercial
+        case 21: return 0;  // Rail
+        case 22: return 2;  // Buggy
+        case 23: return 2;  // Cart
+        case 29: return 8;  // Pickup
+        default: return 5;  // Fallback when _DOES_VEHICLE_HAVE_DOOR(veh, 5) == true
+    }
+}
+
+uint32_t InventoryEngine::get_or_create_vehicle_trunk(uint64_t vehicle_key, int capacity_slots, const std::string& label_ru) {
+    if (vehicle_key == 0 || capacity_slots <= 0) return 0;
+    for (const auto& c : containers_) {
+        if (c.location == ContainerLocation::VehicleTrunk && c.vehicle_key == vehicle_key) {
+            return c.id;
+        }
+    }
+    // Cap stored vehicle trunks at 8 to keep saves compact
+    int trunk_count = 0;
+    for (const auto& c : containers_) {
+        if (c.location == ContainerLocation::VehicleTrunk) ++trunk_count;
+    }
+    if (trunk_count >= 8) {
+        for (auto it = containers_.begin(); it != containers_.end(); ++it) {
+            if (it->location == ContainerLocation::VehicleTrunk && it->items.empty()) {
+                containers_.erase(it);
+                break;
+            }
+        }
+    }
+    InventoryContainer tr{};
+    tr.id = next_container_id_++;
+    tr.name_ru = label_ru.empty() ? std::string("Багажник авто") : label_ru;
+    tr.bag_tier = BagTier::None;
+    tr.location = ContainerLocation::VehicleTrunk;
+    tr.capacity_slots = std::clamp(capacity_slots, 2, 20);
+    tr.vehicle_key = vehicle_key;
+    containers_.push_back(tr);
+    return tr.id;
+}
+
+std::vector<uint32_t> InventoryEngine::accessible_containers_for_hero(HeroId hero, bool near_safehouse, uint32_t nearby_trunk_id) const {
     std::vector<uint32_t> out;
     out.push_back(pockets_id(hero));
     const uint32_t bag = equipped_bag_id(hero);
     if (bag != 0) out.push_back(bag);
+    if (nearby_trunk_id != 0 && find_container(nearby_trunk_id) != nullptr) out.push_back(nearby_trunk_id);
     if (near_safehouse && stash_id_ != 0) out.push_back(stash_id_);
     return out;
 }

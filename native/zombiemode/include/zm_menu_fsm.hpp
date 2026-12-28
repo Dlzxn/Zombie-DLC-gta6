@@ -78,6 +78,7 @@ public:
     ActionOutcome cancel_loading();
     ActionOutcome open_pause();
     ActionOutcome pause_save();
+    ActionOutcome pause_save_to_slot(int target_slot);
     ActionOutcome pause_save_and_exit();
     ActionOutcome on_player_death();
     ActionOutcome death_reload_active_world(bool allow_backup_recovery = false);

@@ -46,7 +46,10 @@ struct WorldSaveData {
     std::string district = "Key Lento";
     bool saved_from_vehicle = false;
     int32_t medkits = 2; // Starter survival medkits (1 medkit fully zeroes bite meter)
+    int32_t fuel_cans = 1; // REVIEW-01 P1-10: Persist fuel cans across reloads
+    int32_t survival_day = 1; // REVIEW-01 P1-10: Persist survival day counter
     std::string inventory_blob; // v0.2.0 backward-compatible serialized containers, bags & items
+    std::string safehouse_kv; // TASK-01 backward-compatible Jason's House fortification state
 };
 
 enum class SaveError {

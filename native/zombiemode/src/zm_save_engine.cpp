@@ -203,8 +203,13 @@ std::string SaveEngine::serialize_record(const WorldSaveData& data) {
         body << "lucia_weapons=" << format_weapons(data.lucia.weapons) << "\n";
     }
     body << "medkits=" << data.medkits << "\n";
+    body << "fuel_cans=" << data.fuel_cans << "\n";
+    body << "survival_day=" << data.survival_day << "\n";
     if (!data.inventory_blob.empty()) {
         body << "inventory_blob=" << sanitize_single_line(data.inventory_blob) << "\n";
+    }
+    if (!data.safehouse_kv.empty()) {
+        body << "safehouse_kv=" << sanitize_single_line(data.safehouse_kv) << "\n";
     }
 
     const std::string payload = body.str();
@@ -332,8 +337,14 @@ SaveError SaveEngine::deserialize_record(const std::string& raw, WorldSaveData& 
                 parse_weapons(v, parsed.lucia.weapons);
             } else if (k == "medkits") {
                 parsed.medkits = std::max(0, std::stoi(v));
+            } else if (k == "fuel_cans") {
+                parsed.fuel_cans = std::clamp(std::stoi(v), 0, 99);
+            } else if (k == "survival_day") {
+                parsed.survival_day = std::clamp(std::stoi(v), 1, 9999);
             } else if (k == "inventory_blob") {
                 parsed.inventory_blob = v;
+            } else if (k == "safehouse_kv") {
+                parsed.safehouse_kv = v;
             }
         }
     } catch (...) {
@@ -346,6 +357,10 @@ SaveError SaveEngine::deserialize_record(const std::string& raw, WorldSaveData& 
         return SaveError::VerificationFailed;
     }
 
+    if (parsed.format_version == 0u) {
+        if (detail_out) *detail_out = "Invalid format_version=0";
+        return SaveError::VerificationFailed;
+    }
     if (parsed.format_version > kSaveFormatVersion) {
         if (detail_out) {
             *detail_out = "Save format version " + std::to_string(parsed.format_version) +

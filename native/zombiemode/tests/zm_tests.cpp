@@ -8,11 +8,19 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string>
 
-#define CHECK(expr) assert(expr)
+// REVIEW-01 P2-08 FIX: Always active even under /O2 Release/NDEBUG!
+#define CHECK(expr)                                                                                 \
+    do {                                                                                            \
+        if (!(expr)) {                                                                              \
+            std::cerr << "CHECK FAILED at " << __FILE__ << ":" << __LINE__ << ": " #expr "\n";      \
+            std::abort();                                                                           \
+        }                                                                                           \
+    } while (0)
 
 namespace fs = std::filesystem;
 
@@ -493,7 +501,25 @@ void test_16_zombie_infection_chain_and_medkit(const fs::path& dir) {
     CHECK(lr.data->jason.weapons[1].weapon_hash == 0x298D4E30u && lr.data->jason.weapons[1].ammo == 180);
     CHECK(lr.data->lucia.equipped_weapon == 0x5875B5DCu && lr.data->lucia.weapons.size() == 1u);
 
-    std::cout << "[PASS] Test 16: ZombieOutbreakEngine 4 tiers, 80/20, feasting, green bar, medkits, weapons & save\n";
+    // 7) REVIEW-01 P0-05 regression test: 50 brand-new untracked NPCs bitten inside one tick() -> zero iterator UB!
+    zm::ZombieOutbreakEngine stress;
+    stress.reset(999);
+    std::vector<zm::ZombieCommand> scmds;
+    std::vector<zm::PedSample> ssamples;
+    ssamples.push_back({1u, {0.0f, 0.0f, 0.0f}, true, true, zm::HeroId::Jason, false, false, 100, 100});
+    for (uint64_t i = 0; i < 16; ++i) {
+        const uint64_t zid = 1000u + i;
+        stress.promote_to_zombie_now(zid, {10.0f + static_cast<float>(i) * 0.2f, 0.0f, 0.0f}, zm::ZombieTier::Runner, scmds);
+        ssamples.push_back({zid, {10.0f + static_cast<float>(i) * 0.2f, 0.0f, 0.0f}, true, false, zm::HeroId::Jason, false, false, 100, 100});
+    }
+    for (uint64_t j = 0; j < 50; ++j) {
+        const uint64_t nid = 5000u + j;
+        ssamples.push_back({nid, {10.5f + static_cast<float>(j % 16) * 0.2f, 0.1f, 0.0f}, true, false, zm::HeroId::Jason, false, false, 80, 100});
+    }
+    stress.tick(0.25, zm::HeroId::Jason, {0.0f, 0.0f, 0.0f}, 0.2f, ssamples, scmds);
+    CHECK(stress.records().size() >= 16u);
+
+    std::cout << "[PASS] Test 16: ZombieOutbreakEngine 4 tiers, 80/20, feasting, P0-05 rehash safety, green bar, medkits, weapons & save\n";
 }
 
 // Test 17: Container Inventory, Physical Bags (Drop/Pickup/Transfer/Partner), R04 Interruptible Food & Save Roundtrip
@@ -547,23 +573,38 @@ void test_17_inventory_bags_and_interruptible_food(const fs::path& dir) {
     CHECK(inv.pickup_world_bag(zm::HeroId::Jason, duffle, 102.0, 200.0, 7.0, &msg));
     CHECK(inv.equipped_bag_id(zm::HeroId::Jason) == duffle);
 
-    // 6) Full SaveEngine roundtrip of inventory_blob
+    // 5b) RE-Q Vehicle Trunk container test (eVehicleClass -> slots, transfer to trunk!)
+    CHECK(zm::InventoryEngine::trunk_slots_for_vehicle_class(8) == 0);  // Motorcycle = 0
+    CHECK(zm::InventoryEngine::trunk_slots_for_vehicle_class(2) == 8);  // SUV = 8
+    const uint32_t trunk_id = inv.get_or_create_vehicle_trunk(0xABCDEF1234ULL, 8, "Багажник SUV");
+    CHECK(trunk_id != 0);
+    const auto acc_with_trunk = inv.accessible_containers_for_hero(zm::HeroId::Jason, false, trunk_id);
+    CHECK(acc_with_trunk.size() == 3u); // Pockets + Duffle + VehicleTrunk
+    CHECK(inv.transfer_one_item(duffle, 0, trunk_id, &msg));
+    CHECK(inv.find_container(trunk_id)->used_slots() == 1);
+
+    // 6) Full SaveEngine roundtrip of inventory_blob, fuel_cans, survival_day & safehouse_kv
     zm::SaveEngine saves(dir);
     zm::WorldSaveData wd{};
     wd.world_id = "zm-inv-test";
+    wd.fuel_cans = 4;
+    wd.survival_day = 7;
+    wd.safehouse_kv = "v=1;tier=2;wood=5;metal=4;fuel=1;med=1;gfuel=50.00";
     wd.inventory_blob = inv.serialize_blob();
     CHECK(!wd.inventory_blob.empty());
     CHECK(saves.save_slot("prof_inv", 1, wd) == zm::SaveError::Ok);
 
     auto lr = saves.load_slot("prof_inv", 1);
     CHECK(lr.status == zm::SaveError::Ok && lr.data.has_value());
+    CHECK(lr.data->fuel_cans == 4 && lr.data->survival_day == 7);
+    CHECK(lr.data->safehouse_kv == wd.safehouse_kv);
     zm::InventoryEngine restored;
     CHECK(restored.deserialize_blob(lr.data->inventory_blob));
     CHECK(restored.equipped_bag_id(zm::HeroId::Jason) == duffle);
     CHECK(restored.find_nearest_dropped_bag(100.5, 200.0, 7.0, 3.0) == dropped_id);
-    CHECK(restored.count_item_for_hero(zm::HeroId::Jason, zm::ItemType::RationBread) >= 3);
+    CHECK(restored.count_item_for_hero(zm::HeroId::Jason, zm::ItemType::RationBread) >= 2);
 
-    std::cout << "[PASS] Test 17: InventoryEngine containers, physical 3D bags, R04 interruptible food & save roundtrip\n";
+    std::cout << "[PASS] Test 17: InventoryEngine containers, 3D bags, RE-Q vehicle trunk, R04 interruptible food & save roundtrip\n";
 }
 
 } // namespace

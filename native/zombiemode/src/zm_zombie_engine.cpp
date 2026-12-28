@@ -572,6 +572,14 @@ void ZombieOutbreakEngine::tick(
     }
 
     std::vector<uint64_t> to_erase;
+    // REVIEW-01 P0-05 FIX: Never insert into records_ while iterating records_ (rehash invalidates range-for iterator!)
+    struct DeferredNpcBite {
+        uint64_t zombie_id = 0;
+        uint64_t npc_id = 0;
+        Vec3f pos{};
+        bool low_hp = false;
+    };
+    std::vector<DeferredNpcBite> deferred_npc_bites;
 
     for (auto& kv : records_) {
         auto& rec = kv.second;
@@ -760,7 +768,7 @@ void ZombieOutbreakEngine::tick(
                         const bool low_hp = (best_living->max_health > 0 &&
                                              best_living->health > 0 &&
                                              best_living->health * 100 <= best_living->max_health * 35);
-                        register_zombie_bite_on_npc(rec.entity_id, best_living->entity_id, best_living->pos, low_hp, out_cmds);
+                        deferred_npc_bites.push_back({rec.entity_id, best_living->entity_id, best_living->pos, low_hp});
                     }
                     ZombieCommand combat{};
                     combat.kind = ZombieCommandKind::OrderCombatEntity;
@@ -859,6 +867,10 @@ void ZombieOutbreakEngine::tick(
 
     for (uint64_t id : to_erase) {
         records_.erase(id);
+    }
+    // Apply deferred NPC bites AFTER iteration completes (zero iterator invalidation on rehash!)
+    for (const auto& db : deferred_npc_bites) {
+        register_zombie_bite_on_npc(db.zombie_id, db.npc_id, db.pos, db.low_hp, out_cmds);
     }
     pending_noises_.clear();
 }

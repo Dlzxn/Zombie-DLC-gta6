@@ -278,17 +278,44 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
     }
     pending_zombie_spawns_.clear();
 
+    // REVIEW-01 P1-09 FIX: Cleanly delete previously script-spawned mission peds before clearing tracking maps!
+    if (natives_capable_) {
+        for (uint64_t key : script_spawned_ped_keys_) {
+            auto git = zombie_guid_map_.find(key);
+            if (git == zombie_guid_map_.end()) continue;
+            EntityGuid g = git->second;
+            if (!g.valid() || !native_does_entity_exist(g)) continue;
+            vise_native_ctx_v1 sm{};
+            sm.arg_count = 4;
+            sm.args[0] = g.lo; sm.args[1] = g.hi; sm.args[2] = 1; sm.args[3] = 1;
+            invoke_native_checked(vise_natives_1021::ENTITY_SET_AS_MISSION_ENTITY, sm);
+
+            // RE Report #Q [PROVEN]: PED::DELETE_PED takes 1-cell alignas(16) pointer & zeroes 16B!
+            alignas(16) EntityGuid aligned = g;
+            vise_native_ctx_v1 dp{};
+            dp.arg_count = 1;
+            dp.args[0] = reinterpret_cast<uint64_t>(&aligned);
+            invoke_native_checked(vise_natives_1021::PED_DELETE_PED, dp);
+        }
+    }
+
     const uint64_t seed = GetTickCount64() ^ 0x5A4D3631ULL;
     zombie_engine_.reset(seed);
     pending_weapon_restores_.clear();
     restriction_clear_accum_sec_ = 1.0; // Clear Key Lento restrictions immediately on first tick!
     if (snap.has_value()) {
         zombie_engine_.load_hero_state(snap->jason.infection_pct, snap->lucia.infection_pct, snap->medkits);
+        fuel_cans_ = std::clamp(snap->fuel_cans, 0, 99);
+        survival_day_ = std::clamp(snap->survival_day, 1, 9999);
         if (!snap->inventory_blob.empty() && inventory_engine_.deserialize_blob(snap->inventory_blob)) {
             write_adapter_log("InventoryEngine restored from save (" +
                               std::to_string(inventory_engine_.containers().size()) + " containers)");
         } else {
             inventory_engine_.reset_for_new_world();
+        }
+        reset_safehouse_systems();
+        if (!snap->safehouse_kv.empty() && load_safehouse_kv(snap->safehouse_kv)) {
+            write_adapter_log("SafehouseFortification restored from save (tier=" + std::to_string(safehouse_tier()) + ")");
         }
         auto queue_hero = [&](HeroId hero, const CharacterSnapshot& cs) {
             if (cs.weapons.empty() && cs.equipped_weapon == 0) return;
@@ -304,7 +331,10 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
         queue_hero(HeroId::Lucia, snap->lucia);
     } else {
         zombie_engine_.load_hero_state(0.0f, 0.0f, zombie_engine_.config().starting_medkits);
+        fuel_cans_ = 1;
+        survival_day_ = 1;
         inventory_engine_.reset_for_new_world();
+        reset_safehouse_systems();
     }
     zombie_guid_map_.clear();
     last_task_order_ms_.clear();
@@ -2249,27 +2279,21 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
         unlock_key_lento_restrictions(player_ped, in_int_now);
     }
 
-    // Every-tick REAL hit detection on active hero (NEVER passive proximity — requires real attack/hit!)
+    // Every-tick REAL hit detection on active hero (REVIEW-01 P1-07/P1-08 FIX: zero false bites from falls/cars/other NPCs!)
     {
-        bool bite_fired = false;
         const bool in_veh_now = native_is_ped_in_any_vehicle(player_ped);
         float hx = 0.0f, hy = 0.0f, hz = 0.0f;
         const bool have_hpos = native_get_entity_coords(player_ped, hx, hy, hz);
         const Vec3f hpos{hx, hy, hz};
-        const int32_t cur_hp_now = native_get_entity_health(player_ped);
-        const bool hp_dropped = (prev_hero_ped_key_ == player_key_tick &&
-                                 prev_hero_hp_ > 0 && cur_hp_now > 0 && cur_hp_now < prev_hero_hp_);
 
         if (have_hpos && !in_veh_now) {
-            uint64_t closest_hp_drop_z = 0;
-            float closest_hp_drop_d = 4.2f;
-
             // RE Report #S §4.2 [PROVEN]: Pre-filter using cached last_pos and check ONLY top-4 closest zombies within 5m!
             struct NearZombieCand {
                 uint64_t id;
                 EntityGuid guid;
                 float dist;
                 double bite_cd;
+                bool targeting_hero;
             };
             std::vector<NearZombieCand> near_z;
             near_z.reserve(8);
@@ -2286,7 +2310,8 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                 if (!native_get_entity_coords(zg, zx, zy, zz)) continue;
                 const float live_d = ZombieOutbreakEngine::distance_3d(hpos, {zx, zy, zz});
                 if (live_d > 5.0f) continue;
-                near_z.push_back({rec.entity_id, zg, live_d, rec.bite_cooldown_sec});
+                const bool targeting_hero = (rec.target_entity_id == player_key_tick);
+                near_z.push_back({rec.entity_id, zg, live_d, rec.bite_cooldown_sec, targeting_hero});
             }
             if (near_z.size() > 4u) {
                 std::partial_sort(near_z.begin(), near_z.begin() + 4, near_z.end(),
@@ -2297,11 +2322,6 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
             for (const auto& cand : near_z) {
                 const EntityGuid zg = cand.guid;
                 const float live_d = cand.dist;
-
-                if (hp_dropped && live_d < closest_hp_drop_d) {
-                    closest_hp_drop_d = live_d;
-                    closest_hp_drop_z = cand.id;
-                }
 
                 // Channel 1: ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(player_ped, zombie_ped, true, true)
                 vise_native_ctx_v1 hbd{};
@@ -2316,32 +2336,22 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                     invoke_native_checked(vise_natives_1021::ENTITY_HAS_BEEN_DAMAGED_BY_ENTITY, hbd) &&
                     hbd.return_count >= 1 && (hbd.returns[0] & 0xFFULL) != 0;
 
-                // Channel 2: Active melee swing contact (<= 1.75m) with bite cooldown ready
+                // Channel 2 (REVIEW-01 P1-08 FIX): Active melee swing ONLY if zombie is specifically targeting the hero (<= 1.65m)!
                 bool active_melee_strike = false;
-                if (!damaged_by_z && live_d <= 1.75f && cand.bite_cd <= 0.0) {
-                    vise_native_ctx_v1 mc{};
-                    mc.arg_count = 2;
-                    mc.args[0] = zg.lo;
-                    mc.args[1] = zg.hi;
-                    if (invoke_native_checked(vise_natives_1021::PED_IS_PED_IN_MELEE_COMBAT, mc) &&
-                        mc.return_count >= 1 && (mc.returns[0] & 0xFFULL) != 0) {
-                        active_melee_strike = true;
-                    } else {
-                        vise_native_ctx_v1 ma{};
-                        ma.arg_count = 2;
-                        ma.args[0] = zg.lo;
-                        ma.args[1] = zg.hi;
-                        active_melee_strike =
-                            invoke_native_checked(vise_natives_1021::PED_IS_PED_PERFORMING_MELEE_ACTION, ma) &&
-                            ma.return_count >= 1 && (ma.returns[0] & 0xFFULL) != 0;
-                    }
+                if (!damaged_by_z && cand.targeting_hero && live_d <= 1.65f && cand.bite_cd <= 0.0) {
+                    vise_native_ctx_v1 ma{};
+                    ma.arg_count = 2;
+                    ma.args[0] = zg.lo;
+                    ma.args[1] = zg.hi;
+                    active_melee_strike =
+                        invoke_native_checked(vise_natives_1021::PED_IS_PED_PERFORMING_MELEE_ACTION, ma) &&
+                        ma.return_count >= 1 && (ma.returns[0] & 0xFFULL) != 0;
                 }
 
                 if (damaged_by_z || active_melee_strike) {
                     std::vector<ZombieCommand> bite_cmds;
                     if (zombie_engine_.register_zombie_bite_on_hero(cand.id, active_hero, bite_cmds)) {
                         execute_zombie_commands(bite_cmds, player_ped, active_hero);
-                        bite_fired = true;
                         write_adapter_log(
                             std::string("Hero BITTEN via ") + (damaged_by_z ? "HAS_DAMAGED" : "ACTIVE_MELEE_STRIKE") +
                             " dist=" + std::to_string(live_d) + " inf=" +
@@ -2355,17 +2365,6 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                         invoke_native_checked(vise_natives_1021::ENTITY_CLEAR_LAST_DAMAGE_ENTITY, clr);
                     }
                     break;
-                }
-            }
-
-            // Channel 3: Real HP-drop fallback if hero lost HP while a living zombie was within 4.2m
-            if (!bite_fired && closest_hp_drop_z != 0) {
-                std::vector<ZombieCommand> bite_cmds;
-                if (zombie_engine_.register_zombie_bite_on_hero(closest_hp_drop_z, active_hero, bite_cmds)) {
-                    execute_zombie_commands(bite_cmds, player_ped, active_hero);
-                    write_adapter_log("Hero BITTEN via HP_DROP (" + std::to_string(prev_hero_hp_) + "->" +
-                                      std::to_string(cur_hp_now) + ") inf=" +
-                                      std::to_string(zombie_engine_.hero_infection_pct(active_hero)) + "%");
                 }
             }
         }

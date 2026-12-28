@@ -520,6 +520,44 @@ ActionOutcome ZombieMenuFsm::pause_save() {
     return {true, state_, last_notice_};
 }
 
+ActionOutcome ZombieMenuFsm::pause_save_to_slot(int target_slot) {
+    if (!SaveEngine::is_valid_slot(target_slot)) {
+        return {false, state_, "Некорректный слот сохранения"};
+    }
+    if (state_ != MenuState::PauseMenu && state_ != MenuState::InWorld) {
+        return {false, state_, "Сохранение доступно только в активном мире"};
+    }
+    sync_runtime_state();
+    if (!last_status_.can_save_safely() || !SaveEngine::is_valid_profile_id(current_profile_id_)) {
+        last_notice_ = "Сохранение заблокировано: потеряна защита или профиль";
+        return {false, state_, last_notice_};
+    }
+
+    // REVIEW-01 P0-03 FIX: Keep existing world_id when saving to active slot (preserving .bak!),
+    // or bind a dedicated world_id when saving into another slot and update active_slot_/active_world_id_!
+    const bool same_slot = active_slot_.has_value() && (*active_slot_ == target_slot) && !active_world_id_.empty();
+    const std::string target_wid = same_slot
+                                       ? active_world_id_
+                                       : SaveEngine::generate_world_id(current_profile_id_, target_slot);
+    const auto live = adapter_.capture_live_world_state(target_wid);
+    if (!live.has_value()) {
+        last_notice_ = "Не удалось прочитать безопасное состояние мира; продолжите игру и повторите";
+        return {false, state_, last_notice_};
+    }
+
+    std::string detail;
+    const SaveError s = saves_.save_slot(current_profile_id_, target_slot, *live, &detail, false);
+    if (s != SaveError::Ok) {
+        last_notice_ = "Ошибка сохранения в Слот " + std::to_string(target_slot) + " (" + detail + ")";
+        return {false, state_, last_notice_};
+    }
+    active_slot_ = target_slot;
+    active_world_id_ = target_wid;
+    refresh_slot_cards();
+    last_notice_ = "Мир сохранён в Слот " + std::to_string(target_slot);
+    return {true, state_, last_notice_};
+}
+
 ActionOutcome ZombieMenuFsm::pause_save_and_exit() {
     const auto saved = pause_save();
     if (!saved.accepted) {

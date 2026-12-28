@@ -12,11 +12,14 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace zm {
+
+struct SafehouseBridgeState;
 
 // Snapshot passed from script tick thread -> overlay HUD render thread (ZERO native calls on HUD thread).
 struct HudRenderSnapshot {
@@ -106,6 +109,7 @@ struct HudRenderSnapshot {
     bool consume_active = false;
     float consume_progress = 0.0f;
     std::string consume_label;
+    int safehouse_tier = 0; // TASK-01 Jason's House Fortification Tier (0..3)
 };
 
 class ViseGameAdapter final : public IGameAdapter {
@@ -269,6 +273,24 @@ private:
     int weather_preset_ = 0; // 0=Default, 1=Fog, 2=Rain, 3=Thunder
     std::atomic<bool> atmosphere_dirty_{false};
     std::atomic<int> deferred_pause_action_{0}; // 0=none, 1=Save, 2=SaveAndExit (runs on next unpaused script tick)
+    std::atomic<bool> pending_return_to_pause_entry_{false}; // REVIEW-01 P0-01 FIX
+
+    // REVIEW-01 P1-04 / P1-05 / P2-04 FIX: Managed joinable background JPEG decoder (ZERO synchronous WIC in on_hud!)
+    std::atomic<bool> hud_art_stop_{false};
+    std::atomic<bool> hud_art_started_{false};
+    std::atomic<bool> hud_art_ready_{false};
+    std::thread hud_art_thread_;
+    std::mutex hud_art_mu_;
+    struct HudArtSlot {
+        std::vector<uint8_t> rgba;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t canvas_id = 0;
+    };
+    HudArtSlot hud_art_slots_[4]{}; // 0=mode_zombie, 1..3=load_slide_1..3
+    bool hud_art_uploaded_ = false;
+    void start_hud_art_decode_async();
+    void stop_hud_art_decode_async();
     bool damage_packs_dumped_ = false;
     std::vector<uint32_t> discovered_damage_packs_;
     size_t active_damage_pack_idx_ = 0;
@@ -386,6 +408,14 @@ private:
     int32_t prev_consume_hp_ = -1;
     int wreck_loot_counter_ = 0;
 
+    // RE #Q Physical Vehicle Trunk state & RE #P Live-Verified Audio SoundBank state
+    EntityGuid active_trunk_veh_{};
+    uint32_t active_trunk_container_id_ = 0;
+    int32_t notif_soundbank_idx_ = -1;
+
+    // TASK-01 Jason's House Fortification state (Tier 0..3, 30 props, generator, night lights)
+    std::shared_ptr<SafehouseBridgeState> safehouse_;
+
     std::mutex hud_mu_;
     HudRenderSnapshot hud_snap_;
 
@@ -488,6 +518,16 @@ private:
     void tick_inventory_and_bags(const EntityGuid& player_ped, HeroId active_hero, double dt_seconds);
     void handle_inventory_input(UiInput ev);
     bool try_pickup_nearest_bag(const EntityGuid& player_ped, HeroId active_hero);
+    void close_active_vehicle_trunk();
+    void play_ui_notification_sound();
+    void reset_safehouse_systems();
+    void tick_safehouse_systems(const EntityGuid& player_ped, double dt_seconds);
+    void handle_safehouse_interact();
+    bool load_safehouse_kv(const std::string& kv);
+    std::string serialize_safehouse_kv() const;
+    std::string safehouse_interact_prompt() const;
+    void add_safehouse_scavenged_materials(int wood, int metal, int fuel, int medkits);
+    int safehouse_tier() const;
     void mirror_pause_ui_to_hud_snapshot_no_natives(const std::string& instant_notice);
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);
     void trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms);

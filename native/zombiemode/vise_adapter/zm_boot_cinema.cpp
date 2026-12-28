@@ -1597,23 +1597,37 @@ void run_boot_cinema_thread() {
     g_cinema_running.store(false, std::memory_order_release);
 }
 
+std::mutex g_cinema_thread_mu;
+std::thread g_cinema_thread;
+
 } // namespace
 
 void boot_cinema_launch(const std::string& profile_hint, const std::filesystem::path& saves_root) {
     if (g_cinema_running.load(std::memory_order_acquire)) return;
     {
-        std::lock_guard<std::mutex> lk(g_cinema_mu);
-        g_cinema_profile_hint = profile_hint.empty() ? "Profile_1" : profile_hint;
-        g_cinema_saves_root = saves_root;
-        g_cinema_sel = {};
-        g_cinema_loading_detail = "Инициализация Зомби-DLC...";
+        std::lock_guard<std::mutex> tlk(g_cinema_thread_mu);
+        if (g_cinema_thread.joinable()) {
+            if (g_cinema_thread.get_id() != std::this_thread::get_id()) {
+                g_cinema_thread.join();
+            } else {
+                g_cinema_thread.detach();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_cinema_mu);
+            g_cinema_profile_hint = profile_hint.empty() ? "Profile_1" : profile_hint;
+            g_cinema_saves_root = saves_root;
+            g_cinema_sel = {};
+            g_cinema_loading_detail = "Инициализация Зомби-DLC...";
+        }
+        g_cinema_choice.store(0, std::memory_order_release);
+        g_cinema_force_close.store(false, std::memory_order_release);
+        g_cinema_world_ready.store(false, std::memory_order_release);
+        g_cinema_world_failed.store(false, std::memory_order_release);
+        g_cinema_progress_pm.store(80, std::memory_order_release);
+        // REVIEW-01 P1-06 FIX: Keep thread joinable so DLL shutdown NEVER races with D2D/WIC rendering!
+        g_cinema_thread = std::thread(&run_boot_cinema_thread);
     }
-    g_cinema_choice.store(0, std::memory_order_release);
-    g_cinema_force_close.store(false, std::memory_order_release);
-    g_cinema_world_ready.store(false, std::memory_order_release);
-    g_cinema_world_failed.store(false, std::memory_order_release);
-    g_cinema_progress_pm.store(80, std::memory_order_release);
-    std::thread(&run_boot_cinema_thread).detach();
 }
 
 int32_t boot_cinema_get_choice() {
@@ -1653,6 +1667,10 @@ void boot_cinema_signal_world_ready(bool failed) {
 
 void boot_cinema_force_close() {
     g_cinema_force_close.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> tlk(g_cinema_thread_mu);
+    if (g_cinema_thread.joinable() && g_cinema_thread.get_id() != std::this_thread::get_id()) {
+        g_cinema_thread.join();
+    }
 }
 
 bool boot_cinema_decode_art_rgba(const wchar_t* filename, uint32_t max_w, uint32_t max_h, DecodedRgbaImage& out) {
