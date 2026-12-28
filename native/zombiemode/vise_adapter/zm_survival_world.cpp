@@ -115,15 +115,6 @@ void seh_dump_clipsets_and_animdicts(uint64_t image_base, ClipAnimDumpResult* ou
     }
 }
 
-bool seh_is_switch_flag_set(uint64_t image_base) {
-    if (image_base < 0x10000ULL) return false;
-    __try {
-        return *reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(image_base + vise_natives_1021::RVA_PLAYER_SWITCH_IN_PROGRESS)) != 0u;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool seh_find_vehicle_by_key(uint64_t arr_ptr, uint64_t target_key, uint64_t* out_lo, uint64_t* out_hi) {
     if (arr_ptr < 0x10000ULL || target_key == 0 || !out_lo || !out_hi) return false;
     __try {
@@ -262,7 +253,7 @@ void ViseGameAdapter::dump_clipsets_and_animdicts_once() {
 
 void ViseGameAdapter::handle_swap_hero_input() {
     if (!fsm_ || fsm_->state() != MenuState::InWorld || !natives_capable_) return;
-    if (seh_is_switch_flag_set(image_base_) || native_is_player_switch_in_progress()) {
+    if (native_is_player_switch_in_progress()) {
         show_zombie_subtitle("Переключение уже выполняется...", 1800);
         return;
     }
@@ -489,7 +480,10 @@ void ViseGameAdapter::handle_place_barricade() {
 void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, HeroId active_hero, double dt_seconds) {
     if (!natives_capable_ || !native_does_entity_exist(player_ped)) return;
 
-    dump_clipsets_and_animdicts_once();
+    // Run ClipSet/AnimDict diagnostic dump only when [F8] diagnostic overlay is explicitly opened
+    if (diagnostic_open_) {
+        dump_clipsets_and_animdicts_once();
+    }
 
     // 1. High-Infection Timecycle Visual FX (RE #H [PROVEN] hash-based Timecycle!)
     {
