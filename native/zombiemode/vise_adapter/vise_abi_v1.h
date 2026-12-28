@@ -567,6 +567,45 @@ inline constexpr uint64_t ENTITY_SET_CAN_BE_DAMAGED          = 0x46F179E0F2F92AD
 inline constexpr uint64_t ENTITY_SET_INVINCIBLE              = 0x3BD903475A3C78C9ULL; // (Entity(2), b) -> void
 inline constexpr uint64_t GRAPHICS_SET_HIGHLIGHT_ENT         = 0xD770CEF9B796C4AFULL; // (Entity(2), b, Vec3 rgb(2)) -> void
 
+// Verified GTA VI 1.0.2.1 RE #J (Vehicle Fuel, Partial Repair, Stamina, 6-Zone Armour) [PROVEN]
+inline constexpr uint64_t PED_GET_VEHICLE_USING              = 0xE5D157829F6B52FEULL; // (Ped(2), b includeEntering) -> Veh(2)
+inline constexpr uint64_t VEH_GET_PETROL_CAP_AND_LEVEL       = 0x9D3825FF88C2ACF0ULL; // (Veh(2), f32* outCap, f32* outLvl) -> void
+inline constexpr uint64_t VEH_SET_PETROL_LEVEL_FRACTION      = 0x27AF2B2CB362AC7BULL; // (Veh(2), f32 0..1) -> void
+inline constexpr uint64_t VEH_GET_ENGINE_HEALTH              = 0xBC4DDF7E6F240053ULL; // (Veh(2)) -> f32 0..1
+inline constexpr uint64_t VEH_GET_IS_ENGINE_RUNNING          = 0xD33613CFE552CF8AULL; // (Veh(2)) -> b
+inline constexpr uint64_t VEH_SET_TYRE_FIXED                 = 0xE96DF8FD94B93678ULL; // (Veh(2), i32 0..7 STRICT!) -> void
+inline constexpr uint64_t PED_GET_STAMINA                    = 0x76C5574A88A5E358ULL; // (Ped(2)) -> f32
+inline constexpr uint64_t PED_GET_MAX_STAMINA                = 0x49EC11AA34BD501DULL; // (Ped(2)) -> f32
+inline constexpr uint64_t PED_RESTORE_STAMINA                = 0x76405DE098A97F2FULL; // (Ped(2), f32 0..100; 1.0=full) -> void
+inline constexpr uint64_t PED_GET_TOTAL_ARMOUR               = 0x6FC6758E4241EB7CULL; // (Ped(2)) -> f32
+inline constexpr uint64_t PED_FORCE_SET_ARMOUR_BODY_PART     = 0xD4074D363491668FULL; // (Ped(2), f32 val, i32 zone 0..5, b dmgMode) -> void
+inline constexpr uint64_t PED_GET_MAX_ARMOUR_BODY_PART       = 0x9B2B5774602469A3ULL; // (Ped(2), i32 zone 0..5) -> f32
+
+// Verified GTA VI 1.0.2.1 RE #K (Emergency Special Lights, Muted Sirens, Live-Verified Core PTFX) [PROVEN]
+inline constexpr uint64_t VEH_SET_SPECIAL_LIGHTS             = 0x1B9107B9A2DDFF65ULL; // (Veh(2), b on) -> void
+inline constexpr uint64_t VEH_SET_HAS_MUTED_SIRENS           = 0xA8F21F3C1960BF50ULL; // (Veh(2), b mute) -> void
+inline constexpr uint64_t STREAMING_REQUEST_PTFX_ASSET       = 0x43F2B1700D4DCAC4ULL; // (u32 assetHash) -> void
+inline constexpr uint64_t STREAMING_HAS_PTFX_ASSET_LOADED    = 0x6EC70A299A448D0DULL; // (u32 assetHash) -> b
+inline constexpr uint64_t GRAPHICS_USE_PTFX_ASSET            = 0x3DCB22ED5EF24F80ULL; // (u32 assetHash) -> void
+inline constexpr uint64_t GRAPHICS_START_PTFX_LOOPED_COORD   = 0x98DF1D7AC33CD18CULL; // (u32 fx, Vec3 pos(2), Vec3 rot(2), f32 scale, b, b, b, b_ign, i32) -> i32 (11 cells)
+inline constexpr uint64_t GRAPHICS_DOES_PTFX_LOOPED_EXIST    = 0x9E1770D5622A500AULL; // (i32 handle) -> b
+inline constexpr uint64_t GRAPHICS_STOP_PTFX_LOOPED          = 0xF774ECC4DD68F0C5ULL; // (i32 handle) -> void (1 cell!)
+inline constexpr uint64_t GRAPHICS_REMOVE_PTFX               = 0x863676D6BA6A670AULL; // (i32 handle) -> void (1 cell!)
+inline constexpr uint32_t PTFX_ASSET_CORE                    = 0xC27BFEA1u;           // joaat("core")
+inline constexpr uint32_t PTFX_FX_ENGINE_SMOKE               = 0x4CBF724Cu;           // joaat("veh_engine_smoke_plane")
+inline constexpr uint32_t PTFX_FX_ELECTRIC_SPARKS            = 0xD32DFE0Cu;           // joaat("ent_amb_electric_sparks_lrg")
+inline constexpr uint32_t PTFX_FX_FIRE_BONFIRE               = 0x5E2416BAu;           // joaat("ent_amb_fire_bonfire")
+
+// Verified GTA VI 1.0.2.1 RE #L (Clock Night/Sleep, Blip Text/Modifier, VISE GPS Route to Blip) [PROVEN]
+inline constexpr uint64_t CLOCK_ADD_TO_CLOCK_TIME            = 0x88FE2CC95483DAE3ULL; // (i32 h, i32 m, i32 s) -> void (no SKIP_TIME event!)
+inline constexpr uint64_t CLOCK_IS_NIGHT_TIME                = 0xB7F7404E9EBEE732ULL; // () -> b (18:00..06:00)
+inline constexpr uint64_t MAP_BLIP_SET_TEXT_BY_HASH          = 0xDDBB343E2839E45EULL; // (i32 blip, u32 labelHash) -> void
+inline constexpr uint64_t MAP_BLIP_ADD_MODIFIER              = 0x40E921D099D2C9B5ULL; // (i32 blip, u32 modHash) -> b
+inline constexpr uint32_t BLIP_MOD_SHOW_DISTANCE             = 0x11FE3AE6u;           // live-verified distance under marker
+inline constexpr uint64_t VISE_START_GPS_ROUTE_TO_BLIP       = 0x5649534547505332ULL; // (i32 slot 0..255, u32 colour, u32 flags, i32 blip) -> i32
+inline constexpr uint64_t PATH_STOP_ROUTE_IN_GPS_SLOT        = 0xFD65655FBAC675BEULL; // (i32 slot) -> void
+inline constexpr uint32_t GPS_COLOR_ZOMBIE_GREEN             = 0x0490DEB3u;           // mission route color (live-verified)
+
 // Verified Chapter 1 Starting House: Jason's Keys House (world_poi_catalog.hpp 0x4FDF20E8)
 inline constexpr float kChapter1HouseJasonX      = -2350.00f;
 inline constexpr float kChapter1HouseJasonY      = -5536.60f;

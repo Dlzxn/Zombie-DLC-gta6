@@ -1376,12 +1376,14 @@ void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
     disarm_zombie_ped(ped, true);
 
     // Safe 1.0.2.1 speed & incoming damage toughness (100% NULL-safe; NEVER calls SET_PED_MAX_HEALTH!)
+    // At night (RE #L CLOCK::_IS_NIGHT_TIME), zombies surge +18% faster!
     {
+        const float night_mult = is_night_time_ ? 1.18f : 1.0f;
         vise_native_ctx_v1 mr{};
         mr.arg_count = 3;
         mr.args[0] = ped.lo;
         mr.args[1] = ped.hi;
-        mr.args[2] = f32_to_cell_zr(spec.move_rate);
+        mr.args[2] = f32_to_cell_zr(std::min(2.2f, spec.move_rate * night_mult));
         invoke_native_checked(vise_natives_1021::PED_SET_PED_MOVE_RATE_OVERRIDE, mr);
 
         if (std::fabs(spec.incoming_damage_mult - 1.0f) > 0.01f) {
@@ -2090,10 +2092,18 @@ void ViseGameAdapter::handle_use_medkit_input() {
             hp.args[6] = 0;
             invoke_native_checked(vise_natives_1021::SET_ENTITY_HEALTH, hp);
         }
+        // RE #J [PROVEN]: Medkit also restores full Stamina (PED::_RESTORE_PED_STAMINA(ped, 1.0f))
+        vise_native_ctx_v1 rs{};
+        rs.arg_count = 3;
+        rs.args[0] = ped.lo;
+        rs.args[1] = ped.hi;
+        rs.args[2] = f32_to_cell_zr(1.0f);
+        invoke_native_checked(vise_natives_1021::PED_RESTORE_STAMINA, rs);
+
         prev_hero_hp_ = native_get_entity_health(ped);
         bite_flash_alpha_ = 0.0f;
         show_zombie_subtitle(
-            "Аптечка использована: заражение полностью снято (осталось: " +
+            "Аптечка использована: заражение снято, здоровье и выносливость восстановлены (осталось: " +
                 std::to_string(zombie_engine_.medkit_count()) + ")",
             3500);
     } else if (zombie_engine_.medkit_count() <= 0) {
@@ -2400,6 +2410,25 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                     noise_level = 0.35f;
                     zombie_engine_.emit_noise({player_pos, 12.0f, 0.35f});
                 }
+            }
+        }
+    }
+
+    // Night Horde Escalation (RE #L): at night (18:00-06:00) sound travels further & zombies stay alert!
+    if (is_night_time_ && !player_in_interior) {
+        noise_level = std::min(1.0f, noise_level + 0.18f);
+        zombie_engine_.emit_noise({player_pos, 32.0f, std::max(noise_level, 0.35f)});
+    }
+
+    // Prune stale entity GUID & task throttle maps on long Leonida sessions (prevents unbounded growth!)
+    if (zombie_guid_map_.size() > 256u) {
+        for (auto it = zombie_guid_map_.begin(); it != zombie_guid_map_.end();) {
+            if (it->first != player_key && !zombie_engine_.find_record(it->first)) {
+                last_task_order_ms_.erase(it->first);
+                script_spawned_ped_keys_.erase(it->first);
+                it = zombie_guid_map_.erase(it);
+            } else {
+                ++it;
             }
         }
     }

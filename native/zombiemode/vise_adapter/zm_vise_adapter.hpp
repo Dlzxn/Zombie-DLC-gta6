@@ -78,8 +78,21 @@ struct HudRenderSnapshot {
     std::string partner_status;
     int pause_tab = 0; // 0=Сохранения, 1=Настройки, 2=Управление
     int active_slot = 0;
+    bool clean_exit_confirm = false;
     std::string active_hero_name;
     std::string active_district;
+
+    // RE #J / #K / #L Survival HUD fields (Fuel, Armour, Day/Night, GPS POI, Safehouse Sleep)
+    bool in_vehicle = false;
+    float veh_fuel_pct = -1.0f;   // 0..100, <0 if vehicle has no fuel tank
+    float veh_engine_pct = 100.0f;
+    int fuel_cans = 1;
+    float hero_armour_total = 0.0f;
+    bool is_night_time = false;
+    int clock_hour = 12;
+    int clock_min = 0;
+    int survival_day = 1;
+    std::string gps_target_label;
 };
 
 class ViseGameAdapter final : public IGameAdapter {
@@ -200,7 +213,8 @@ private:
     bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Left, Right, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Left, Right, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade, RefuelOrRepairVehicle, SleepInSafehouse, CycleGpsPoi };
+    std::recursive_mutex fsm_mu_;
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
     uint16_t prev_pad_buttons_ = 0;
@@ -294,6 +308,8 @@ private:
         EntityGuid veh{};
         Vec3f pos{};
         bool looted = false;
+        bool is_emergency = false;
+        int32_t ptfx_handle = 0;
     };
     struct OwnedBarricade {
         EntityGuid obj{};
@@ -305,6 +321,25 @@ private:
     bool day1_wrecks_seeded_ = false;
     double day1_tick_accum_sec_ = 0.0;
     int barricade_spawn_counter_ = 0;
+
+    // RE #J / #K / #L Vehicle Fuel, Armour, Night Horde, Sleep & Leonida POI GPS state
+    bool ptfx_core_requested_ = false;
+    int fuel_cans_ = 1;
+    bool player_in_vehicle_hud_ = false;
+    float player_veh_fuel_pct_ = -1.0f;
+    float player_veh_engine_pct_ = 100.0f;
+    float player_armour_total_ = 0.0f;
+    bool is_night_time_ = false;
+    int clock_hour_ = 12;
+    int clock_min_ = 0;
+    int prev_clock_hour_ = -1;
+    int survival_day_ = 1;
+    bool can_sleep_now_ = false;
+    double fuel_drain_accum_sec_ = 0.0;
+    int gps_category_cursor_ = 0; // 0=off, 1=Safehouse, 2=Medical, 3=Food/Gas, 4=Police/Arms
+    int32_t gps_poi_blip_ = 0;
+    std::string gps_target_label_;
+    uint64_t last_sleep_ms_ = 0;
 
     std::mutex hud_mu_;
     HudRenderSnapshot hud_snap_;
@@ -387,7 +422,7 @@ private:
     void enforce_apocalypse_traffic_and_law(const EntityGuid& player_ped, double dt_seconds);
     void restore_vanilla_traffic_and_law() const;
 
-    // RE #G / #H / #I Survival World systems (implemented in zm_survival_world.cpp)
+    // RE #G / #H / #I / #J / #K / #L Survival World systems (implemented in zm_survival_world.cpp)
     void reset_survival_world_systems();
     void dump_clipsets_and_animdicts_once();
     void tick_survival_world_systems(const EntityGuid& player_ped, HeroId active_hero, double dt_seconds);
@@ -395,9 +430,16 @@ private:
     void handle_toggle_partner_guard();
     void handle_loot_nearby_wreck();
     void handle_place_barricade();
+    void handle_refuel_or_repair_vehicle();
+    void handle_sleep_in_safehouse();
+    void handle_cycle_gps_poi();
+    void clear_active_gps_poi();
     void cleanup_day1_wrecks_and_barricades();
     void delete_owned_vehicle_safe(EntityGuid& veh) const;
     void delete_owned_object_safe(EntityGuid& obj) const;
+    void stop_ptfx_safe(int32_t& handle) const;
+    EntityGuid native_vehicle_ped_is_using(EntityGuid ped) const;
+    void mirror_pause_ui_to_hud_snapshot_no_natives(const std::string& instant_notice);
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);
     void trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms);
     void play_ped_pain_groan(EntityGuid ped, int32_t pain_id);

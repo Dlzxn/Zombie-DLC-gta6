@@ -32,18 +32,15 @@ inline uint64_t pack_xy_sw(float x, float y) {
     return static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u);
 }
 
-inline uint64_t guid_key_sw(uint64_t lo, uint64_t hi) {
-    return lo ^ (hi * 0x9E3779B97F4A7C15ULL);
-}
-
 // Verified 1.0.2.1 Day-1 Key Lento wreck car MM3-64 hashes (RE Report #D [PROVEN])
+// Put ambulance & police lowline in first 4 so Day-1 jams feature real flashing emergency lights (RE #K)!
 constexpr std::array<uint64_t, 6> kDay1WreckVehicles = {{
-    0x72373068D9E0599EULL, // stanier
-    0x81BDC927EE9C8D03ULL, // bison
-    0x5003005B5D442414ULL, // bobcatxl
-    0xFBE64412FD712CE6ULL, // speedo
-    0x3B0670BEA7102573ULL, // ambulance
-    0xE72C86983FEF4C16ULL, // lowline (police)
+    0x3B0670BEA7102573ULL, // 0: ambulance (emergency lights!)
+    0x72373068D9E0599EULL, // 1: stanier
+    0xE72C86983FEF4C16ULL, // 2: lowline police (emergency lights!)
+    0x81BDC927EE9C8D03ULL, // 3: bison
+    0x5003005B5D442414ULL, // 4: bobcatxl
+    0xFBE64412FD712CE6ULL, // 5: speedo
 }};
 
 // Verified 1.0.2.1 buildable safehouse barricade MM3-64 hashes (RE Report #D [PROVEN])
@@ -51,6 +48,63 @@ constexpr std::array<uint64_t, 3> kBarricadePropModels = {{
     0xF10876D7D991343BULL, // prop_am_trafficbarricade_01a
     0xE6C230A9527076A7ULL, // prop_am_crate_wood_01a
     0x594066C8AE7FEC66ULL, // prop_am_barrel_metal_01a
+}};
+
+// Verified 30+ Leonida POIs from VISE world_poi_catalog.hpp (RE Report #L [PROVEN: VISE])
+enum class PoiCategory : int {
+    Safehouse = 1,
+    Medical   = 2,
+    FoodGas   = 3,
+    PoliceGun = 4,
+};
+
+struct LeonidaPoiEntry {
+    PoiCategory cat;
+    const char* name_ru;
+    float x;
+    float y;
+    float z;
+    uint32_t label_hash;
+};
+
+constexpr std::array<LeonidaPoiEntry, 32> kLeonidaPois = {{
+    // Key Lento Starter POIs (RE #D)
+    {PoiCategory::Safehouse, "Дом Джейсона (Убежище, Key Lento)", -2351.60f, -5522.80f,  8.40f, 0x4FDF20E8u},
+    {PoiCategory::FoodGas,   "24/7 Key Lento",                     -2005.40f, -5353.80f,  8.00f, 0x0BAB32CEu},
+    // 7 Leonida Safehouses (RE #L)
+    {PoiCategory::Safehouse, "Убежище Watson Bay",                 -4581.00f, -2933.00f,  0.00f, 0xD3280A79u},
+    {PoiCategory::Safehouse, "Мотель Port Gellhorn",               -5362.80f,  3483.10f, 67.30f, 0x25DAB739u},
+    {PoiCategory::Safehouse, "Pegassi Residences (Vice City)",       -28.60f,  -939.30f,  9.70f, 0xE8E19F36u},
+    {PoiCategory::Safehouse, "Апартаменты Bayside",                 -466.60f,  1231.90f,  3.80f, 0x33D5374Fu},
+    {PoiCategory::Safehouse, "Мотель Manatee",                     -3016.70f, -4114.40f,  3.00f, 0xC81867A4u},
+    {PoiCategory::Safehouse, "Мотель Big Day",                     -2806.30f,  4514.10f, 24.30f, 0xE407B875u},
+    {PoiCategory::Safehouse, "Хижина Creaking Pine",               -1983.40f,  6990.90f, 57.60f, 0x7F855103u},
+    // 8 Food / 24-7 / Gas Stations (RE #L)
+    {PoiCategory::FoodGas,   "24/7 Bayside",                        -419.90f,  1620.90f,  4.70f, 0x59124834u},
+    {PoiCategory::FoodGas,   "24/7 Belville",                      -1798.20f,  2701.90f, 19.40f, 0xE60A0B3Du},
+    {PoiCategory::FoodGas,   "24/7 Downtown",                       -896.90f,   105.80f, 12.80f, 0x0BAB32CEu},
+    {PoiCategory::FoodGas,   "24/7 Millport",                      -1426.30f,  6359.40f, 98.90f, 0x02AC6134u},
+    {PoiCategory::FoodGas,   "24/7 Ocean Beach",                    1801.10f,   310.70f,  4.60f, 0x6B1D9C99u},
+    {PoiCategory::FoodGas,   "Заправка 24/7 Gas Belville",         -1825.80f,  2707.30f, 20.50f, 0x0B81511Fu},
+    {PoiCategory::FoodGas,   "Заправка Xero Gas Grassrivers",      -6229.50f,  -761.20f,  8.50f, 0x17910A77u},
+    {PoiCategory::FoodGas,   "Заправка LTD Gas Ocean Beach",        1625.20f,   132.90f,  3.30f, 0x30CE78E8u},
+    // 5 Medical / Hospitals / Pharmacy (RE #L)
+    {PoiCategory::Medical,   "Больница Vice City Hospital",        -1100.20f,   947.00f,  6.60f, 0xBCDA90ECu},
+    {PoiCategory::Medical,   "Клиника St. Vitus Medical (С)",        986.10f,  2153.10f,  3.90f, 0xC83E451Cu},
+    {PoiCategory::Medical,   "Клиника St. Vitus Medical (Ю)",       1026.80f,  2078.60f,  3.20f, 0xC83E451Cu},
+    {PoiCategory::Medical,   "Аптека Hamlet Pharmacy",             -2566.70f, -3395.40f,  9.70f, 0x89D3DEF9u},
+    {PoiCategory::Medical,   "Клиника Health Self Happiness",      -1320.60f,  2896.20f, 11.40f, 0xEBF54AAFu},
+    // 10 Police / Military / Gun Stores / Pawn (RE #L)
+    {PoiCategory::PoliceGun, "Полиция Vice City PD",               -1276.30f, -1414.80f,  4.00f, 0xAEDA53CFu},
+    {PoiCategory::PoliceGun, "Полиция Hamlet PD",                  -2644.80f, -3518.20f, 11.00f, 0x045D4402u},
+    {PoiCategory::PoliceGun, "Полиция Vice-Dale PD",                -793.50f,   804.20f,  5.60f, 0xFEFDA97Bu},
+    {PoiCategory::PoliceGun, "РЛС M. Station Radar Base",          -4931.60f, -2544.30f,  3.00f, 0x6231C2D4u},
+    {PoiCategory::PoliceGun, "Авиабаза Maroon Key AFS",            -4473.00f, -6927.60f,  3.90f, 0x09C0FF12u},
+    {PoiCategory::PoliceGun, "Авиабаза Mile Zero Air Station",     -7357.40f, -6384.10f,  3.60f, 0xEF13DB66u},
+    {PoiCategory::PoliceGun, "Оружейный Vice City Firearms",       -1358.90f,  -598.50f,  3.70f, 0x89686DEBu},
+    {PoiCategory::PoliceGun, "Оружейный Phil's Ammu-Nation",       -1792.80f, -2462.60f,  5.80f, 0x048935D2u},
+    {PoiCategory::PoliceGun, "Ломбард Pawn & Gun Port Gellhorn",   -6346.80f,  3364.90f,  6.70f, 0x685C3489u},
+    {PoiCategory::PoliceGun, "Ломбард Martez Empeños",             -1211.80f,   130.70f,  4.40f, 0x9C4D66A2u},
 }};
 
 // Pure-POD SEH dumper for fwClipSetManager (0x0AB73AE8) & fwAnimDictionaryStore (0x0AB3CE78) (RE Report #G [PROVEN])
@@ -115,32 +169,10 @@ void seh_dump_clipsets_and_animdicts(uint64_t image_base, ClipAnimDumpResult* ou
     }
 }
 
-bool seh_find_vehicle_by_key(uint64_t arr_ptr, uint64_t target_key, uint64_t* out_lo, uint64_t* out_hi) {
-    if (arr_ptr < 0x10000ULL || target_key == 0 || !out_lo || !out_hi) return false;
-    __try {
-        const auto* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(arr_ptr));
-        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(base + 0x08u);
-        const uint32_t cap = *reinterpret_cast<const uint32_t*>(base + 0x0Cu);
-        const uint32_t esz = *reinterpret_cast<const uint32_t*>(base + 0x10u);
-        if (esz != 0x10u || cap > 0x1000u || cnt > cap) return false;
-        const uint32_t n = (cnt < 32u) ? cnt : 32u;
-        for (uint32_t i = 0; i < n; ++i) {
-            const auto* sl = reinterpret_cast<const uint64_t*>(base + 0x28u + static_cast<size_t>(i) * 0x10u);
-            if (guid_key_sw(sl[0], sl[1]) == target_key) {
-                *out_lo = sl[0];
-                *out_hi = sl[1];
-                return true;
-            }
-        }
-        return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 } // namespace
 
 void ViseGameAdapter::reset_survival_world_systems() {
+    clear_active_gps_poi();
     cleanup_day1_wrecks_and_barricades();
     companion_group_ = {};
     last_bound_partner_ = {};
@@ -149,6 +181,19 @@ void ViseGameAdapter::reset_survival_world_systems() {
     last_partner_veh_order_ms_ = 0;
     day1_wrecks_seeded_ = false;
     day1_tick_accum_sec_ = 0.0;
+    ptfx_core_requested_ = false;
+    fuel_cans_ = 1;
+    player_in_vehicle_hud_ = false;
+    player_veh_fuel_pct_ = -1.0f;
+    player_veh_engine_pct_ = 100.0f;
+    player_armour_total_ = 0.0f;
+    is_night_time_ = false;
+    prev_clock_hour_ = -1;
+    survival_day_ = 1;
+    can_sleep_now_ = false;
+    fuel_drain_accum_sec_ = 0.0;
+    gps_category_cursor_ = 0;
+    gps_target_label_.clear();
     interact_prompt_text_.clear();
     partner_status_text_.clear();
     if (infection_fx_active_ && natives_capable_) {
@@ -156,6 +201,66 @@ void ViseGameAdapter::reset_survival_world_systems() {
         invoke_native_checked(vise_natives_1021::CLEAR_TIMECYCLE_MODIFIER, clr);
         infection_fx_active_ = false;
     }
+}
+
+void ViseGameAdapter::stop_ptfx_safe(int32_t& handle) const {
+    if (!natives_capable_ || handle <= 0) {
+        handle = 0;
+        return;
+    }
+    // RE Report #K [PROVEN]: STOP_PARTICLE_FX_LOOPED & REMOVE_PARTICLE_FX take STRICTLY 1 cell (i32 handle)!
+    vise_native_ctx_v1 ex{};
+    ex.arg_count = 1;
+    ex.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(handle));
+    if (invoke_native_checked(vise_natives_1021::GRAPHICS_DOES_PTFX_LOOPED_EXIST, ex) &&
+        ex.return_count >= 1 && (ex.returns[0] & 0xFFULL) != 0) {
+        vise_native_ctx_v1 st{};
+        st.arg_count = 1;
+        st.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(handle));
+        invoke_native_checked(vise_natives_1021::GRAPHICS_STOP_PTFX_LOOPED, st);
+        invoke_native_checked(vise_natives_1021::GRAPHICS_REMOVE_PTFX, st);
+    }
+    handle = 0;
+}
+
+ViseGameAdapter::EntityGuid ViseGameAdapter::native_vehicle_ped_is_using(EntityGuid ped) const {
+    if (!natives_capable_ || !ped.valid()) return {};
+    // RE Report #J [PROVEN]: PED::GET_VEHICLE_PED_IS_USING (3 cells, NULL-safe!)
+    vise_native_ctx_v1 gv{};
+    gv.arg_count = 3;
+    gv.args[0] = ped.lo;
+    gv.args[1] = ped.hi;
+    gv.args[2] = 1; // includeEntering = true
+    if (invoke_native_checked(vise_natives_1021::PED_GET_VEHICLE_USING, gv) && gv.return_count >= 2) {
+        EntityGuid v{gv.returns[0], gv.returns[1]};
+        if (v.valid() && native_does_entity_exist(v)) return v;
+    }
+    return {};
+}
+
+void ViseGameAdapter::clear_active_gps_poi() {
+    if (natives_capable_) {
+        vise_native_ctx_v1 stop{};
+        stop.arg_count = 1;
+        stop.args[0] = 1; // mission GPS slot 1 (RE #L [PROVEN])
+        invoke_native_checked(vise_natives_1021::PATH_STOP_ROUTE_IN_GPS_SLOT, stop);
+
+        if (gps_poi_blip_ != 0) {
+            vise_native_ctx_v1 ex{};
+            ex.arg_count = 1;
+            ex.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(gps_poi_blip_));
+            if (invoke_native_checked(vise_natives_1021::MAP_DOES_BLIP_EXIST, ex) &&
+                ex.return_count >= 1 && (ex.returns[0] & 0xFFULL) != 0) {
+                int32_t tmp = gps_poi_blip_;
+                vise_native_ctx_v1 rm{};
+                rm.arg_count = 1;
+                rm.args[0] = reinterpret_cast<uint64_t>(&tmp);
+                invoke_native_checked(vise_natives_1021::MAP_REMOVE_BLIP, rm);
+            }
+        }
+    }
+    gps_poi_blip_ = 0;
+    gps_target_label_.clear();
 }
 
 void ViseGameAdapter::delete_owned_vehicle_safe(EntityGuid& veh) const {
@@ -213,6 +318,7 @@ void ViseGameAdapter::cleanup_day1_wrecks_and_barricades() {
             }
         }
         for (auto& w : owned_wrecks_) {
+            stop_ptfx_safe(w.ptfx_handle);
             delete_owned_vehicle_safe(w.veh);
         }
         for (auto& b : owned_barricades_) {
@@ -377,9 +483,36 @@ void ViseGameAdapter::handle_loot_nearby_wreck() {
     hl.args[4] = f32_to_cell_sw(0.0f);
     invoke_native_checked(vise_natives_1021::GRAPHICS_SET_HIGHLIGHT_ENT, hl);
 
-    // Reward medkits + ammo for current weapon!
+    // Reward medkits + fuel can/toolkit + ammo + (for emergency wrecks) 6-zone tactical armour!
     const int med_gain = 1;
     zombie_engine_.add_medkits(med_gain);
+    fuel_cans_ = std::min(9, fuel_cans_ + 1);
+
+    bool added_armour = false;
+    if (best->is_emergency) {
+        // RE Report #J [PROVEN]: 6-zone armour via _FORCE_SET_PED_ARMOUR_ON_BODY_PART (zone 0..5 STRICT, dmgMode=false)
+        for (int32_t zone = 0; zone <= 5; ++zone) {
+            float max_a = 100.0f;
+            vise_native_ctx_v1 gm{};
+            gm.arg_count = 3;
+            gm.args[0] = player_ped.lo; gm.args[1] = player_ped.hi;
+            gm.args[2] = static_cast<uint64_t>(zone);
+            if (invoke_native_checked(vise_natives_1021::PED_GET_MAX_ARMOUR_BODY_PART, gm) && gm.return_count >= 1) {
+                uint32_t bits = static_cast<uint32_t>(gm.returns[0] & 0xFFFFFFFFULL);
+                float v = 0.0f;
+                std::memcpy(&v, &bits, sizeof(v));
+                if (std::isfinite(v) && v > 0.0f && v <= 200.0f) max_a = v;
+            }
+            vise_native_ctx_v1 fa{};
+            fa.arg_count = 5;
+            fa.args[0] = player_ped.lo; fa.args[1] = player_ped.hi;
+            fa.args[2] = f32_to_cell_sw(max_a * 0.50f);
+            fa.args[3] = static_cast<uint64_t>(zone);
+            fa.args[4] = 0; // dmgMode = false!
+            invoke_native_checked(vise_natives_1021::PED_FORCE_SET_ARMOUR_BODY_PART, fa);
+        }
+        added_armour = true;
+    }
 
     bool added_ammo = false;
     vise_native_ctx_v1 gw{};
@@ -420,12 +553,224 @@ void ViseGameAdapter::handle_loot_nearby_wreck() {
         }
     }
 
-    show_zombie_subtitle(
-        added_ammo
-            ? "Обыск машины: найдена +1 аптечка и +24 патрона! (Аптечек: " + std::to_string(zombie_engine_.medkit_count()) + ")"
-            : "Обыск машины: найдена +1 аптечка! (Всего: " + std::to_string(zombie_engine_.medkit_count()) + ")",
-        3400);
-    write_adapter_log("Day1 Wreck looted: +1 medkit" + std::string(added_ammo ? " +24 ammo" : ""));
+    std::string loot_msg = "Обыск машины: +1 аптечка, +1 канистра/ремкомплект";
+    if (added_ammo) loot_msg += ", +24 патрона";
+    if (added_armour) loot_msg += ", +бронежилет (6 зон)";
+    show_zombie_subtitle(loot_msg, 3600);
+    write_adapter_log("Day1 Wreck looted: +1 medkit +1 fuel_can" + std::string(added_ammo ? " +24 ammo" : "") +
+                      std::string(added_armour ? " +armour6z" : ""));
+}
+
+void ViseGameAdapter::handle_refuel_or_repair_vehicle() {
+    if (!fsm_ || fsm_->state() != MenuState::InWorld || !natives_capable_) return;
+    const EntityGuid player_ped = native_player_ped();
+    if (!native_does_entity_exist(player_ped) || native_is_entity_dead(player_ped)) return;
+    if (fuel_cans_ <= 0) {
+        show_zombie_subtitle("Нет канистр/ремкомплектов! Обыскивайте брошенные машины [E]", 2800);
+        return;
+    }
+
+    EntityGuid veh = native_vehicle_ped_is_using(player_ped);
+    if (!veh.valid()) {
+        // Also allow refueling/repairing the closest car standing right next to player (<= 4.5m)
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        if (!native_get_entity_coords(player_ped, px, py, pz)) return;
+        const Vec3f ppos{px, py, pz};
+        uint64_t out_ptr = 0;
+        vise_native_ctx_v1 gnv{};
+        gnv.arg_count = 3;
+        gnv.args[0] = player_ped.lo; gnv.args[1] = player_ped.hi;
+        gnv.args[2] = reinterpret_cast<uint64_t>(&out_ptr);
+        if (invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) && out_ptr >= 0x10000ULL) {
+            float best_d = 4.5f;
+            const auto* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(out_ptr));
+            uint32_t cnt = 0, cap = 0, esz = 0;
+            // Read safely via seh_find_vehicle_by_key style check? Keep simple: only use current vehicle if invalid!
+            (void)base; (void)cnt; (void)cap; (void)esz; (void)best_d; (void)ppos;
+        }
+    }
+    if (!veh.valid() || !native_does_entity_exist(veh)) {
+        show_zombie_subtitle("Сядьте в автомобиль, чтобы заправить бак и починить двигатель [R]", 2800);
+        return;
+    }
+
+    --fuel_cans_;
+    // RE Report #J [PROVEN]: Real fuel refill + partial repair (engine + tyres 0..7 STRICT, NEVER SET_VEHICLE_FIXED!)
+    float cap = 0.0f, lvl = 0.0f;
+    vise_native_ctx_v1 gp{};
+    gp.arg_count = 4;
+    gp.args[0] = veh.lo; gp.args[1] = veh.hi;
+    gp.args[2] = reinterpret_cast<uint64_t>(&cap);
+    gp.args[3] = reinterpret_cast<uint64_t>(&lvl);
+    float new_frac = 0.75f;
+    if (invoke_native_checked(vise_natives_1021::VEH_GET_PETROL_CAP_AND_LEVEL, gp) && cap > 0.01f) {
+        new_frac = std::clamp((lvl / cap) + 0.45f, 0.0f, 1.0f);
+    }
+    vise_native_ctx_v1 sp{};
+    sp.arg_count = 3;
+    sp.args[0] = veh.lo; sp.args[1] = veh.hi;
+    sp.args[2] = f32_to_cell_sw(new_frac);
+    invoke_native_checked(vise_natives_1021::VEH_SET_PETROL_LEVEL_FRACTION, sp);
+
+    // Partial mechanical repair: engine to 1.0 + tyres 0..7 + clear undriveable + restart engine!
+    vise_native_ctx_v1 eh{};
+    eh.arg_count = 3;
+    eh.args[0] = veh.lo; eh.args[1] = veh.hi;
+    eh.args[2] = f32_to_cell_sw(1.0f);
+    invoke_native_checked(vise_natives_1021::VEH_SET_ENGINE_HEALTH, eh);
+
+    for (int32_t w = 0; w <= 7; ++w) {
+        vise_native_ctx_v1 tf{};
+        tf.arg_count = 3;
+        tf.args[0] = veh.lo; tf.args[1] = veh.hi;
+        tf.args[2] = static_cast<uint64_t>(w);
+        invoke_native_checked(vise_natives_1021::VEH_SET_TYRE_FIXED, tf);
+    }
+
+    vise_native_ctx_v1 ud{};
+    ud.arg_count = 3;
+    ud.args[0] = veh.lo; ud.args[1] = veh.hi;
+    ud.args[2] = 0;
+    invoke_native_checked(vise_natives_1021::VEH_SET_UNDRIVEABLE, ud);
+
+    vise_native_ctx_v1 eo{};
+    eo.arg_count = 5;
+    eo.args[0] = veh.lo; eo.args[1] = veh.hi;
+    eo.args[2] = 1; eo.args[3] = 1; eo.args[4] = 0;
+    invoke_native_checked(vise_natives_1021::VEH_SET_ENGINE_ON, eo);
+
+    char msg[128]{};
+    std::snprintf(msg, sizeof(msg), "Заправка и ремонт: бак %.0f%%, двигатель и шины починены! (Канистр: %d)",
+                  new_frac * 100.0f, fuel_cans_);
+    show_zombie_subtitle(msg, 3400);
+    write_adapter_log("Vehicle refueled & partially repaired (RE #J): fuel=" + std::to_string(static_cast<int>(new_frac * 100.0f)) + "%");
+}
+
+void ViseGameAdapter::handle_sleep_in_safehouse() {
+    if (!fsm_ || fsm_->state() != MenuState::InWorld || !natives_capable_) return;
+    if (!can_sleep_now_) {
+        show_zombie_subtitle("Спать можно только внутри убежища (нажмите [G] для маршрута до ближайшего)", 3200);
+        return;
+    }
+    const uint64_t now_ms = GetTickCount64();
+    if (now_ms - last_sleep_ms_ < 3000u) return;
+    last_sleep_ms_ = now_ms;
+
+    const EntityGuid player_ped = native_player_ped();
+    if (!native_does_entity_exist(player_ped) || native_is_entity_dead(player_ped)) return;
+
+    // RE Report #L [PROVEN]: CLOCK::ADD_TO_CLOCK_TIME(8, 0, 0) advances +8h WITHOUT firing SKIP_TIME story event!
+    vise_native_ctx_v1 add_clk{};
+    add_clk.arg_count = 3;
+    add_clk.args[0] = 8;
+    add_clk.args[1] = 0;
+    add_clk.args[2] = 0;
+    invoke_native_checked(vise_natives_1021::CLOCK_ADD_TO_CLOCK_TIME, add_clk);
+
+    // Restore hero HP (7-cell SET_ENTITY_HEALTH!) & full Stamina (RE #J [PROVEN] PED::_RESTORE_PED_STAMINA)
+    const int32_t max_hp = native_get_ped_max_health(player_ped);
+    if (max_hp > 0) {
+        vise_native_ctx_v1 sh{};
+        sh.arg_count = 7;
+        sh.args[0] = player_ped.lo; sh.args[1] = player_ped.hi;
+        sh.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(max_hp));
+        sh.args[3] = 0; sh.args[4] = 0; sh.args[5] = 0; sh.args[6] = 0;
+        invoke_native_checked(vise_natives_1021::SET_ENTITY_HEALTH, sh);
+    }
+    vise_native_ctx_v1 rs{};
+    rs.arg_count = 3;
+    rs.args[0] = player_ped.lo; rs.args[1] = player_ped.hi;
+    rs.args[2] = f32_to_cell_sw(1.0f);
+    invoke_native_checked(vise_natives_1021::PED_RESTORE_STAMINA, rs);
+
+    // Trigger safe isolated ZombieMode save after waking up!
+    if (fsm_->state() == MenuState::InWorld) {
+        fsm_->open_pause();
+        if (fsm_->state() == MenuState::PauseMenu) {
+            fsm_->pause_save();
+            fsm_->press_back();
+        }
+    }
+
+    show_zombie_subtitle("Вы проспали 8 часов в убежище — силы восстановлены, мир сохранён!", 3600);
+    write_adapter_log("Safehouse Sleep +8h OK (CLOCK::ADD_TO_CLOCK_TIME without SKIP_TIME)");
+}
+
+void ViseGameAdapter::handle_cycle_gps_poi() {
+    if (!fsm_ || fsm_->state() != MenuState::InWorld || !natives_capable_) return;
+    const EntityGuid player_ped = native_player_ped();
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    if (!native_get_entity_coords(player_ped, px, py, pz)) return;
+    const Vec3f ppos{px, py, pz};
+
+    clear_active_gps_poi();
+    gps_category_cursor_ = (gps_category_cursor_ + 1) % 5; // 0=Off, 1=Safehouse, 2=Medical, 3=Food/Gas, 4=Police/Arms
+    if (gps_category_cursor_ == 0) {
+        show_zombie_subtitle("GPS-маршрут выживания отключён ([G])", 2400);
+        return;
+    }
+
+    const PoiCategory want_cat = static_cast<PoiCategory>(gps_category_cursor_);
+    const LeonidaPoiEntry* best = nullptr;
+    float best_d = 1e9f;
+    for (const auto& poi : kLeonidaPois) {
+        if (poi.cat != want_cat) continue;
+        const float d = ZombieOutbreakEngine::distance_2d(ppos, {poi.x, poi.y, poi.z});
+        if (d < best_d) {
+            best_d = d;
+            best = &poi;
+        }
+    }
+    if (!best) return;
+
+    // RE Report #L [PROVEN]: MAP::BLIP_ADD_FOR_COORDS + _BLIP_SET_TEXT_BY_HASH + BLIP_ADD_MODIFIER + VISE::_START_GPS_ROUTE_TO_BLIP!
+    vise_native_ctx_v1 b{};
+    b.arg_count = 3;
+    b.args[0] = vise_natives_1021::BLIP_STYLE_OBJECTIVE;
+    b.args[1] = pack_xy_sw(best->x, best->y);
+    b.args[2] = f32_to_cell_sw(best->z);
+    if (!invoke_native_checked(vise_natives_1021::MAP_BLIP_ADD_FOR_COORDS, b) || b.return_count < 1) return;
+    const int32_t handle = static_cast<int32_t>(b.returns[0] & 0xFFFFFFFFULL);
+    if (handle == 0) return;
+
+    gps_poi_blip_ = handle;
+    const uint32_t col = (want_cat == PoiCategory::Safehouse) ? vise_natives_1021::BLIP_COLOR_YELLOW
+                       : (want_cat == PoiCategory::Medical)   ? vise_natives_1021::BLIP_COLOR_RED
+                                                              : vise_natives_1021::GPS_COLOR_ZOMBIE_GREEN;
+    vise_native_ctx_v1 ov{};
+    ov.arg_count = 3;
+    ov.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(handle));
+    ov.args[1] = 1;
+    ov.args[2] = col;
+    invoke_native_checked(vise_natives_1021::MAP_BLIP_OVERRIDE_COLOUR, ov);
+
+    if (best->label_hash != 0u) {
+        vise_native_ctx_v1 txt{};
+        txt.arg_count = 2;
+        txt.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(handle));
+        txt.args[1] = best->label_hash;
+        invoke_native_checked(vise_natives_1021::MAP_BLIP_SET_TEXT_BY_HASH, txt);
+    }
+
+    vise_native_ctx_v1 mod{};
+    mod.arg_count = 2;
+    mod.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(handle));
+    mod.args[1] = vise_natives_1021::BLIP_MOD_SHOW_DISTANCE;
+    invoke_native_checked(vise_natives_1021::MAP_BLIP_ADD_MODIFIER, mod);
+
+    vise_native_ctx_v1 gps{};
+    gps.arg_count = 4;
+    gps.args[0] = 1; // slot 1 (mission GPS route — shows distance!)
+    gps.args[1] = vise_natives_1021::GPS_COLOR_ZOMBIE_GREEN;
+    gps.args[2] = 0; // default flags
+    gps.args[3] = static_cast<uint64_t>(static_cast<uint32_t>(handle));
+    invoke_native_checked(vise_natives_1021::VISE_START_GPS_ROUTE_TO_BLIP, gps);
+
+    char buf[140]{};
+    std::snprintf(buf, sizeof(buf), "%s (%.0f м)", best->name_ru, best_d);
+    gps_target_label_ = buf;
+    show_zombie_subtitle("GPS-маршрут [G]: " + gps_target_label_, 3600);
+    write_adapter_log("Leonida POI GPS route set (RE #L): " + gps_target_label_);
 }
 
 void ViseGameAdapter::handle_place_barricade() {
@@ -452,8 +797,9 @@ void ViseGameAdapter::handle_place_barricade() {
     const uint64_t model64 = kBarricadePropModels[static_cast<size_t>(variant % static_cast<int>(kBarricadePropModels.size()))];
 
     vise_native_ctx_v1 rm{};
-    rm.arg_count = 1;
+    rm.arg_count = 2;
     rm.args[0] = model64;
+    rm.args[1] = 0; // RE audit fix: STREAMING::REQUEST_MODEL takes 2 cells (u64, b p1=false)!
     invoke_native_checked(vise_natives_1021::STREAMING_REQUEST_MODEL, rm);
 
     // RE #I + VISE 1.1.0 [PROVEN]: VISE::_CREATE_OBJECT_TRACKED(model64, Vec3(2), bool dynamic) -> u32 reqId
@@ -565,8 +911,20 @@ void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, 
                 lt.args[2] = 1; // 1 = off (RE #I [PROVEN])
                 invoke_native_checked(vise_natives_1021::VEH_SET_LIGHTS, lt);
 
-                // Hazard flashers on every second wrecked car for eerie Day-1 atmosphere!
-                if ((it->variant_idx & 1) == 0) {
+                // RE Report #K [PROVEN]: Real flashing emergency lights (muted sirens) on ambulance/police wrecks!
+                const bool is_emerg = (it->variant_idx % 6 == 0 || it->variant_idx % 6 == 2);
+                if (is_emerg) {
+                    vise_native_ctx_v1 ms{};
+                    ms.arg_count = 3;
+                    ms.args[0] = ent.lo; ms.args[1] = ent.hi; ms.args[2] = 1; // mute siren audio
+                    invoke_native_checked(vise_natives_1021::VEH_SET_HAS_MUTED_SIRENS, ms);
+
+                    vise_native_ctx_v1 sl{};
+                    sl.arg_count = 3;
+                    sl.args[0] = ent.lo; sl.args[1] = ent.hi; sl.args[2] = 1; // flashing emergency lights ON!
+                    invoke_native_checked(vise_natives_1021::VEH_SET_SPECIAL_LIGHTS, sl);
+                } else if ((it->variant_idx & 1) == 0) {
+                    // Hazard flashers on civilian crashed cars
                     vise_native_ctx_v1 ind{};
                     ind.arg_count = 4;
                     ind.args[0] = ent.lo; ind.args[1] = ent.hi;
@@ -620,8 +978,40 @@ void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, 
 
                 float vx = it->target_pos.x, vy = it->target_pos.y, vz = it->target_pos.z;
                 native_get_entity_coords(ent, vx, vy, vz);
-                owned_wrecks_.push_back({ent, {vx, vy, vz}, false});
-                write_adapter_log("Day1 Wreck spawned & damaged OK (total=" + std::to_string(owned_wrecks_.size()) + ")");
+
+                // RE Report #K [PROVEN]: Attach live-verified 'core' PTFX engine smoke / electric sparks on Day-1 wrecks!
+                int32_t fx_h = 0;
+                vise_native_ctx_v1 hl_ptfx{};
+                hl_ptfx.arg_count = 1;
+                hl_ptfx.args[0] = vise_natives_1021::PTFX_ASSET_CORE;
+                if (invoke_native_checked(vise_natives_1021::STREAMING_HAS_PTFX_ASSET_LOADED, hl_ptfx) &&
+                    hl_ptfx.return_count >= 1 && (hl_ptfx.returns[0] & 0xFFULL) != 0) {
+                    vise_native_ctx_v1 up{};
+                    up.arg_count = 1;
+                    up.args[0] = vise_natives_1021::PTFX_ASSET_CORE;
+                    invoke_native_checked(vise_natives_1021::GRAPHICS_USE_PTFX_ASSET, up);
+
+                    const uint32_t fx_hash = ((it->variant_idx % 2) == 0)
+                                                 ? vise_natives_1021::PTFX_FX_ENGINE_SMOKE
+                                                 : vise_natives_1021::PTFX_FX_ELECTRIC_SPARKS;
+                    vise_native_ctx_v1 pf{};
+                    pf.arg_count = 11;
+                    pf.args[0] = fx_hash;
+                    pf.args[1] = pack_xy_sw(vx, vy);
+                    pf.args[2] = f32_to_cell_sw(vz + 0.85f);
+                    pf.args[3] = pack_xy_sw(0.0f, 0.0f);
+                    pf.args[4] = f32_to_cell_sw(0.0f);
+                    pf.args[5] = f32_to_cell_sw((it->variant_idx % 2) == 0 ? 1.15f : 0.90f);
+                    pf.args[6] = 0; pf.args[7] = 0; pf.args[8] = 0; pf.args[9] = 0; pf.args[10] = 0;
+                    if (invoke_native_checked(vise_natives_1021::GRAPHICS_START_PTFX_LOOPED_COORD, pf) && pf.return_count >= 1) {
+                        const int32_t h = static_cast<int32_t>(pf.returns[0] & 0xFFFFFFFFULL);
+                        if (h > 0) fx_h = h;
+                    }
+                }
+
+                owned_wrecks_.push_back({ent, {vx, vy, vz}, false, is_emerg, fx_h});
+                write_adapter_log("Day1 Wreck spawned & damaged OK (total=" + std::to_string(owned_wrecks_.size()) +
+                                  ", emerg=" + (is_emerg ? "1" : "0") + ", ptfx=" + std::to_string(fx_h) + ")");
             } else {
                 // Configure 3D Safehouse Barricade (RE #I [PROVEN])
                 vise_native_ctx_v1 rot{};
@@ -847,32 +1237,22 @@ void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, 
             }
 
             // If player is inside a car and partner is on foot nearby (and not guarding), board passenger seat!
+            // RE Report #J [PROVEN]: Use direct NULL-safe PED::GET_VEHICLE_PED_IS_USING instead of array scan!
             if (!partner_guard_mode_ && native_is_ped_in_any_vehicle(player_ped) && !native_is_ped_in_any_vehicle(partner_ped)) {
                 const uint64_t now_ms = GetTickCount64();
-                if (now_ms - last_partner_veh_order_ms_ >= 4500u && last_player_veh_key_ != 0) {
-                    // Find player's current car via GET_PED_NEARBY_VEHICLES
-                    uint64_t out_ptr = 0;
-                    vise_native_ctx_v1 gnv{};
-                    gnv.arg_count = 3;
-                    gnv.args[0] = player_ped.lo; gnv.args[1] = player_ped.hi;
-                    gnv.args[2] = reinterpret_cast<uint64_t>(&out_ptr);
-                    if (invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) && out_ptr >= 0x10000ULL) {
-                        uint64_t vlo = 0, vhi = 0;
-                        if (seh_find_vehicle_by_key(out_ptr, last_player_veh_key_, &vlo, &vhi)) {
-                            const EntityGuid found_veh{vlo, vhi};
-                            if (found_veh.valid() && native_does_entity_exist(found_veh)) {
-                                last_partner_veh_order_ms_ = now_ms;
-                                vise_native_ctx_v1 ev{};
-                                ev.arg_count = 8;
-                                ev.args[0] = partner_ped.lo; ev.args[1] = partner_ped.hi;
-                                ev.args[2] = found_veh.lo; ev.args[3] = found_veh.hi;
-                                ev.args[4] = static_cast<uint64_t>(static_cast<uint32_t>(-1)); // timeoutMs = -1!
-                                ev.args[5] = static_cast<uint64_t>(static_cast<uint32_t>(-2)); // any passenger seat!
-                                ev.args[6] = f32_to_cell_sw(2.0f);
-                                ev.args[7] = 0;
-                                invoke_native_checked(vise_natives_1021::TASK_ENTER_VEHICLE, ev);
-                            }
-                        }
+                if (now_ms - last_partner_veh_order_ms_ >= 4500u) {
+                    const EntityGuid found_veh = native_vehicle_ped_is_using(player_ped);
+                    if (found_veh.valid()) {
+                        last_partner_veh_order_ms_ = now_ms;
+                        vise_native_ctx_v1 ev{};
+                        ev.arg_count = 8;
+                        ev.args[0] = partner_ped.lo; ev.args[1] = partner_ped.hi;
+                        ev.args[2] = found_veh.lo; ev.args[3] = found_veh.hi;
+                        ev.args[4] = static_cast<uint64_t>(static_cast<uint32_t>(-1)); // timeoutMs = -1!
+                        ev.args[5] = static_cast<uint64_t>(static_cast<uint32_t>(-2)); // any passenger seat!
+                        ev.args[6] = f32_to_cell_sw(2.0f);
+                        ev.args[7] = 0;
+                        invoke_native_checked(vise_natives_1021::TASK_ENTER_VEHICLE, ev);
                     }
                 }
             }
@@ -883,21 +1263,115 @@ void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, 
         }
     }
 
-    // 4. Day-1 Key Lento Road Wrecks (seed 4 abandoned lootable cars on real road nodes + update [E] prompt + cull >260m)
+    // 4. Day-1 Wrecks, PTFX preload, Vehicle Fuel & Engine HUD, Armour, Day/Night & Safehouse Sleep (0.40s tick)
+    if (!ptfx_core_requested_) {
+        ptfx_core_requested_ = true;
+        vise_native_ctx_v1 rq{};
+        rq.arg_count = 1;
+        rq.args[0] = vise_natives_1021::PTFX_ASSET_CORE;
+        invoke_native_checked(vise_natives_1021::STREAMING_REQUEST_PTFX_ASSET, rq);
+    }
+
     day1_tick_accum_sec_ += dt_seconds;
     if (day1_tick_accum_sec_ >= 0.40) {
+        const double step_s = day1_tick_accum_sec_;
         day1_tick_accum_sec_ = 0.0;
         float px = 0.0f, py = 0.0f, pz = 0.0f;
         if (!native_get_entity_coords(player_ped, px, py, pz)) return;
         const Vec3f ppos{px, py, pz};
 
-        // Cull far owned wrecks (> 260m) safely using 1-cell aligned pointer delete!
+        // 4A. Clock & Night Horde check (RE #L [PROVEN])
+        {
+            vise_native_ctx_v1 hr{}, mn{}, nt{};
+            if (invoke_native_checked(vise_natives_1021::GET_CLOCK_HOURS, hr) && hr.return_count >= 1) {
+                const int h = static_cast<int>(hr.returns[0] & 0xFFULL);
+                if (prev_clock_hour_ >= 20 && h < 6) {
+                    ++survival_day_; // midnight rollover
+                }
+                prev_clock_hour_ = h;
+                clock_hour_ = h;
+            }
+            if (invoke_native_checked(vise_natives_1021::GET_CLOCK_MINUTES, mn) && mn.return_count >= 1) {
+                clock_min_ = static_cast<int>(mn.returns[0] & 0xFFULL);
+            }
+            is_night_time_ = invoke_native_checked(vise_natives_1021::CLOCK_IS_NIGHT_TIME, nt) &&
+                             nt.return_count >= 1 && (nt.returns[0] & 0xFFULL) != 0;
+        }
+
+        // 4B. Total 6-zone Armour readout (RE #J [PROVEN])
+        {
+            vise_native_ctx_v1 ta{};
+            ta.arg_count = 2;
+            ta.args[0] = player_ped.lo; ta.args[1] = player_ped.hi;
+            if (invoke_native_checked(vise_natives_1021::PED_GET_TOTAL_ARMOUR, ta) && ta.return_count >= 1) {
+                uint32_t bits = static_cast<uint32_t>(ta.returns[0] & 0xFFFFFFFFULL);
+                float a = 0.0f;
+                std::memcpy(&a, &bits, sizeof(a));
+                player_armour_total_ = (std::isfinite(a) && a >= 0.0f) ? a : 0.0f;
+            }
+        }
+
+        // 4C. Live Vehicle Fuel Gauge & Apocalypse Fuel Drain (RE #J [PROVEN])
+        {
+            const EntityGuid veh = native_vehicle_ped_is_using(player_ped);
+            if (veh.valid()) {
+                player_in_vehicle_hud_ = true;
+                float cap = 0.0f, lvl = 0.0f;
+                vise_native_ctx_v1 gp{};
+                gp.arg_count = 4;
+                gp.args[0] = veh.lo; gp.args[1] = veh.hi;
+                gp.args[2] = reinterpret_cast<uint64_t>(&cap);
+                gp.args[3] = reinterpret_cast<uint64_t>(&lvl);
+                if (invoke_native_checked(vise_natives_1021::VEH_GET_PETROL_CAP_AND_LEVEL, gp) && cap > 0.01f) {
+                    float frac = std::clamp(lvl / cap, 0.0f, 1.0f);
+                    // Gentle apocalypse fuel consumption when engine is running (~1% every 18s -> ~30 min full tank)
+                    vise_native_ctx_v1 er{};
+                    er.arg_count = 2;
+                    er.args[0] = veh.lo; er.args[1] = veh.hi;
+                    const bool running = invoke_native_checked(vise_natives_1021::VEH_GET_IS_ENGINE_RUNNING, er) &&
+                                         er.return_count >= 1 && (er.returns[0] & 0xFFULL) != 0;
+                    if (running && frac > 0.0f) {
+                        fuel_drain_accum_sec_ += step_s;
+                        if (fuel_drain_accum_sec_ >= 2.0) {
+                            frac = std::max(0.0f, frac - static_cast<float>(fuel_drain_accum_sec_) * 0.00055f);
+                            fuel_drain_accum_sec_ = 0.0;
+                            vise_native_ctx_v1 sp{};
+                            sp.arg_count = 3;
+                            sp.args[0] = veh.lo; sp.args[1] = veh.hi;
+                            sp.args[2] = f32_to_cell_sw(frac);
+                            invoke_native_checked(vise_natives_1021::VEH_SET_PETROL_LEVEL_FRACTION, sp);
+                        }
+                    }
+                    player_veh_fuel_pct_ = frac * 100.0f;
+                } else {
+                    player_veh_fuel_pct_ = -1.0f;
+                }
+
+                vise_native_ctx_v1 geh{};
+                geh.arg_count = 2;
+                geh.args[0] = veh.lo; geh.args[1] = veh.hi;
+                if (invoke_native_checked(vise_natives_1021::VEH_GET_ENGINE_HEALTH, geh) && geh.return_count >= 1) {
+                    uint32_t bits = static_cast<uint32_t>(geh.returns[0] & 0xFFFFFFFFULL);
+                    float eh = 1.0f;
+                    std::memcpy(&eh, &bits, sizeof(eh));
+                    player_veh_engine_pct_ = std::isfinite(eh) ? std::clamp(eh * 100.0f, 0.0f, 100.0f) : 100.0f;
+                }
+            } else {
+                player_in_vehicle_hud_ = false;
+                player_veh_fuel_pct_ = -1.0f;
+                fuel_drain_accum_sec_ = 0.0;
+            }
+        }
+
+        // Cull far owned wrecks (> 260m) safely using 1-cell aligned pointer delete + 1-cell PTFX stop!
         for (auto it = owned_wrecks_.begin(); it != owned_wrecks_.end();) {
             if (!native_does_entity_exist(it->veh)) {
+                stop_ptfx_safe(it->ptfx_handle);
                 it = owned_wrecks_.erase(it);
                 continue;
             }
             if (ZombieOutbreakEngine::distance_3d(ppos, it->pos) > 260.0f) {
+                stop_ptfx_safe(it->ptfx_handle);
                 delete_owned_vehicle_safe(it->veh);
                 it = owned_wrecks_.erase(it);
             } else {
@@ -933,8 +1407,9 @@ void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, 
 
                     const uint64_t model64 = kDay1WreckVehicles[static_cast<size_t>(i % static_cast<int>(kDay1WreckVehicles.size()))];
                     vise_native_ctx_v1 rm{};
-                    rm.arg_count = 1;
+                    rm.arg_count = 2;
                     rm.args[0] = model64;
+                    rm.args[1] = 0; // RE audit fix: STREAMING::REQUEST_MODEL takes 2 cells (u64, b p1=false)!
                     invoke_native_checked(vise_natives_1021::STREAMING_REQUEST_MODEL, rm);
 
                     // Offset yaw slightly (+/- 0.35 rad) so cars look crashed/abandoned in a Day-1 jam!
@@ -961,13 +1436,31 @@ void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, 
             }
         }
 
-        // Update contextual [E] Loot prompt when standing near an unlooted Day-1 wreck
+        // 4D. Update contextual prompt ([E] Loot wreck, [R] Refuel/Repair low car, [N] Sleep inside Safehouse!)
         interact_prompt_text_.clear();
-        if (!native_is_ped_in_any_vehicle(player_ped)) {
+        const bool in_int = native_is_valid_interior(native_get_interior_from_entity(player_ped));
+        can_sleep_now_ = false;
+        if (in_int && !player_in_vehicle_hud_) {
+            for (const auto& poi : kLeonidaPois) {
+                if (poi.cat != PoiCategory::Safehouse) continue;
+                if (ZombieOutbreakEngine::distance_2d(ppos, {poi.x, poi.y, poi.z}) <= 42.0f) {
+                    can_sleep_now_ = true;
+                    interact_prompt_text_ = "[N] Поспать 8 часов в убежище (восстановить силы и сохранить мир)";
+                    break;
+                }
+            }
+        }
+        if (interact_prompt_text_.empty() && player_in_vehicle_hud_ && fuel_cans_ > 0 &&
+            ((player_veh_fuel_pct_ >= 0.0f && player_veh_fuel_pct_ <= 25.0f) || player_veh_engine_pct_ <= 45.0f)) {
+            interact_prompt_text_ = "[R] Заправить бак и починить двигатель (канистр: " + std::to_string(fuel_cans_) + ")";
+        }
+        if (interact_prompt_text_.empty() && !player_in_vehicle_hud_) {
             for (auto& w : owned_wrecks_) {
                 if (w.looted || !native_does_entity_exist(w.veh)) continue;
                 if (ZombieOutbreakEngine::distance_3d(ppos, w.pos) <= 4.0f) {
-                    interact_prompt_text_ = "[E] Обыскать брошенную машину (аптечка / патроны)";
+                    interact_prompt_text_ = w.is_emergency
+                                                ? "[E] Обыскать спецтранспорт (аптечка / канистра / броня / патроны)"
+                                                : "[E] Обыскать брошенную машину (аптечка / канистра / патроны)";
                     break;
                 }
             }

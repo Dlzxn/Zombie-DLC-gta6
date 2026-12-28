@@ -680,11 +680,14 @@ bool ViseGameAdapter::native_is_valid_interior(int32_t interior_id) const {
 
 bool ViseGameAdapter::native_is_ped_in_any_vehicle(EntityGuid e) const {
     if (!e.valid()) return false;
+    // RE audit fix: PED::IS_PED_IN_ANY_VEHICLE takes 5 cells (Ped(2), b, b, b) -> b!
     vise_native_ctx_v1 ctx{};
-    ctx.arg_count = 3;
+    ctx.arg_count = 5;
     ctx.args[0] = e.lo;
     ctx.args[1] = e.hi;
     ctx.args[2] = 0;
+    ctx.args[3] = 0;
+    ctx.args[4] = 0;
     return invoke_native_checked(vise_natives_1021::IS_PED_IN_ANY_VEHICLE, ctx) &&
            ctx.return_count >= 1 && ctx.returns[0] != 0;
 }
@@ -1627,7 +1630,8 @@ void ViseGameAdapter::shutdown() {
         host_ = nullptr;
         return;
     }
-    // Clean up Key Lento radar blips, Day-1 wrecks/barricades, restore traffic/law caps & city lights when leaving Zombie Mode!
+    // Clean up GPS POI, Key Lento radar blips, Day-1 wrecks/barricades, restore traffic/law caps & city lights!
+    clear_active_gps_poi();
     cleanup_day1_wrecks_and_barricades();
     restore_vanilla_traffic_and_law();
     remove_keylento_survival_blips();
@@ -1939,7 +1943,8 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
 }
 
 ExitResult ViseGameAdapter::exit_zombie_world() {
-    // Clean up Key Lento radar blips, Day-1 wrecks/barricades, restore traffic/law caps & city lights when leaving Zombie Mode!
+    // Clean up GPS POI, Key Lento radar blips, Day-1 wrecks/barricades, restore traffic/law caps & city lights!
+    clear_active_gps_poi();
     cleanup_day1_wrecks_and_barricades();
     restore_vanilla_traffic_and_law();
     remove_keylento_survival_blips();
@@ -2028,9 +2033,35 @@ void ViseGameAdapter::poll_xinput_gamepad() {
     if (pressed & XINPUT_GAMEPAD_B) pending_inputs_.push_back(UiInput::Back);
 }
 
+void ViseGameAdapter::mirror_pause_ui_to_hud_snapshot_no_natives(const std::string& instant_notice) {
+    // STRICTLY ZERO native calls — 100% safe to invoke from on_key / on_pause_select / on_pause_command!
+    std::lock_guard<std::mutex> lk(hud_mu_);
+    if (fsm_) {
+        hud_snap_.state = fsm_->state();
+        hud_snap_.slots = fsm_->cached_slots();
+        hud_snap_.active_slot = fsm_->active_slot().value_or(0);
+    }
+    hud_snap_.overlay_visible = overlay_open_;
+    hud_snap_.clean_exit_confirm = pending_clean_exit_confirm_;
+    hud_snap_.cursor_index = cursor_index_;
+    hud_snap_.pause_tab = pause_tab_;
+    hud_snap_.show_world_markers = show_world_markers_;
+    hud_snap_.show_infection_hud = show_infection_hud_;
+    hud_snap_.scorched_zombies = scorched_zombies_;
+    hud_snap_.city_blackout = city_blackout_;
+    hud_snap_.weather_preset = weather_preset_;
+    hud_snap_.test_panel_open = test_panel_open_ && !overlay_open_ && (hud_snap_.state == MenuState::InWorld);
+    if (!show_world_markers_) {
+        hud_snap_.zombie_markers.clear();
+    }
+    if (!instant_notice.empty()) {
+        hud_snap_.notice = instant_notice;
+    }
+}
+
 void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_return_to_pause_entry) {
-    // Runs directly on the key/UI callback thread so GTA VI's native Pause Menu works at 60 FPS
-    // even while game script ticks (`on_tick`) are suspended by the engine!
+    // Guarded by fsm_mu_ so on_key / on_pause_command NEVER race with on_tick on fsm_ or menu fields!
+    std::lock_guard<std::recursive_mutex> fsm_lk(fsm_mu_);
     if (!fsm_ || !overlay_open_ || fsm_->state() != MenuState::PauseMenu) return;
 
     auto release_pause_ownership = [&]() {
@@ -2139,38 +2170,23 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
     }
 
     // Immediately mirror UI state into hud_snap_ (ZERO native calls — 100% thread-safe while paused!)
-    {
-        std::lock_guard<std::mutex> lk(hud_mu_);
-        hud_snap_.state = fsm_->state();
-        hud_snap_.overlay_visible = overlay_open_;
-        hud_snap_.cursor_index = cursor_index_;
-        hud_snap_.pause_tab = pause_tab_;
-        hud_snap_.show_world_markers = show_world_markers_;
-        hud_snap_.show_infection_hud = show_infection_hud_;
-        hud_snap_.scorched_zombies = scorched_zombies_;
-        hud_snap_.city_blackout = city_blackout_;
-        hud_snap_.weather_preset = weather_preset_;
-        hud_snap_.test_panel_open = test_panel_open_ && !overlay_open_ && (hud_snap_.state == MenuState::InWorld);
-        if (!show_world_markers_) {
-            hud_snap_.zombie_markers.clear();
-        }
-        if (!instant_notice.empty()) {
-            hud_snap_.notice = instant_notice;
-        }
-    }
+    mirror_pause_ui_to_hud_snapshot_no_natives(instant_notice);
 }
 
 void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers) {
     if (!down || (modifiers & VISE_KEY_MOD_REPEAT)) return;
 
-    // Immediate Pause Menu navigation even when GTA VI script ticks are paused!
-    if (overlay_open_ && fsm_ && fsm_->state() == MenuState::PauseMenu) {
-        if (vk_code == VK_LEFT || vk_code == 'A' || vk_code == 'Q') { handle_pause_menu_key_immediate(UiInput::Left, false); return; }
-        if (vk_code == VK_RIGHT || vk_code == 'D' || vk_code == 'E') { handle_pause_menu_key_immediate(UiInput::Right, false); return; }
-        if (vk_code == VK_UP || vk_code == 'W') { handle_pause_menu_key_immediate(UiInput::Up, false); return; }
-        if (vk_code == VK_DOWN || vk_code == 'S') { handle_pause_menu_key_immediate(UiInput::Down, false); return; }
-        if (vk_code == VK_RETURN || vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept, false); return; }
-        if (vk_code == VK_ESCAPE || vk_code == VK_BACK || vk_code == VK_F6) { handle_pause_menu_key_immediate(UiInput::Back, false); return; }
+    // Immediate Pause Menu navigation even when GTA VI script ticks are paused (guarded by fsm_mu_)!
+    {
+        std::lock_guard<std::recursive_mutex> fsm_lk(fsm_mu_);
+        if (overlay_open_ && fsm_ && fsm_->state() == MenuState::PauseMenu) {
+            if (vk_code == VK_LEFT || vk_code == 'A' || vk_code == 'Q') { handle_pause_menu_key_immediate(UiInput::Left, false); return; }
+            if (vk_code == VK_RIGHT || vk_code == 'D' || vk_code == 'E') { handle_pause_menu_key_immediate(UiInput::Right, false); return; }
+            if (vk_code == VK_UP || vk_code == 'W') { handle_pause_menu_key_immediate(UiInput::Up, false); return; }
+            if (vk_code == VK_DOWN || vk_code == 'S') { handle_pause_menu_key_immediate(UiInput::Down, false); return; }
+            if (vk_code == VK_RETURN || vk_code == VK_SPACE) { handle_pause_menu_key_immediate(UiInput::Accept, false); return; }
+            if (vk_code == VK_ESCAPE || vk_code == VK_BACK || vk_code == VK_F6) { handle_pause_menu_key_immediate(UiInput::Back, false); return; }
+        }
     }
 
     std::lock_guard<std::mutex> lk(input_mu_);
@@ -2239,6 +2255,24 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
         return;
     }
 
+    // R refuels + partially repairs player's current vehicle using 1 jerrycan/toolkit (RE #J)
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'R') {
+        pending_inputs_.push_back(UiInput::RefuelOrRepairVehicle);
+        return;
+    }
+
+    // N sleeps +8 hours safely inside a safehouse interior (RE #L CLOCK::ADD_TO_CLOCK_TIME without SKIP_TIME)
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'N') {
+        pending_inputs_.push_back(UiInput::SleepInSafehouse);
+        return;
+    }
+
+    // G cycles GPS route to the nearest Leonida POI (Safehouse / Medical / 24-7 & Gas / Police & Arms, RE #L)
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'G') {
+        pending_inputs_.push_back(UiInput::CycleGpsPoi);
+        return;
+    }
+
     // F9 triggers an on-demand nearby outbreak wave for live playtesting
     if (!overlay_open_ && !test_panel_open_ && vk_code == VK_F9) {
         pending_inputs_.push_back(UiInput::TriggerTestOutbreak);
@@ -2254,12 +2288,15 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
 }
 
 int32_t ViseGameAdapter::on_pause_select(vise_handle_t entry) {
+    // Runs on GTA VI UI/pause thread: NEVER call publish_hud_snapshot() (which invokes game natives)!
+    std::lock_guard<std::recursive_mutex> fsm_lk(fsm_mu_);
     if (!fsm_) return 0;
     test_panel_open_ = false;
     overlay_open_ = true;
     pending_clean_exit_confirm_ = false;
     if (fsm_->state() == MenuState::InWorld) {
         fsm_->open_pause();
+        pause_tab_ = 0;
         cursor_index_ = 0;
     } else if (fsm_->state() == MenuState::MainMenu) {
         fsm_->select_zombie_mode_from_main();
@@ -2270,11 +2307,12 @@ int32_t ViseGameAdapter::on_pause_select(vise_handle_t entry) {
         pause_page_owned_ = true;
     }
     write_adapter_log("Pause entry selected -> state=" + std::to_string(static_cast<int>(fsm_->state())));
-    publish_hud_snapshot();
+    mirror_pause_ui_to_hud_snapshot_no_natives("");
     return 1;
 }
 
 int32_t ViseGameAdapter::on_pause_command(vise_handle_t /*entry*/, const vise_pause_command_v1* command) {
+    std::lock_guard<std::recursive_mutex> fsm_lk(fsm_mu_);
     if (!overlay_open_) return 0;
     // Consume pause commands while ZombieMode settings page is active so game campaign actions never fire underneath!
     if (command && command->kind == 1) {
@@ -2410,6 +2448,18 @@ void ViseGameAdapter::process_ui_inputs() {
         }
         if (ev == UiInput::PlaceBarricade) {
             handle_place_barricade();
+            continue;
+        }
+        if (ev == UiInput::RefuelOrRepairVehicle) {
+            handle_refuel_or_repair_vehicle();
+            continue;
+        }
+        if (ev == UiInput::SleepInSafehouse) {
+            handle_sleep_in_safehouse();
+            continue;
+        }
+        if (ev == UiInput::CycleGpsPoi) {
+            handle_cycle_gps_poi();
             continue;
         }
         if (ev == UiInput::OpenEntry) {
@@ -2804,14 +2854,14 @@ void ViseGameAdapter::advance_world_load(double dt_seconds) {
             apply_character_state(partner_ped, partner_target, !partner_target.in_interior);
         }
 
-        // Apply saved game clock (4-cell ABI: hour, min, sec, skipTime=true)
+        // Apply saved game clock (RE #L [PROVEN]: bTriggerSkipTimeEvent=false avoids firing story SKIP_TIME event!)
         const int32_t clamped_min = std::max(0, std::min(1439, target_time_min));
         vise_native_ctx_v1 clk{};
         clk.arg_count = 4;
         clk.args[0] = static_cast<uint64_t>(clamped_min / 60);
         clk.args[1] = static_cast<uint64_t>(clamped_min % 60);
         clk.args[2] = 0;
-        clk.args[3] = 1; // skipTime
+        clk.args[3] = 0; // bTriggerSkipTimeEvent = false!
         invoke_native_checked(vise_natives_1021::SET_CLOCK_TIME, clk);
 
         // Keep ped frozen through VerifyingReadiness until collisions at target are confirmed loaded!
@@ -3007,6 +3057,7 @@ void ViseGameAdapter::monitor_in_world_events() {
 }
 
 void ViseGameAdapter::on_tick(double dt_seconds) {
+    std::lock_guard<std::recursive_mutex> fsm_lk(fsm_mu_);
     ++tick_count_;
     sync_boot_gate_selection();
     if (tick_count_ == 1) {
@@ -3128,7 +3179,18 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.partner_status = partner_status_text_;
     s.pause_tab = pause_tab_;
     s.active_slot = fsm_->active_slot().value_or(0);
+    s.clean_exit_confirm = pending_clean_exit_confirm_;
     s.active_hero_name = (cur_hero == HeroId::Lucia) ? "Люсия" : "Джейсон";
+    s.in_vehicle = player_in_vehicle_hud_;
+    s.veh_fuel_pct = player_veh_fuel_pct_;
+    s.veh_engine_pct = player_veh_engine_pct_;
+    s.fuel_cans = fuel_cans_;
+    s.hero_armour_total = player_armour_total_;
+    s.is_night_time = is_night_time_;
+    s.clock_hour = clock_hour_;
+    s.clock_min = clock_min_;
+    s.survival_day = survival_day_;
+    s.gps_target_label = gps_target_label_;
     if (natives_capable_) {
         float px = 0.0f, py = 0.0f, pz = 0.0f;
         if (native_get_entity_coords(native_player_ped(), px, py, pz)) {
@@ -3376,33 +3438,82 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                      12.5f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.82f, 0.90f, 0.84f, 0.92f);
         }
 
-        // Compact survival status pill (bottom-right)
+        // Compact survival status pill (bottom-right: Medkits, Cans, Day/Night Clock, Armour, Noise, Partner & GPS)
         if (snap.show_infection_hud) {
-            const float pw = 310.0f * sc;
-            const float ph = 54.0f * sc;
+            const float pw = 356.0f * sc;
+            const float ph = snap.gps_target_label.empty() ? (74.0f * sc) : (94.0f * sc);
             const float px = vw - pw - 28.0f * sc;
             const float py = vh - ph - 28.0f * sc;
-            draw->draw_rect(draw->ctx, px, py, pw, ph, 0.08f, 0.09f, 0.12f, 0.82f, 6.0f * sc);
-            char stbuf[96]{};
-            std::snprintf(stbuf, sizeof(stbuf), "Аптечки: %d [H]  •  Зомби: %d",
-                          snap.zombie_stats.medkits, snap.zombie_stats.active_zombies);
-            draw_str(px + 12.0f * sc, py + 9.0f * sc, stbuf, 15.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
-                     0.92f, 0.94f, 0.97f, 0.96f);
+            draw->draw_rect(draw->ctx, px, py, pw, ph, 0.07f, 0.09f, 0.12f, 0.85f, 6.0f * sc);
+            if (snap.is_night_time && draw->draw_rect_outline) {
+                draw->draw_rect_outline(draw->ctx, px, py, pw, ph, 0.92f, 0.24f, 0.28f, 0.78f, 6.0f * sc, 1.3f * sc);
+            }
+            char day_hdr[128]{};
+            std::snprintf(day_hdr, sizeof(day_hdr), "%s %d  •  %02d:%02d  •  %s",
+                          snap.is_night_time ? "НОЧЬ (ОПАСНО)" : "ДЕНЬ",
+                          snap.survival_day, snap.clock_hour, snap.clock_min,
+                          snap.active_district.empty() ? "Key Lento" : snap.active_district.c_str());
+            draw_str(px + 12.0f * sc, py + 7.0f * sc, day_hdr, 12.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                     snap.is_night_time ? 0.98f : 0.94f,
+                     snap.is_night_time ? 0.36f : 0.86f,
+                     snap.is_night_time ? 0.36f : 0.56f, 0.98f);
 
-            // Subtle noise bar + settings/test hint
+            char stbuf[128]{};
+            if (snap.hero_armour_total > 1.0f) {
+                std::snprintf(stbuf, sizeof(stbuf), "Апт:%d [H] • Кан:%d [R] • Броня:%.0f • З:%d",
+                              snap.zombie_stats.medkits, snap.fuel_cans, snap.hero_armour_total, snap.zombie_stats.active_zombies);
+            } else {
+                std::snprintf(stbuf, sizeof(stbuf), "Аптечки:%d [H] • Канистры:%d [R] • Зомби:%d",
+                              snap.zombie_stats.medkits, snap.fuel_cans, snap.zombie_stats.active_zombies);
+            }
+            draw_str(px + 12.0f * sc, py + 26.0f * sc, stbuf, 14.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
+                     0.92f, 0.95f, 0.98f, 0.96f);
+
+            // Subtle noise bar + partner/controls hint
             const float nx = px + 12.0f * sc;
-            const float ny = py + 34.0f * sc;
-            const float nw = 84.0f * sc;
+            const float ny = py + 52.0f * sc;
+            const float nw = 78.0f * sc;
             const float nh = 6.0f * sc;
             draw->draw_rect(draw->ctx, nx, ny, nw, nh, 1.0f, 1.0f, 1.0f, 0.16f, 2.0f * sc);
             const float nl = std::clamp(snap.zombie_stats.player_noise_level, 0.05f, 1.0f);
             draw->draw_rect(draw->ctx, nx, ny, nw * nl, nh,
                             nl > 0.7f ? 0.95f : 0.85f, nl > 0.7f ? 0.35f : 0.78f, 0.30f, 0.92f, 2.0f * sc);
-            draw_str(nx + nw + 10.0f * sc, py + 29.0f * sc,
+            draw_str(nx + nw + 10.0f * sc, py + 47.0f * sc,
                      snap.partner_status.empty()
-                         ? std::string("[F7] Герой • [K] Баррикада • [F6]")
-                         : (snap.partner_status + " • [F7] Герой"),
-                     12.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.80f, 0.78f, 0.90f);
+                         ? std::string("[G] GPS • [F7] Герой • [F6] Меню")
+                         : (snap.partner_status + " • [G] GPS • [F6]"),
+                     12.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.82f, 0.78f, 0.92f);
+
+            if (!snap.gps_target_label.empty()) {
+                draw_str(px + 12.0f * sc, py + 69.0f * sc, "GPS [G]: " + snap.gps_target_label,
+                         12.5f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.42f, 0.96f, 0.62f, 0.96f);
+            }
+
+            // Live Vehicle Fuel & Engine Health bar (RE #J [PROVEN]) when inside a car!
+            if (snap.in_vehicle && snap.veh_fuel_pct >= 0.0f) {
+                const float fw = 248.0f * sc;
+                const float fh = 54.0f * sc;
+                const float fx = px - fw - 14.0f * sc;
+                const float fy = vh - fh - 28.0f * sc;
+                const bool low_f = (snap.veh_fuel_pct <= 20.0f);
+                draw->draw_rect(draw->ctx, fx, fy, fw, fh, 0.07f, 0.09f, 0.12f, 0.86f, 6.0f * sc);
+                if (low_f && draw->draw_rect_outline) {
+                    draw->draw_rect_outline(draw->ctx, fx, fy, fw, fh, 0.96f, 0.34f, 0.22f, 0.95f, 6.0f * sc, 1.5f * sc);
+                }
+                char ftxt[80]{};
+                std::snprintf(ftxt, sizeof(ftxt), "БАК: %.0f%%   •   ДВИГ: %.0f%%",
+                              snap.veh_fuel_pct, snap.veh_engine_pct);
+                draw_str(fx + 12.0f * sc, fy + 8.0f * sc, ftxt, 13.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         low_f ? 0.98f : 0.92f, low_f ? 0.42f : 0.94f, low_f ? 0.30f : 0.96f, 1.0f);
+                const float bbx = fx + 12.0f * sc;
+                const float bby = fy + 31.0f * sc;
+                const float bbw = fw - 24.0f * sc;
+                draw->draw_rect(draw->ctx, bbx, bby, bbw, 7.0f * sc, 1.0f, 1.0f, 1.0f, 0.16f, 3.0f * sc);
+                draw->draw_rect(draw->ctx, bbx, bby, bbw * std::clamp(snap.veh_fuel_pct / 100.0f, 0.0f, 1.0f), 7.0f * sc,
+                                low_f ? 0.95f : 0.96f, low_f ? 0.28f : 0.74f, low_f ? 0.20f : 0.22f, 0.98f, 3.0f * sc);
+                draw_str(fx + 12.0f * sc, fy + 40.0f * sc, "[R] Заправить и починить", 11.0f * sc,
+                         VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.76f, 0.84f, 0.90f);
+            }
         }
 
         // Contextual [E] Day-1 Wreck Looting prompt (bottom-center)
@@ -3522,7 +3633,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
     }
 
     // 3A. Full-Screen Native GTA VI Style Save/Load & Pause Menu (when in PauseMenu!)
-    if (snap.state == MenuState::PauseMenu && !pending_clean_exit_confirm_) {
+    if (snap.state == MenuState::PauseMenu && !snap.clean_exit_confirm) {
         // Full-screen dark translucent GTA VI Pause backdrop
         draw->draw_rect(draw->ctx, 0.0f, 0.0f, vw, vh, 0.03f, 0.04f, 0.06f, 0.88f, 0.0f);
         if (draw->draw_rect_gradient) {
@@ -3818,25 +3929,28 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             draw->draw_rect(draw->ctx, pad_x, body_y, cw, body_h, 0.07f, 0.09f, 0.12f, 0.88f, 6.0f * sc);
             draw_str(pad_x + 32.0f * sc, body_y + 24.0f * sc, "УПРАВЛЕНИЕ ЗОМБИ-DLC",
                      26.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.42f, 0.96f, 0.58f, 1.0f);
-            static constexpr const char* kKeys[9][2] = {
-                {"[H]", "Использовать аптечку — полностью обнуляет зелёную шкалу укусов и лечит героя"},
+            static constexpr const char* kKeys[12][2] = {
+                {"[H]", "Использовать аптечку — обнуляет зелёную шкалу укусов, лечит HP и выносливость"},
+                {"[E]", "Обыскать брошенную машину Дня 1 (аптечка, канистра, патроны; спецтранспорт даёт броню)"},
+                {"[R]", "В машине: заправить бак (+45%) и починить двигатель и шины из канистры/ремкомплекта"},
+                {"[G]", "GPS-маршрут к ближайшему POI Леониды (Убежище -> Больница -> 24/7 -> Полиция/Оружие)"},
+                {"[N]", "Внутри убежища: поспать 8 часов (восстановить силы, переждать ночь и сохранить мир)"},
                 {"[F7]", "Переключить активного героя (Джейсон <-> Люсия); прошлый герой становится напарником"},
                 {"[B]", "Команда напарнику: «Охранять позицию» <-> «Следовать за мной»"},
-                {"[E]", "Обыскать брошенную машину Дня 1 (открывает багажник: +1 аптечка и +24 патрона)"},
-                {"[K]", "Поставить 3D-баррикаду перед собой (до 6 штук с коллизией)"},
+                {"[K]", "Поставить 3D-баррикаду перед собой (до 6 штук с физической коллизией)"},
                 {"[L]", "Запереть или отпереть ближайшую дверь убежища / магазина 24/7"},
                 {"[F5]", "Открыть / закрыть интерактивную панель тестов зомби"},
                 {"[F6]", "Открыть / закрыть это меню сохранений и настроек Зомби-DLC"},
                 {"[F8]", "Диагностическая телеметрия и дамп клипсетов в vise.log"},
             };
-            float ky = body_y + 76.0f * sc;
-            for (int i = 0; i < 9; ++i) {
-                draw->draw_rect(draw->ctx, pad_x + 32.0f * sc, ky, 76.0f * sc, 34.0f * sc, 0.14f, 0.22f, 0.18f, 0.95f, 4.0f * sc);
-                draw_str(pad_x + 70.0f * sc, ky + 6.0f * sc, kKeys[i][0], 16.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+            float ky = body_y + 66.0f * sc;
+            for (int i = 0; i < 12; ++i) {
+                draw->draw_rect(draw->ctx, pad_x + 32.0f * sc, ky, 72.0f * sc, 30.0f * sc, 0.14f, 0.22f, 0.18f, 0.95f, 4.0f * sc);
+                draw_str(pad_x + 68.0f * sc, ky + 5.0f * sc, kKeys[i][0], 15.5f * sc, VISE_TEXT_WEIGHT_BOLD,
                          0.44f, 0.98f, 0.62f, 1.0f, VISE_TEXT_ALIGN_CENTER);
-                draw_str(pad_x + 128.0f * sc, ky + 7.0f * sc, kKeys[i][1], 17.5f * sc, VISE_TEXT_WEIGHT_REGULAR,
+                draw_str(pad_x + 122.0f * sc, ky + 5.0f * sc, kKeys[i][1], 16.0f * sc, VISE_TEXT_WEIGHT_REGULAR,
                          0.90f, 0.93f, 0.96f, 1.0f);
-                ky += 46.0f * sc;
+                ky += 38.0f * sc;
             }
         }
 
@@ -3890,7 +4004,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
         cy += h + 3.0f * sc;
     };
 
-    if (pending_clean_exit_confirm_) {
+    if (snap.clean_exit_confirm) {
         draw_str(mx, cy, "Сохранение подтверждено.", 22.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.55f, 0.95f, 0.62f, 1.0f);
         cy += 38.0f * sc;
         draw_row(0, "Закрыть игру", "Штатное завершение процесса без потери сохранений");
