@@ -154,7 +154,14 @@ void ViseGameAdapter::reset_safehouse_systems() {
 
 bool ViseGameAdapter::load_safehouse_kv(const std::string& kv) {
     if (kv.empty()) return false;
-    if (!safehouse_) safehouse_ = std::make_shared<SafehouseBridgeState>();
+    if (!safehouse_) {
+        safehouse_ = std::make_shared<SafehouseBridgeState>();
+        SafehouseConfig cfg{};
+        // Center on Jason's open front yard (player spawns at -2350.0, -5536.6, 7.10),
+        // NOT inside the house roof/foundation at (-2351.6, -5522.8, 8.40).
+        cfg.anchor = SafehouseVec3{-2350.0f, -5534.0f, 7.10f};
+        safehouse_->engine.configure(cfg);
+    }
     const bool ok = safehouse_->engine.deserialize_kv(kv);
     if (ok) {
         // Runtime handles are always empty after reset_survival_world_systems().
@@ -279,7 +286,11 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
 
     if (!safehouse_) {
         safehouse_ = std::make_shared<SafehouseBridgeState>();
-        // Give starter materials matching InventoryEngine (4 wood, 2 metal total) so Tier 0->1 is immediately buildable at Jason's House!
+        SafehouseConfig cfg{};
+        // Center on Jason's open front yard (player spawns at -2350.0, -5536.6, 7.10),
+        // NOT inside the house roof/foundation at (-2351.6, -5522.8, 8.40).
+        cfg.anchor = SafehouseVec3{-2350.0f, -5534.0f, 7.10f};
+        safehouse_->engine.configure(cfg);
         safehouse_->engine.add_scavenged_materials(2, 1, 0, 0);
     }
     SafehouseBridgeState& st = *safehouse_;
@@ -291,14 +302,30 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
     if (!native_get_entity_coords(player_ped, px, py, pz)) return;
     const SafehouseVec3 player_pos{px, py, pz};
 
-    // Ensure Jason's House ALWAYS starts visibly fortified (Tier 1 pandemic starter perimeter) on Day 1!
-    // Players can still upgrade further to Tier 2 & Tier 3 via workbench or [U] Build menu.
-    if (eng.state().tier == SafehouseTier::Tier0) {
-        const SafehouseCost c1 = SafehouseFortificationEngine::upgrade_cost(SafehouseTier::Tier1);
-        eng.add_scavenged_materials(c1.wood_scrap, c1.metal_scrap, c1.fuel_cans, 0);
+    // Ensure Jason's House ALWAYS starts visibly fortified on Day 1 (Tier 2 pandemic perimeter:
+    // 4 concrete barriers, 2 road barricades, burning fire barrel, generator, worklight, med table,
+    // storage crates & wood planks — 18 visible props right in front of Jason's House!).
+    // Tier 3 (Fortress: 30 props with chainlink fence, sandbags, light tower, ammo/weapon tables) remains upgradeable.
+    if (static_cast<int>(eng.state().tier) < static_cast<int>(SafehouseTier::Tier2)) {
         std::vector<SafehouseCommand> init_cmds;
-        if (eng.try_upgrade_tier(SafehouseTier::Tier1, eng.config().anchor, init_cmds)) {
-            write_adapter_log("SafehouseFortification auto-initialized to Tier 1 pandemic perimeter at Jason's House!");
+        if (eng.state().tier == SafehouseTier::Tier0) {
+            const SafehouseCost c1 = SafehouseFortificationEngine::upgrade_cost(SafehouseTier::Tier1);
+            eng.add_scavenged_materials(c1.wood_scrap, c1.metal_scrap, c1.fuel_cans, 0);
+            (void)eng.try_upgrade_tier(SafehouseTier::Tier1, eng.config().anchor, init_cmds);
+        }
+        if (eng.state().tier == SafehouseTier::Tier1 && eng.state().active_props > 0u) {
+            const SafehouseCost c2 = SafehouseFortificationEngine::upgrade_cost(SafehouseTier::Tier2);
+            eng.add_scavenged_materials(c2.wood_scrap, c2.metal_scrap, c2.fuel_cans, 0);
+            SafehouseVec3 upgrade_pos = eng.config().anchor;
+            for (uint32_t i = 0; i < eng.segment_count(); ++i) {
+                if (eng.segments()[i].role == SafehousePropRole::StorageCrate) {
+                    upgrade_pos = eng.segments()[i].pos;
+                    break;
+                }
+            }
+            if (eng.try_upgrade_tier(SafehouseTier::Tier2, upgrade_pos, init_cmds)) {
+                write_adapter_log("SafehouseFortification auto-initialized to Tier 2 pandemic perimeter (18 visible props at Jason's front yard)!");
+            }
         }
     }
 
@@ -336,12 +363,12 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
         vise_native_ctx_v1 ground{};
         ground.arg_count = 4;
         ground.args[0] = sh_pack_xy(ax, ay);
-        ground.args[1] = sh_pack_xy(az + 14.0f, 0.0f); // Probe high above roof/slope so yard terrain is NEVER missed!
+        ground.args[1] = sh_pack_xy(az + 2.8f, 0.0f); // Probe from yard height (NEVER +14m which hits roofs!)
         ground.args[2] = reinterpret_cast<uint64_t>(&gz);
         ground.args[3] = reinterpret_cast<uint64_t>(&normal);
         if (invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, ground) &&
             ground.return_count >= 1 && (ground.returns[0] & 0xFFULL) != 0 &&
-            std::isfinite(gz) && std::fabs(gz - az) <= 18.0f) {
+            std::isfinite(gz) && std::fabs(gz - az) <= 3.5f) {
             ground_ok = true;
             yard_ground_z = gz;
         }
@@ -480,20 +507,20 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
         if (rt.entity_live || rt.spawn_queued) return false;
         if (cmd.model_hash == 0ULL) return false;
 
-        // Ground snap probe from +14m above yard so sloped terrain/porches NEVER miss ground!
-        // Falls back to yard_ground_z after 2 retries (OBJ_PLACE_ON_GROUND snaps cleanly post-spawn).
+        // Ground snap probe from +2.8m above yard level (NEVER +14m which hits house roofs,
+        // and clamp within ±3.5m of yard Z so props NEVER spawn 5m underground!).
         float gz = cmd.pos.z;
         ShVec3 normal{};
         vise_native_ctx_v1 ground{};
         ground.arg_count = 4;
         ground.args[0] = sh_pack_xy(cmd.pos.x, cmd.pos.y);
-        ground.args[1] = sh_pack_xy(cmd.pos.z + 14.0f, 0.0f);
+        ground.args[1] = sh_pack_xy(cmd.pos.z + 2.8f, 0.0f);
         ground.args[2] = reinterpret_cast<uint64_t>(&gz);
         ground.args[3] = reinterpret_cast<uint64_t>(&normal);
         const bool snap_ok =
             invoke_native_checked(vise_natives_1021::GET_GROUND_Z_AND_NORMAL, ground) &&
             ground.return_count >= 1 && (ground.returns[0] & 0xFFULL) != 0 &&
-            std::isfinite(gz) && std::fabs(gz - cmd.pos.z) <= 18.0f;
+            std::isfinite(gz) && std::fabs(gz - cmd.pos.z) <= 3.5f;
         if (!snap_ok) {
             if (rt.attempts < 2) {
                 rt.attempts += 1;
@@ -847,6 +874,22 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
                 pg.args[0] = lo; pg.args[1] = hi;
                 pg.args[2] = 0; pg.args[3] = 0;
                 invoke_native_checked(vise_natives_1021::OBJ_PLACE_ON_GROUND, pg);
+
+                // Guarantee object visibility & full opacity after creation
+                vise_native_ctx_v1 vis{};
+                vis.arg_count = 4;
+                vis.args[0] = lo; vis.args[1] = hi; vis.args[2] = 1; vis.args[3] = 0;
+                invoke_native_checked(vise_natives_1021::SET_ENTITY_VISIBLE_REAL, vis);
+
+                vise_native_ctx_v1 alp{};
+                alp.arg_count = 2;
+                alp.args[0] = lo; alp.args[1] = hi;
+                invoke_native_checked(vise_natives_1021::RESET_ENTITY_ALPHA, alp);
+
+                float ax_live = rt.resolved_pos.x, ay_live = rt.resolved_pos.y, az_live = rt.resolved_pos.z;
+                if (native_get_entity_coords(ent, ax_live, ay_live, az_live)) {
+                    rt.resolved_pos = SafehouseVec3{ax_live, ay_live, az_live};
+                }
 
                 vise_native_ctx_v1 dyn{};
                 dyn.arg_count = 3;

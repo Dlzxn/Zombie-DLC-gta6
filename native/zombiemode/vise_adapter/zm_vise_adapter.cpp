@@ -2522,8 +2522,9 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
         return;
     }
 
-    // F5 toggles the interactive Zombie Test Panel in-world
-    if (!overlay_open_ && vk_code == VK_F5) {
+    // F10 toggles the interactive Zombie Test Panel in-world
+    // (F5 is reserved by VODKA Continued bindings.ini for on-foot mode — NEVER bind F5!)
+    if (!overlay_open_ && vk_code == VK_F10) {
         pending_inputs_.push_back(UiInput::ToggleTestPanel);
         return;
     }
@@ -3907,7 +3908,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             }
 
             float ry = ty + 14.0f * sc;
-            draw_str(tx + 16.0f * sc, ry, "ПАНЕЛЬ ТЕСТОВ ЗОМБИ [F5]", 20.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+            draw_str(tx + 16.0f * sc, ry, "ПАНЕЛЬ ТЕСТОВ ЗОМБИ [F10]", 20.0f * sc, VISE_TEXT_WEIGHT_BOLD,
                      0.42f, 0.96f, 0.52f, 1.0f);
             ry += 28.0f * sc;
 
@@ -3937,7 +3938,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             }
 
             ry += 8.0f * sc;
-            draw_str(tx + 16.0f * sc, ry, "↑/↓ выбор • Enter запуск • Esc/F5 закрыть (можно ходить WASD!)",
+            draw_str(tx + 16.0f * sc, ry, "↑/↓ выбор • Enter запуск • Esc/F10 закрыть (можно ходить WASD!)",
                      13.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.64f, 0.70f, 0.78f, 0.92f);
         }
 
@@ -4229,7 +4230,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                 {"Блэкаут города", snap.city_blackout ? "ВКЛ" : "ВЫКЛ",
                  "Отключает уличное освещение и огни города для хардкорного ночного выживания.",
                  snap.city_blackout},
-                {"Панель тестов зомби [F5]", "ОТКРЫТЬ",
+                {"Панель тестов зомби [F10]", "ОТКРЫТЬ",
                  "Закрывает меню и открывает компактную правую панель спавна зомби, тестов укуса и шума.",
                  true},
                 {"3D-рюкзак на спине", snap.show_3d_backpack ? "ВКЛ" : "ВЫКЛ",
@@ -4291,7 +4292,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                 {"[N]", "У дома Джейсона (3D [N]): поспать 8 часов, восстановить силы, переждать ночь и сохранить мир"},
                 {"[F7] / [B]", "[F7] Переключить героя (Джейсон <-> Люсия) • [B] Напарник: «Охранять позицию» <-> «Следовать»"},
                 {"[L]", "Запереть или отпереть ближайшую дверь убежища / магазина 24/7"},
-                {"[F5]", "Открыть / закрыть интерактивную панель тестов зомби"},
+                {"[F10]", "Открыть / закрыть интерактивную панель тестов зомби"},
                 {"[F6] / [F8]", "[F6] Меню сохранений, настроек (Tab-колесо, 3D-рюкзак) • [F8] Диагностика"},
             };
             float ky = body_y + 62.0f * sc;
@@ -4423,7 +4424,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                  std::string("Блэкаут города: ") + (snap.city_blackout ? "ВКЛ" : "ВЫКЛ"),
                  "Отключить уличные фонари и огни города (RE #C)");
         draw_row(7,
-                 std::string("Панель тестов [F5]: ") + (snap.test_panel_open ? "ОТКРЫТА" : "ЗАКРЫТА"),
+                 std::string("Панель тестов [F10]: ") + (snap.test_panel_open ? "ОТКРЫТА" : "ЗАКРЫТА"),
                  "Боковая панель спавна и отладки ([L] — запереть дверь рядом)");
         draw_row(8, "Продолжить игру", "Закрыть меню настроек (или нажмите Esc / F6)");
     } else if (snap.state == MenuState::DeathPrompt) {
