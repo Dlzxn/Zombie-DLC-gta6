@@ -1,4 +1,5 @@
 #include "zm_game_adapter.hpp"
+#include "zm_inventory_engine.hpp"
 #include "zm_menu_fsm.hpp"
 #include "zm_save_engine.hpp"
 #include "zm_zombie_engine.hpp"
@@ -495,6 +496,76 @@ void test_16_zombie_infection_chain_and_medkit(const fs::path& dir) {
     std::cout << "[PASS] Test 16: ZombieOutbreakEngine 4 tiers, 80/20, feasting, green bar, medkits, weapons & save\n";
 }
 
+// Test 17: Container Inventory, Physical Bags (Drop/Pickup/Transfer/Partner), R04 Interruptible Food & Save Roundtrip
+void test_17_inventory_bags_and_interruptible_food(const fs::path& dir) {
+    zm::InventoryEngine inv;
+    const uint32_t jp = inv.pockets_id(zm::HeroId::Jason);
+    const uint32_t jb = inv.equipped_bag_id(zm::HeroId::Jason);
+    const uint32_t lb = inv.equipped_bag_id(zm::HeroId::Lucia);
+    CHECK(jp != 0 && jb != 0 && lb != 0);
+
+    // 1) R04: Refuse eating at 100% HP (no accidental waste!)
+    std::string msg;
+    const auto* pock = inv.find_container(jp);
+    CHECK(pock && !pock->items.empty());
+    size_t energy_idx = 999;
+    for (size_t i = 0; i < pock->items.size(); ++i) {
+        if (pock->items[i].type == zm::ItemType::EnergyDrink) { energy_idx = i; break; }
+    }
+    CHECK(energy_idx != 999);
+    CHECK(!inv.begin_consume(zm::HeroId::Jason, jp, energy_idx, 100.0f, 100.0f, 0.0f, 10.0, 20.0, 5.0, &msg));
+    CHECK(inv.count_item_for_hero(zm::HeroId::Jason, zm::ItemType::EnergyDrink) == 2);
+
+    // 2) R04: Start eating when injured, interrupt by moving -> item NOT wasted!
+    CHECK(inv.begin_consume(zm::HeroId::Jason, jp, energy_idx, 60.0f, 100.0f, 0.0f, 10.0, 20.0, 5.0, &msg));
+    CHECK(inv.active_consumption().active);
+    auto c1 = inv.tick_consume(0.8, 10.0, 20.0, 5.0, false, &msg);
+    CHECK(!c1.has_value() && inv.active_consumption().active);
+    auto c2 = inv.tick_consume(0.2, 12.5, 20.0, 5.0, false, &msg); // moved 2.5m -> interrupted!
+    CHECK(!c2.has_value() && !inv.active_consumption().active);
+    CHECK(inv.count_item_for_hero(zm::HeroId::Jason, zm::ItemType::EnergyDrink) == 2); // still 2!
+
+    // 3) Complete uninterrupted consumption -> item spent, HP/stamina effect returned
+    CHECK(inv.begin_consume(zm::HeroId::Jason, jp, energy_idx, 60.0f, 100.0f, 0.0f, 10.0, 20.0, 5.0, &msg));
+    auto c3 = inv.tick_consume(2.1, 10.1, 20.0, 5.0, false, &msg);
+    CHECK(c3.has_value() && c3->hp_restore > 10.0f && c3->stamina_restore > 0.4f);
+    CHECK(inv.count_item_for_hero(zm::HeroId::Jason, zm::ItemType::EnergyDrink) == 1);
+
+    // 4) Transfer Pockets -> Bag & Hero -> Partner
+    CHECK(inv.transfer_one_item(jp, energy_idx, jb, &msg));
+    CHECK(inv.transfer_one_to_partner(zm::HeroId::Jason, jb, 0, &msg));
+
+    // 5) Drop physical backpack into world -> all items stay inside -> pick up new DuffleBag -> swap seamlessly!
+    uint32_t dropped_id = 0;
+    CHECK(inv.drop_equipped_bag(zm::HeroId::Jason, 100.0, 200.0, 7.0, &dropped_id, &msg));
+    CHECK(dropped_id == jb && inv.equipped_bag_id(zm::HeroId::Jason) == 0);
+    double d_out = 0.0;
+    CHECK(inv.find_nearest_dropped_bag(101.0, 200.0, 7.0, 4.0, &d_out) == dropped_id);
+
+    const uint32_t duffle = inv.spawn_bag_in_world(zm::BagTier::DuffleBag, 102.0, 200.0, 7.0, "Большая сумка");
+    CHECK(inv.add_item_to_container(duffle, zm::ItemType::RationBread, 3));
+    CHECK(inv.pickup_world_bag(zm::HeroId::Jason, duffle, 102.0, 200.0, 7.0, &msg));
+    CHECK(inv.equipped_bag_id(zm::HeroId::Jason) == duffle);
+
+    // 6) Full SaveEngine roundtrip of inventory_blob
+    zm::SaveEngine saves(dir);
+    zm::WorldSaveData wd{};
+    wd.world_id = "zm-inv-test";
+    wd.inventory_blob = inv.serialize_blob();
+    CHECK(!wd.inventory_blob.empty());
+    CHECK(saves.save_slot("prof_inv", 1, wd) == zm::SaveError::Ok);
+
+    auto lr = saves.load_slot("prof_inv", 1);
+    CHECK(lr.status == zm::SaveError::Ok && lr.data.has_value());
+    zm::InventoryEngine restored;
+    CHECK(restored.deserialize_blob(lr.data->inventory_blob));
+    CHECK(restored.equipped_bag_id(zm::HeroId::Jason) == duffle);
+    CHECK(restored.find_nearest_dropped_bag(100.5, 200.0, 7.0, 3.0) == dropped_id);
+    CHECK(restored.count_item_for_hero(zm::HeroId::Jason, zm::ItemType::RationBread) >= 3);
+
+    std::cout << "[PASS] Test 17: InventoryEngine containers, physical 3D bags, R04 interruptible food & save roundtrip\n";
+}
+
 } // namespace
 
 int main() {
@@ -509,8 +580,9 @@ int main() {
     test_10_11_double_input_and_failed_overwrite_preserves_old(tmp / "t10_11");
     test_12_15_profile_switch_guard_loss_late_response_and_reentry(tmp / "t12_15");
     test_16_zombie_infection_chain_and_medkit(tmp / "t16");
+    test_17_inventory_bags_and_interruptible_food(tmp / "t17");
 
     fs::remove_all(tmp, ec);
-    std::cout << "ALL C++ ADR-001 / SAVEENGINE / FSM / ZOMBIE ENGINE TESTS PASSED\n";
+    std::cout << "ALL C++ ADR-001 / SAVEENGINE / FSM / ZOMBIE / INVENTORY TESTS PASSED\n";
     return 0;
 }

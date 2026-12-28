@@ -284,6 +284,12 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
     restriction_clear_accum_sec_ = 1.0; // Clear Key Lento restrictions immediately on first tick!
     if (snap.has_value()) {
         zombie_engine_.load_hero_state(snap->jason.infection_pct, snap->lucia.infection_pct, snap->medkits);
+        if (!snap->inventory_blob.empty() && inventory_engine_.deserialize_blob(snap->inventory_blob)) {
+            write_adapter_log("InventoryEngine restored from save (" +
+                              std::to_string(inventory_engine_.containers().size()) + " containers)");
+        } else {
+            inventory_engine_.reset_for_new_world();
+        }
         auto queue_hero = [&](HeroId hero, const CharacterSnapshot& cs) {
             if (cs.weapons.empty() && cs.equipped_weapon == 0) return;
             PendingWeaponRestore r{};
@@ -298,6 +304,7 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
         queue_hero(HeroId::Lucia, snap->lucia);
     } else {
         zombie_engine_.load_hero_state(0.0f, 0.0f, zombie_engine_.config().starting_medkits);
+        inventory_engine_.reset_for_new_world();
     }
     zombie_guid_map_.clear();
     last_task_order_ms_.clear();
@@ -644,16 +651,18 @@ void ViseGameAdapter::enforce_apocalypse_traffic_and_law(const EntityGuid& playe
         set_b(vise_natives_1021::VEH_SET_RANDOM_TRAINS, false);
         set_b(vise_natives_1021::PED_SET_CREATE_RANDOM_COPS, false);
         set_b(vise_natives_1021::LAW_SET_WANTED_SUPPRESSED, true);
+        // RE Report #R [PROVEN]: Force-suppress all vanilla crime incidents so fighting zombies never alerts law/dispatch!
+        set_b(vise_natives_1021::LAW_SET_FORCE_SUPPRESS_INCIDENTS, true);
 
         vise_native_ctx_v1 mwl{};
         mwl.arg_count = 1;
         mwl.args[0] = 0;
         invoke_native_checked(vise_natives_1021::SET_MAX_WANTED_LEVEL, mwl);
 
-        write_adapter_log("ApocalypseTraffic RE #F policy armed: road_vehs=DISABLED caps=0.02 cops=OFF wanted_max=0");
+        write_adapter_log("ApocalypseTraffic RE #F+#R policy armed: road_vehs=DISABLED caps=0.02 cops=OFF incidents=SUPPRESSED");
     }
 
-    // 2. Per-frame police suppression (shooting zombies / stealing cars never triggers stars or cops!)
+    // 2. Per-frame police & crime incident suppression (shooting zombies / stealing cars never triggers stars or cops!)
     {
         vise_native_ctx_v1 cwl{};
         cwl.arg_count = 2;
@@ -667,6 +676,9 @@ void ViseGameAdapter::enforce_apocalypse_traffic_and_law(const EntityGuid& playe
         pig.args[1] = player_ped.hi;
         pig.args[2] = 1;
         invoke_native_checked(vise_natives_1021::SET_POLICE_IGNORE_PLAYER, pig);
+
+        // RE Report #R [PROVEN]: All peds ignore player crimes (3 cells: Ped16B, BOOL)
+        invoke_native_checked(vise_natives_1021::LAW_SET_ALL_PEDS_IGNORE_PED_CRIMES, pig);
     }
 
     // 3. Periodic excess ambient vehicle sweeper (every 2.0s): keeps at most 3 nearest cars + NEVER touches player's car!
@@ -808,6 +820,7 @@ void ViseGameAdapter::restore_vanilla_traffic_and_law() const {
     set_b(vise_natives_1021::VEH_SET_RANDOM_TRAINS, true);
     set_b(vise_natives_1021::PED_SET_CREATE_RANDOM_COPS, true);
     set_b(vise_natives_1021::LAW_SET_WANTED_SUPPRESSED, false);
+    set_b(vise_natives_1021::LAW_SET_FORCE_SUPPRESS_INCIDENTS, false);
 
     vise_native_ctx_v1 mwl{};
     mwl.arg_count = 1;
@@ -1343,6 +1356,8 @@ void ViseGameAdapter::configure_ped_as_armed_survivor(EntityGuid ped, int32_t we
 
 void ViseGameAdapter::configure_ped_as_zombie(EntityGuid ped, ZombieTier tier) {
     if (!native_does_entity_exist(ped) || native_is_entity_dead(ped) || native_is_ped_in_any_vehicle(ped)) return;
+    // RE Report #S §3 [PROVEN]: Ensure ped ECS is initialized before invoking wrapper-locked combat/visual natives!
+    if (!is_ped_ecs_ready_safe(ped, false, false)) return;
 
     {
         vise_native_ctx_v1 is_pl{};
@@ -1702,9 +1717,11 @@ void ViseGameAdapter::collect_zombie_screen_markers(std::vector<HudRenderSnapsho
         if (rec.stage != PedInfectionStage::BittenTurning && native_is_entity_dead(g)) continue;
 
         float x = 0.0f, y = 0.0f, z = 0.0f;
+        // RE Report #S §4.2 [PROVEN]: Cheap cached distance cull before calling GET_ENTITY_COORDS + WORLD_TO_SCREEN!
+        if (ZombieOutbreakEngine::distance_3d(ppos, rec.last_pos) > 42.0f) continue;
         if (!native_get_entity_coords(g, x, y, z)) continue;
         const float dist = ZombieOutbreakEngine::distance_3d(ppos, {x, y, z});
-        if (dist > 45.0f) continue;
+        if (dist > 35.0f) continue;
 
         float sx = 0.0f, sy = 0.0f;
         vise_native_ctx_v1 w2s{};
@@ -1730,7 +1747,7 @@ void ViseGameAdapter::collect_zombie_screen_markers(std::vector<HudRenderSnapsho
             m.bites_needed = rec.bites_to_collapse;
             m.dist_m = dist;
             out_markers.push_back(m);
-            if (out_markers.size() >= 28) break;
+            if (out_markers.size() >= 16) break; // RE #S §4.3: 60 FPS cap at 16 markers
         }
     }
 }
@@ -2247,23 +2264,43 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
             uint64_t closest_hp_drop_z = 0;
             float closest_hp_drop_d = 4.2f;
 
+            // RE Report #S §4.2 [PROVEN]: Pre-filter using cached last_pos and check ONLY top-4 closest zombies within 5m!
+            struct NearZombieCand {
+                uint64_t id;
+                EntityGuid guid;
+                float dist;
+                double bite_cd;
+            };
+            std::vector<NearZombieCand> near_z;
+            near_z.reserve(8);
             for (const auto& kv : zombie_engine_.records()) {
                 const auto& rec = kv.second;
                 if (rec.stage != PedInfectionStage::TurnedZombie) continue;
+                if (ZombieOutbreakEngine::distance_3d(hpos, rec.last_pos) > 10.0f) continue;
                 auto git = zombie_guid_map_.find(rec.entity_id);
                 if (git == zombie_guid_map_.end()) continue;
                 const EntityGuid zg = git->second;
                 if (!native_does_entity_exist(zg) || native_is_entity_dead(zg)) continue;
 
-                // Always use LIVE coordinates (never stale 0.25s rec.last_pos!)
                 float zx = 0.0f, zy = 0.0f, zz = 0.0f;
                 if (!native_get_entity_coords(zg, zx, zy, zz)) continue;
                 const float live_d = ZombieOutbreakEngine::distance_3d(hpos, {zx, zy, zz});
                 if (live_d > 5.0f) continue;
+                near_z.push_back({rec.entity_id, zg, live_d, rec.bite_cooldown_sec});
+            }
+            if (near_z.size() > 4u) {
+                std::partial_sort(near_z.begin(), near_z.begin() + 4, near_z.end(),
+                                  [](const NearZombieCand& a, const NearZombieCand& b) { return a.dist < b.dist; });
+                near_z.resize(4u);
+            }
+
+            for (const auto& cand : near_z) {
+                const EntityGuid zg = cand.guid;
+                const float live_d = cand.dist;
 
                 if (hp_dropped && live_d < closest_hp_drop_d) {
                     closest_hp_drop_d = live_d;
-                    closest_hp_drop_z = rec.entity_id;
+                    closest_hp_drop_z = cand.id;
                 }
 
                 // Channel 1: ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(player_ped, zombie_ped, true, true)
@@ -2279,10 +2316,9 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                     invoke_native_checked(vise_natives_1021::ENTITY_HAS_BEEN_DAMAGED_BY_ENTITY, hbd) &&
                     hbd.return_count >= 1 && (hbd.returns[0] & 0xFFULL) != 0;
 
-                // Channel 2: Active melee swing contact — zombie is actively in melee combat OR mid-swing
-                // and physically touching/striking the hero (<= 1.75m) with bite cooldown ready!
+                // Channel 2: Active melee swing contact (<= 1.75m) with bite cooldown ready
                 bool active_melee_strike = false;
-                if (!damaged_by_z && live_d <= 1.75f && rec.bite_cooldown_sec <= 0.0) {
+                if (!damaged_by_z && live_d <= 1.75f && cand.bite_cd <= 0.0) {
                     vise_native_ctx_v1 mc{};
                     mc.arg_count = 2;
                     mc.args[0] = zg.lo;
@@ -2303,7 +2339,7 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
 
                 if (damaged_by_z || active_melee_strike) {
                     std::vector<ZombieCommand> bite_cmds;
-                    if (zombie_engine_.register_zombie_bite_on_hero(rec.entity_id, active_hero, bite_cmds)) {
+                    if (zombie_engine_.register_zombie_bite_on_hero(cand.id, active_hero, bite_cmds)) {
                         execute_zombie_commands(bite_cmds, player_ped, active_hero);
                         bite_fired = true;
                         write_adapter_log(
@@ -2578,37 +2614,41 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
             }
 
             // 80/20 City Population Director: classify newly seen outdoor ambient peds!
-            // Keep strictly within 65m (high-LOD streamed peds with full skeletons) and throttle to 1 per 0.25s tick!
+            // RE Report #S §4.3: cap active zombies within 65m at 24 for rock-solid 60 FPS!
+            const int cur_active_z = zombie_engine_.stats(active_hero).active_zombies;
             if (!dead && !in_int && !zombie_engine_.is_classified(key) &&
                 in_world_elapsed_sec_ >= 2.5 && dist2d >= 10.0f && dist2d <= 65.0f &&
-                classified_this_tick < 1) {
-                vise_native_ctx_v1 rg{};
-                rg.arg_count = 2;
-                rg.args[0] = g.lo;
-                rg.args[1] = g.hi;
-                if (invoke_native_checked(vise_natives_1021::PED_GET_PED_RELATIONSHIP_GROUP, rg) && rg.return_count >= 1) {
-                    ensure_zombie_relationship_group(static_cast<uint32_t>(rg.returns[0] & 0xFFFFFFFFULL));
+                classified_this_tick < 1 && cur_active_z < 24) {
+                if (is_ped_ecs_ready_safe(g, false, false)) {
+                    vise_native_ctx_v1 rg{};
+                    rg.arg_count = 2;
+                    rg.args[0] = g.lo;
+                    rg.args[1] = g.hi;
+                    if (invoke_native_checked(vise_natives_1021::PED_GET_PED_RELATIONSHIP_GROUP, rg) && rg.return_count >= 1) {
+                        ensure_zombie_relationship_group(static_cast<uint32_t>(rg.returns[0] & 0xFFFFFFFFULL));
+                    }
+                    zombie_engine_.classify_city_ped(key, pos, in_veh, cmds);
+                    ++classified_this_tick;
+                    rec = zombie_engine_.find_record(key);
                 }
-                zombie_engine_.classify_city_ped(key, pos, in_veh, cmds);
-                ++classified_this_tick;
-                rec = zombie_engine_.find_record(key);
             }
 
-            // Detect direct zombie -> living NPC hits (contributes 1 bite toward 3..6 collapse threshold!)
+            // Detect direct zombie -> living NPC hits (RE #S §4.2: limit to <= 45m and at most 3 close zombies!)
             const bool is_living_npc = (!dead && (!rec || rec->stage == PedInfectionStage::Healthy ||
                                                   rec->stage == PedInfectionStage::WoundedSurvivor));
             if (is_living_npc) {
                 if (!in_veh && dist2d <= 85.0f) {
                     ++living_near;
                 }
-                if (!in_veh) {
-                    // Use live-verified 6-cell ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(npc, zombie, true, false)
+                if (!in_veh && dist2d <= 45.0f) {
+                    int checked_z = 0;
                     for (const auto& zkv : zombie_engine_.records()) {
                         const auto& zrec = zkv.second;
                         if (zrec.stage != PedInfectionStage::TurnedZombie) continue;
                         if (ZombieOutbreakEngine::distance_3d(pos, zrec.last_pos) > 4.2f) continue;
                         auto zgit = zombie_guid_map_.find(zrec.entity_id);
                         if (zgit == zombie_guid_map_.end()) continue;
+                        if (++checked_z > 3) break;
                         vise_native_ctx_v1 hbd{};
                         hbd.arg_count = 6;
                         hbd.args[0] = g.lo;

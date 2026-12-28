@@ -273,7 +273,7 @@ inline constexpr uint64_t SET_ENTITY_ALPHA                   = 0xE2618458F20896D
 inline constexpr uint64_t RESET_ENTITY_ALPHA                 = 0xB88626548BB4610BULL; // (Entity(2)) -> void
 inline constexpr uint64_t SET_ENTITY_AS_MISSION_ENTITY       = 0xF7D1A79123E63D77ULL; // (Entity(2), b, b) -> void
 inline constexpr uint64_t CLEAR_PED_TASKS_IMMEDIATELY        = 0x834CDF67555CB075ULL; // (Ped(2), b, b) -> void
-inline constexpr uint64_t IS_PED_IN_ANY_VEHICLE              = 0xE2DA35F466854298ULL; // (Ped(2), b) -> b
+inline constexpr uint64_t IS_PED_IN_ANY_VEHICLE              = 0xE2DA35F466854298ULL; // (Ped(2), b, b, b) -> b (5 cells, RE-S verified!)
 inline constexpr uint64_t HAS_COLLISION_LOADED_AROUND_ENTITY = 0xAD4630A3414E9FF6ULL; // (Entity(2)) -> b
 
 // Interiors & Streaming
@@ -605,6 +605,42 @@ inline constexpr uint32_t BLIP_MOD_SHOW_DISTANCE             = 0x11FE3AE6u;     
 inline constexpr uint64_t VISE_START_GPS_ROUTE_TO_BLIP       = 0x5649534547505332ULL; // (i32 slot 0..255, u32 colour, u32 flags, i32 blip) -> i32
 inline constexpr uint64_t PATH_STOP_ROUTE_IN_GPS_SLOT        = 0xFD65655FBAC675BEULL; // (i32 slot) -> void
 inline constexpr uint32_t GPS_COLOR_ZOMBIE_GREEN             = 0x0490DEB3u;           // mission route color (live-verified)
+
+// Verified GTA VI 1.0.2.1 RE #R (Law/Incident Suppression & Death/Hospital Interception) [PROVEN]
+inline constexpr uint64_t LAW_SET_FORCE_SUPPRESS_INCIDENTS   = 0xD41C3E867A5D4652ULL; // (b) -> void
+inline constexpr uint64_t LAW_SET_ALL_PEDS_IGNORE_PED_CRIMES = 0xC1633965659D7DBAULL; // (Ped(2), b) -> void
+
+// Verified GTA VI 1.0.2.1 RE #N (3D Bag Attachment, Bone Lookup, Radius Blips & Prop Models) [PROVEN]
+inline constexpr uint64_t ENTITY_ATTACH_TO_ENTITY            = 0x54F86920946442C7ULL; // (Ent(2), EntTo(2), i32 bone, Vec3 pos(2), Vec3 rot(2), 4xBOOL(4), i32 rotOrder) -> void (14 cells)
+inline constexpr uint64_t ENTITY_DETACH_ENTITY               = 0x4071352C9B321629ULL; // (Ent(2), b p1, b collision) -> void (4 cells)
+inline constexpr uint64_t ENTITY_GET_BONE_INDEX_BY_NAME      = 0x3893EDB145357016ULL; // (Ent(2), u32 joaat) -> i32
+inline constexpr uint64_t PED_GET_BONE_INDEX                 = 0x41A551CEC0BD72F7ULL; // (Ped(2), i32 boneTag) -> i32
+inline constexpr uint32_t BONE_JOAAT_SKEL_SPINE3             = 0x2D74FD46u;
+inline constexpr uint32_t BONE_JOAAT_SKEL_PELVIS             = 0x79972A8Cu;
+inline constexpr uint32_t BONE_JOAAT_SKEL_R_HAND             = 0x9830DC31u;
+inline constexpr int32_t  BONE_TAG_SKEL_SPINE3               = 24818;
+inline constexpr int32_t  BONE_TAG_SKEL_PELVIS               = 11816;
+inline constexpr int32_t  BONE_TAG_SKEL_R_HAND               = 57005;
+inline constexpr uint64_t MAP_BLIP_ADD_FOR_RADIUS            = 0x15C345EFBC2ED6F4ULL; // (u32 style, Vec3(2), f32 radius, b p4) -> i32 blip (5 cells)
+inline constexpr uint64_t PROP_MODEL_BACKPACK_01A            = 0x73CF13E2CFB27510ULL; // prop_am_backpack_01a
+inline constexpr uint64_t PROP_MODEL_DUFFLE_BAG_01A          = 0xCC8B2EC5037E818DULL; // prop_am_con_bag_player_duffle_01a
+inline constexpr uint64_t PROP_MODEL_CLUTCH_BAG_01A          = 0xFF6490E111C58072ULL; // prop_am_bag_clutch_01a
+inline constexpr uint64_t PROP_MODEL_FIRSTAID_BAG_01A        = 0xB3D251BAB367EB1BULL; // prop_am_com_bag_firstaid_01a
+inline constexpr uint32_t SCEN_STAND_EAT_HANDHELDFOOD        = 0xA399EA23u;           // RE #J eat scenario
+inline constexpr uint32_t SCEN_STAND_DRINK                   = 0x68AA60CBu;           // RE #J drink scenario
+
+// Verified GTA VI 1.0.2.1 RE #P & #T (Dynamic Lights & Navmesh Blocking for Barricades) [PROVEN]
+inline constexpr uint64_t GRAPHICS_DRAW_LIGHT_WITH_RANGE     = 0xF206D80B2D261FB3ULL; // (Vec3(2), i32 r, i32 g, i32 b, f32 range, f32 intensity) -> void (7 cells)
+inline constexpr uint64_t PATH_ADD_NAVMESH_BLOCKING_OBJECT   = 0x91AFD0A5032A371FULL; // (Vec3 a(2), Vec3 b(2), f32 f, pad(1), u32 flags) -> i32 handle (7 cells)
+inline constexpr uint64_t PATH_REMOVE_NAVMESH_BLOCKING_OBJ   = 0x6A6A83F1B9C66587ULL; // (u32* handlePtr) -> void (1 cell ptr!)
+
+// Verified GTA VI 1.0.2.1 RE #S (Lock-Free ECS Pre-Check RVAs) [PROVEN]
+inline constexpr uint64_t RVA_RESOLVE_VEH_FROM_GUID          = 0x00D35050ULL;
+inline constexpr uint64_t RVA_PED_ECS_C14_GETTER             = 0x04FA1020ULL;
+inline constexpr uint64_t RVA_PED_ECS_AUDIO_GETTER           = 0x04FA1860ULL;
+inline constexpr uint64_t RVA_VEH_ECS_COMPS_PER_ENT          = 0x0ABBDFE4ULL;
+inline constexpr uint64_t RVA_VEH_ECS_INDEX_TABLE            = 0x0ABBDFF0ULL;
+inline constexpr uint64_t RVA_VEH_ECS_POOLS                  = 0x0ABBE000ULL;
 
 // Verified Chapter 1 Starting House: Jason's Keys House (world_poi_catalog.hpp 0x4FDF20E8)
 inline constexpr float kChapter1HouseJasonX      = -2350.00f;

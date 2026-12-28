@@ -2,6 +2,7 @@
 
 #include "vise_abi_v1.h"
 #include "zm_game_adapter.hpp"
+#include "zm_inventory_engine.hpp"
 #include "zm_menu_fsm.hpp"
 #include "zm_zombie_engine.hpp"
 
@@ -93,6 +94,18 @@ struct HudRenderSnapshot {
     int clock_min = 0;
     int survival_day = 1;
     std::string gps_target_label;
+
+    // v0.2.0 Container Inventory, 3D Bags & Interruptible Food MVP snapshot (RE #N, R03, R04)
+    bool inventory_open = false;
+    int inv_container_cursor = 0;
+    int inv_item_cursor = 0;
+    bool inv_partner_nearby = false;
+    bool inv_near_safehouse = false;
+    std::string inv_status_msg;
+    std::vector<InventoryContainer> inv_containers;
+    bool consume_active = false;
+    float consume_progress = 0.0f;
+    std::string consume_label;
 };
 
 class ViseGameAdapter final : public IGameAdapter {
@@ -213,7 +226,7 @@ private:
     bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, Up, Down, Left, Right, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade, RefuelOrRepairVehicle, SleepInSafehouse, CycleGpsPoi };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, ToggleInventory, Up, Down, Left, Right, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade, RefuelOrRepairVehicle, SleepInSafehouse, CycleGpsPoi, InvTransfer, InvGivePartner, InvDropBag };
     std::recursive_mutex fsm_mu_;
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
@@ -314,6 +327,7 @@ private:
     struct OwnedBarricade {
         EntityGuid obj{};
         Vec3f pos{};
+        uint32_t navmesh_handle = 0xFFFFFFFFu;
     };
     std::vector<PendingTrackedSpawn> pending_day1_spawns_;
     std::vector<OwnedWreck> owned_wrecks_;
@@ -340,6 +354,37 @@ private:
     int32_t gps_poi_blip_ = 0;
     std::string gps_target_label_;
     uint64_t last_sleep_ms_ = 0;
+
+    // RE #S 60 FPS marker cache (10 Hz refresh instead of every frame)
+    mutable std::vector<HudRenderSnapshot::WorldMarker> cached_zombie_markers_;
+    double marker_refresh_accum_sec_ = 0.2;
+
+    // RE #S Lock-free ECS pre-check helpers (implemented in zm_survival_world.cpp)
+    bool is_ped_ecs_ready_safe(EntityGuid ped, bool require_c14 = false, bool require_audio = false) const;
+    bool is_veh_c12_ready_safe(EntityGuid veh) const;
+    void remove_barricade_navmesh_safe(uint32_t& navmesh_handle) const;
+
+    // v0.2.0 Container Inventory, 3D Physical Bags & Interruptible Food MVP (RE #N, R03, R04)
+    struct WorldBagProp {
+        uint32_t container_id = 0;
+        EntityGuid obj{};
+        uint32_t spawn_req_id = 0;
+        bool attached_to_hero = false;
+        EntityGuid attached_ped{};
+        BagTier tier = BagTier::Backpack;
+        double elapsed_sec = 0.0;
+    };
+    InventoryEngine inventory_engine_{};
+    bool inventory_open_ = false;
+    int inv_container_cursor_ = 0;
+    int inv_item_cursor_ = 0;
+    std::string inv_status_msg_;
+    bool inv_partner_nearby_ = false;
+    bool inv_near_safehouse_ = false;
+    std::vector<WorldBagProp> bag_props_;
+    double inv_bag_sync_accum_sec_ = 1.0;
+    int32_t prev_consume_hp_ = -1;
+    int wreck_loot_counter_ = 0;
 
     std::mutex hud_mu_;
     HudRenderSnapshot hud_snap_;
@@ -439,6 +484,10 @@ private:
     void delete_owned_object_safe(EntityGuid& obj) const;
     void stop_ptfx_safe(int32_t& handle) const;
     EntityGuid native_vehicle_ped_is_using(EntityGuid ped) const;
+    void cleanup_bag_props();
+    void tick_inventory_and_bags(const EntityGuid& player_ped, HeroId active_hero, double dt_seconds);
+    void handle_inventory_input(UiInput ev);
+    bool try_pickup_nearest_bag(const EntityGuid& player_ped, HeroId active_hero);
     void mirror_pause_ui_to_hud_snapshot_no_natives(const std::string& instant_notice);
     void apply_ped_bluing_visual(EntityGuid ped, float bluing_progress, int visual_stage);
     void trigger_ped_collapse_ragdoll(EntityGuid ped, int32_t min_ms, int32_t max_ms);

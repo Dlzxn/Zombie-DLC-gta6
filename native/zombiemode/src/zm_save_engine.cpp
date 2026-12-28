@@ -203,6 +203,9 @@ std::string SaveEngine::serialize_record(const WorldSaveData& data) {
         body << "lucia_weapons=" << format_weapons(data.lucia.weapons) << "\n";
     }
     body << "medkits=" << data.medkits << "\n";
+    if (!data.inventory_blob.empty()) {
+        body << "inventory_blob=" << sanitize_single_line(data.inventory_blob) << "\n";
+    }
 
     const std::string payload = body.str();
     const uint32_t crc = compute_crc32(payload);
@@ -329,6 +332,8 @@ SaveError SaveEngine::deserialize_record(const std::string& raw, WorldSaveData& 
                 parse_weapons(v, parsed.lucia.weapons);
             } else if (k == "medkits") {
                 parsed.medkits = std::max(0, std::stoi(v));
+            } else if (k == "inventory_blob") {
+                parsed.inventory_blob = v;
             }
         }
     } catch (...) {

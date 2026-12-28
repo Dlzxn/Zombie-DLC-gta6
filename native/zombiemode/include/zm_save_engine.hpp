@@ -46,6 +46,7 @@ struct WorldSaveData {
     std::string district = "Key Lento";
     bool saved_from_vehicle = false;
     int32_t medkits = 2; // Starter survival medkits (1 medkit fully zeroes bite meter)
+    std::string inventory_blob; // v0.2.0 backward-compatible serialized containers, bags & items
 };
 
 enum class SaveError {

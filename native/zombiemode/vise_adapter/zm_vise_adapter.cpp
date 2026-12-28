@@ -1939,13 +1939,16 @@ std::optional<WorldSaveData> ViseGameAdapter::capture_live_world_state(const std
     snap.jason.infection_pct = zombie_engine_.hero_infection_pct(HeroId::Jason);
     snap.lucia.infection_pct = zombie_engine_.hero_infection_pct(HeroId::Lucia);
     snap.medkits = zombie_engine_.medkit_count();
+    snap.inventory_blob = inventory_engine_.serialize_blob();
     return snap;
 }
 
 ExitResult ViseGameAdapter::exit_zombie_world() {
-    // Clean up GPS POI, Key Lento radar blips, Day-1 wrecks/barricades, restore traffic/law caps & city lights!
+    // Clean up GPS POI, Key Lento radar blips, Day-1 wrecks/barricades, 3D bags, restore traffic/law caps & city lights!
     clear_active_gps_poi();
     cleanup_day1_wrecks_and_barricades();
+    cleanup_bag_props();
+    inventory_open_ = false;
     restore_vanilla_traffic_and_law();
     remove_keylento_survival_blips();
     if (city_blackout_ && natives_capable_) {
@@ -2215,6 +2218,26 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
         return;
     }
 
+    // I toggles the v0.2.0 Container Inventory & Physical Bags MVP UI in-world
+    if (!overlay_open_ && vk_code == 'I') {
+        pending_inputs_.push_back(UiInput::ToggleInventory);
+        return;
+    }
+
+    // Inventory MVP navigation keys (when [I] overlay is open)
+    if (!overlay_open_ && inventory_open_) {
+        if (vk_code == VK_LEFT || vk_code == 'A' || vk_code == 'Q') { pending_inputs_.push_back(UiInput::Left); return; }
+        if (vk_code == VK_RIGHT || vk_code == 'D' || vk_code == 'E') { pending_inputs_.push_back(UiInput::Right); return; }
+        if (vk_code == VK_UP || vk_code == 'W') { pending_inputs_.push_back(UiInput::Up); return; }
+        if (vk_code == VK_DOWN || vk_code == 'S') { pending_inputs_.push_back(UiInput::Down); return; }
+        if (vk_code == VK_RETURN || vk_code == VK_SPACE) { pending_inputs_.push_back(UiInput::Accept); return; }
+        if (vk_code == 'T') { pending_inputs_.push_back(UiInput::InvTransfer); return; }
+        if (vk_code == 'P') { pending_inputs_.push_back(UiInput::InvGivePartner); return; }
+        if (vk_code == 'X') { pending_inputs_.push_back(UiInput::InvDropBag); return; }
+        if (vk_code == VK_ESCAPE || vk_code == VK_BACK) { pending_inputs_.push_back(UiInput::Back); return; }
+        return;
+    }
+
     // F5 toggles the interactive Zombie Test Panel in-world
     if (!overlay_open_ && vk_code == VK_F5) {
         pending_inputs_.push_back(UiInput::ToggleTestPanel);
@@ -2434,8 +2457,13 @@ void ViseGameAdapter::process_ui_inputs() {
             diagnostic_open_ = !diagnostic_open_;
             continue;
         }
+        if (ev == UiInput::ToggleInventory) {
+            handle_inventory_input(ev);
+            continue;
+        }
         if (ev == UiInput::ToggleTestPanel) {
             if (fsm_->state() == MenuState::InWorld && !overlay_open_) {
+                inventory_open_ = false;
                 test_panel_open_ = !test_panel_open_;
             }
             continue;
@@ -2482,6 +2510,7 @@ void ViseGameAdapter::process_ui_inputs() {
         }
         if (ev == UiInput::OpenEntry) {
             test_panel_open_ = false;
+            inventory_open_ = false;
             overlay_open_ = true;
             pending_clean_exit_confirm_ = false;
             if (fsm_->state() == MenuState::MainMenu) {
@@ -2499,6 +2528,11 @@ void ViseGameAdapter::process_ui_inputs() {
             (ev == UiInput::Left || ev == UiInput::Right || ev == UiInput::Up ||
              ev == UiInput::Down || ev == UiInput::Accept || ev == UiInput::Back)) {
             handle_pause_menu_key_immediate(ev, true);
+            continue;
+        }
+        // v0.2.0 Container Inventory & Physical Bags MVP navigation
+        if (!overlay_open_ && inventory_open_) {
+            handle_inventory_input(ev);
             continue;
         }
         // Interactive F5 Zombie Test Panel navigation (when main menu overlay is closed)
@@ -2658,8 +2692,30 @@ void ViseGameAdapter::process_ui_inputs() {
                     break;
                 case MenuState::DeathPrompt:
                     if (cursor_index_ == 0) {
+                        // RE Report #R [PROVEN]: Immediately resurrect dead player ped so vanilla hospital respawn never hijacks!
+                        const EntityGuid p = native_player_ped();
+                        if (native_does_entity_exist(p)) {
+                            vise_native_ctx_v1 rev{};
+                            rev.arg_count = 2;
+                            rev.args[0] = p.lo; rev.args[1] = p.hi;
+                            invoke_native_checked(vise_natives_1021::RESURRECT_PED, rev);
+
+                            vise_native_ctx_v1 clr{};
+                            clr.arg_count = 4;
+                            clr.args[0] = p.lo; clr.args[1] = p.hi;
+                            clr.args[2] = 0; clr.args[3] = 0;
+                            invoke_native_checked(vise_natives_1021::CLEAR_PED_TASKS_IMMEDIATELY, clr);
+                        }
+                        clear_all_screen_fades("death_prompt_reload");
                         fsm_->death_reload_active_world(false);
                     } else {
+                        const EntityGuid p = native_player_ped();
+                        if (native_does_entity_exist(p)) {
+                            vise_native_ctx_v1 frz{};
+                            frz.arg_count = 3;
+                            frz.args[0] = p.lo; frz.args[1] = p.hi; frz.args[2] = 0;
+                            invoke_native_checked(vise_natives_1021::FREEZE_ENTITY_POSITION, frz);
+                        }
                         fsm_->press_back();
                         cursor_index_ = fsm_->default_submenu_index();
                     }
@@ -3040,10 +3096,31 @@ void ViseGameAdapter::monitor_in_world_events() {
     }
 
     const EntityGuid ped = native_player_ped();
-    const bool is_dead = native_does_entity_exist(ped) && native_is_entity_dead(ped);
+    // RE Report #R [PROVEN]: 4-layer vanilla death/hospital interception (IS_PED_DEAD_OR_DYING + IS_ENTITY_DEAD + Fade clear!)
+    bool is_dead = false;
+    if (native_does_entity_exist(ped)) {
+        is_dead = native_is_entity_dead(ped);
+        if (!is_dead) {
+            vise_native_ctx_v1 dd{};
+            dd.arg_count = 3;
+            dd.args[0] = ped.lo; dd.args[1] = ped.hi; dd.args[2] = 1;
+            is_dead = invoke_native_checked(vise_natives_1021::IS_PED_DEAD_OR_DYING, dd) &&
+                      dd.return_count >= 1 && (dd.returns[0] & 0xFFULL) != 0;
+        }
+    }
     if (is_dead && !prev_player_dead_) {
         prev_player_dead_ = true;
-        write_adapter_log("Player death detected in ZombieMode world -> opening DeathPrompt for active slot.");
+        // Immediately prevent vanilla hospital respawn sequence by resurrecting + clearing tasks & fade before opening DeathPrompt!
+        clear_all_screen_fades("death_intercept_re_r");
+        vise_native_ctx_v1 rev{};
+        rev.arg_count = 2;
+        rev.args[0] = ped.lo; rev.args[1] = ped.hi;
+        invoke_native_checked(vise_natives_1021::RESURRECT_PED, rev);
+        vise_native_ctx_v1 frz{};
+        frz.arg_count = 3;
+        frz.args[0] = ped.lo; frz.args[1] = ped.hi; frz.args[2] = 1;
+        invoke_native_checked(vise_natives_1021::FREEZE_ENTITY_POSITION, frz);
+        write_adapter_log("Player death intercepted (RE #R hospital bypass) -> opening DeathPrompt for active slot.");
         fsm_->on_player_death();
         overlay_open_ = true;
         cursor_index_ = 0;
@@ -3221,13 +3298,42 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.clock_min = clock_min_;
     s.survival_day = survival_day_;
     s.gps_target_label = gps_target_label_;
+    s.inventory_open = inventory_open_ && !overlay_open_ && (s.state == MenuState::InWorld);
+    s.inv_container_cursor = inv_container_cursor_;
+    s.inv_item_cursor = inv_item_cursor_;
+    s.inv_partner_nearby = inv_partner_nearby_;
+    s.inv_near_safehouse = inv_near_safehouse_;
+    s.inv_status_msg = inv_status_msg_;
+    if (s.inventory_open) {
+        const auto cids = inventory_engine_.accessible_containers_for_hero(cur_hero, inv_near_safehouse_);
+        for (uint32_t cid : cids) {
+            if (const auto* c = inventory_engine_.find_container(cid)) {
+                s.inv_containers.push_back(*c);
+            }
+        }
+    }
+    const auto& ac = inventory_engine_.active_consumption();
+    s.consume_active = ac.active;
+    s.consume_progress = ac.progress();
+    if (ac.active) {
+        const ItemSpec sp = InventoryEngine::item_spec(ac.item_type);
+        s.consume_label = std::string(sp.is_drink ? "Пьём: " : "Используем: ") + sp.name_ru;
+    }
     if (natives_capable_) {
         float px = 0.0f, py = 0.0f, pz = 0.0f;
         if (native_get_entity_coords(native_player_ped(), px, py, pz)) {
             s.active_district = classify_district_1021(px, py);
         }
     }
-    collect_zombie_screen_markers(s.zombie_markers);
+    // RE Report #S §4.2 [PROVEN]: Throttle 3D->2D WORLD_TO_SCREEN marker refresh to 10 Hz (0.10s) for 60 FPS!
+    marker_refresh_accum_sec_ += 0.0167;
+    if (!show_world_markers_ || overlay_open_ || s.state != MenuState::InWorld) {
+        cached_zombie_markers_.clear();
+    } else if (marker_refresh_accum_sec_ >= 0.10) {
+        marker_refresh_accum_sec_ = 0.0;
+        collect_zombie_screen_markers(cached_zombie_markers_);
+    }
+    s.zombie_markers = cached_zombie_markers_;
 
     if (diagnostic_open_ && natives_capable_) {
         const EntityGuid ped = native_player_ped();
@@ -3510,8 +3616,8 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                             nl > 0.7f ? 0.95f : 0.85f, nl > 0.7f ? 0.35f : 0.78f, 0.30f, 0.92f, 2.0f * sc);
             draw_str(nx + nw + 10.0f * sc, py + 47.0f * sc,
                      snap.partner_status.empty()
-                         ? std::string("[G] GPS • [F7] Герой • [F6] Меню")
-                         : (snap.partner_status + " • [G] GPS • [F6]"),
+                         ? std::string("[I] Сумка • [G] GPS • [F6] Меню")
+                         : (snap.partner_status + " • [I] • [F6]"),
                      12.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.82f, 0.78f, 0.92f);
 
             if (!snap.gps_target_label.empty()) {
@@ -3546,7 +3652,157 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             }
         }
 
-        // Contextual [E] Day-1 Wreck Looting prompt (bottom-center)
+        // R04 Interruptible Food / Meds consumption progress bar (bottom-center)
+        if (snap.consume_active) {
+            const float cw = 390.0f * sc;
+            const float ch = 54.0f * sc;
+            const float cx = (vw - cw) * 0.5f;
+            const float cy = vh - 196.0f * sc;
+            draw->draw_rect(draw->ctx, cx, cy, cw, ch, 0.06f, 0.10f, 0.08f, 0.92f, 7.0f * sc);
+            if (draw->draw_rect_outline) {
+                draw->draw_rect_outline(draw->ctx, cx, cy, cw, ch, 0.34f, 0.96f, 0.58f, 0.95f, 7.0f * sc, 1.5f * sc);
+            }
+            char cbuf[128]{};
+            std::snprintf(cbuf, sizeof(cbuf), "%s  (%d%%)", snap.consume_label.c_str(),
+                          static_cast<int>(snap.consume_progress * 100.0f));
+            draw_str(vw * 0.5f, cy + 8.0f * sc, cbuf, 14.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                     0.90f, 0.99f, 0.93f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+            const float bx = cx + 16.0f * sc;
+            const float by = cy + 31.0f * sc;
+            const float bw = cw - 32.0f * sc;
+            draw->draw_rect(draw->ctx, bx, by, bw, 7.0f * sc, 1.0f, 1.0f, 1.0f, 0.16f, 3.0f * sc);
+            draw->draw_rect(draw->ctx, bx, by, bw * std::clamp(snap.consume_progress, 0.0f, 1.0f), 7.0f * sc,
+                            0.26f, 0.92f, 0.50f, 0.98f, 3.0f * sc);
+            draw_str(vw * 0.5f, cy + 40.0f * sc, "Движение или удар отменит без потери предмета",
+                     11.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.72f, 0.84f, 0.78f, 0.92f, VISE_TEXT_ALIGN_CENTER);
+        }
+
+        // v0.2.0 3-Column Container Inventory & Physical 3D Bags MVP Overlay ([I])
+        if (snap.inventory_open) {
+            const float iw = std::min(vw - 120.0f * sc, 940.0f * sc);
+            const float ih = std::min(vh - 140.0f * sc, 540.0f * sc);
+            const float ix = (vw - iw) * 0.5f;
+            const float iy = (vh - ih) * 0.5f;
+            draw->draw_rect(draw->ctx, ix, iy, iw, ih, 0.05f, 0.07f, 0.10f, 0.94f, 10.0f * sc);
+            if (draw->draw_rect_outline) {
+                draw->draw_rect_outline(draw->ctx, ix, iy, iw, ih, 0.28f, 0.92f, 0.54f, 0.90f, 10.0f * sc, 1.8f * sc);
+            }
+            draw_str(ix + 24.0f * sc, iy + 18.0f * sc,
+                     "ИНВЕНТАРЬ И СУМКИ  •  " + snap.active_hero_name + "  (MVP v0.2.0)",
+                     21.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.42f, 0.98f, 0.60f, 1.0f);
+            draw_str(ix + iw - 24.0f * sc, iy + 22.0f * sc,
+                     snap.inv_near_safehouse ? "Убежище рядом: Склад доступен" : "Полевой режим (склад — дома)",
+                     13.5f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.72f, 0.82f, 0.88f, 0.95f, VISE_TEXT_ALIGN_RIGHT);
+            draw->draw_rect(draw->ctx, ix + 24.0f * sc, iy + 52.0f * sc, iw - 48.0f * sc, 1.5f * sc,
+                            1.0f, 1.0f, 1.0f, 0.16f, 0.0f);
+
+            const float col_y = iy + 66.0f * sc;
+            const float col_h = ih - 134.0f * sc;
+            const float c1_w = 240.0f * sc;
+            const float c2_w = 340.0f * sc;
+            const float c3_w = iw - 48.0f * sc - c1_w - c2_w - 28.0f * sc;
+            const float c1_x = ix + 24.0f * sc;
+            const float c2_x = c1_x + c1_w + 14.0f * sc;
+            const float c3_x = c2_x + c2_w + 14.0f * sc;
+
+            // Column 1: Containers (Pockets, Equipped 3D Bag, Safehouse Stash)
+            draw->draw_rect(draw->ctx, c1_x, col_y, c1_w, col_h, 0.08f, 0.10f, 0.14f, 0.86f, 6.0f * sc);
+            draw_str(c1_x + 12.0f * sc, col_y + 10.0f * sc, "КОНТЕЙНЕРЫ [← / →]",
+                     12.5f * sc, VISE_TEXT_WEIGHT_BOLD, 0.62f, 0.74f, 0.82f, 0.95f);
+            const int c_sel = snap.inv_containers.empty()
+                                  ? 0
+                                  : std::clamp(snap.inv_container_cursor, 0, static_cast<int>(snap.inv_containers.size()) - 1);
+            float cy = col_y + 36.0f * sc;
+            for (int i = 0; i < static_cast<int>(snap.inv_containers.size()); ++i) {
+                const auto& c = snap.inv_containers[static_cast<size_t>(i)];
+                const bool sel = (i == c_sel);
+                draw->draw_rect(draw->ctx, c1_x + 8.0f * sc, cy, c1_w - 16.0f * sc, 56.0f * sc,
+                                sel ? 0.95f : 0.11f, sel ? 0.98f : 0.13f, sel ? 0.96f : 0.18f,
+                                sel ? 0.96f : 0.80f, 5.0f * sc);
+                draw_str(c1_x + 18.0f * sc, cy + 8.0f * sc, c.name_ru, 15.0f * sc,
+                         VISE_TEXT_WEIGHT_BOLD, sel ? 0.06f : 0.93f, sel ? 0.08f : 0.95f, sel ? 0.08f : 0.98f, 1.0f);
+                char slb[64]{};
+                std::snprintf(slb, sizeof(slb), "Слоты: %d / %d%s", c.used_slots(), c.capacity_slots,
+                              c.is_bag() ? "  •  3D Сумка" : "");
+                draw_str(c1_x + 18.0f * sc, cy + 31.0f * sc, slb, 12.5f * sc,
+                         VISE_TEXT_WEIGHT_REGULAR, sel ? 0.18f : 0.58f, sel ? 0.42f : 0.84f, sel ? 0.28f : 0.68f, 1.0f);
+                cy += 64.0f * sc;
+            }
+
+            // Column 2: Items inside selected container
+            draw->draw_rect(draw->ctx, c2_x, col_y, c2_w, col_h, 0.08f, 0.10f, 0.14f, 0.86f, 6.0f * sc);
+            draw_str(c2_x + 12.0f * sc, col_y + 10.0f * sc, "ПРЕДМЕТЫ [↑ / ↓]",
+                     12.5f * sc, VISE_TEXT_WEIGHT_BOLD, 0.62f, 0.74f, 0.82f, 0.95f);
+            const InventoryContainer* sel_c =
+                snap.inv_containers.empty() ? nullptr : &snap.inv_containers[static_cast<size_t>(c_sel)];
+            const int i_sel = (sel_c && !sel_c->items.empty())
+                                  ? std::clamp(snap.inv_item_cursor, 0, static_cast<int>(sel_c->items.size()) - 1)
+                                  : 0;
+            float iy_row = col_y + 36.0f * sc;
+            if (!sel_c || sel_c->items.empty()) {
+                draw_str(c2_x + 16.0f * sc, iy_row + 12.0f * sc, "Контейнер пуст",
+                         15.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.56f, 0.62f, 0.70f, 0.90f);
+            } else {
+                const int max_vis = std::min<int>(static_cast<int>(sel_c->items.size()), 9);
+                for (int i = 0; i < max_vis; ++i) {
+                    const auto& st = sel_c->items[static_cast<size_t>(i)];
+                    const ItemSpec sp = InventoryEngine::item_spec(st.type);
+                    const bool sel = (i == i_sel);
+                    draw->draw_rect(draw->ctx, c2_x + 8.0f * sc, iy_row, c2_w - 16.0f * sc, 36.0f * sc,
+                                    sel ? 0.20f : 0.11f, sel ? 0.52f : 0.13f, sel ? 0.34f : 0.18f,
+                                    sel ? 0.96f : 0.78f, 4.0f * sc);
+                    draw_str(c2_x + 18.0f * sc, iy_row + 9.0f * sc, sp.name_ru, 14.5f * sc,
+                             sel ? VISE_TEXT_WEIGHT_BOLD : VISE_TEXT_WEIGHT_REGULAR,
+                             0.95f, 0.97f, 0.99f, 1.0f);
+                    draw_str(c2_x + c2_w - 20.0f * sc, iy_row + 9.0f * sc, "x" + std::to_string(st.count),
+                             14.5f * sc, VISE_TEXT_WEIGHT_BOLD, 0.48f, 0.98f, 0.66f, 1.0f, VISE_TEXT_ALIGN_RIGHT);
+                    iy_row += 40.0f * sc;
+                }
+            }
+
+            // Column 3: Item details & physical bag actions
+            draw->draw_rect(draw->ctx, c3_x, col_y, c3_w, col_h, 0.08f, 0.10f, 0.14f, 0.86f, 6.0f * sc);
+            draw_str(c3_x + 14.0f * sc, col_y + 10.0f * sc, "ДЕЙСТВИЯ",
+                     12.5f * sc, VISE_TEXT_WEIGHT_BOLD, 0.62f, 0.74f, 0.82f, 0.95f);
+            float dy = col_y + 38.0f * sc;
+            if (sel_c && !sel_c->items.empty()) {
+                const ItemSpec sp = InventoryEngine::item_spec(sel_c->items[static_cast<size_t>(i_sel)].type);
+                draw_str(c3_x + 14.0f * sc, dy, sp.name_ru, 18.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.96f, 0.99f, 1.0f, 1.0f);
+                dy += 30.0f * sc;
+                draw_str(c3_x + 14.0f * sc, dy, sp.desc_ru, 13.5f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.76f, 0.84f, 0.88f, 0.96f);
+                dy += 52.0f * sc;
+                draw_str(c3_x + 14.0f * sc, dy, "[Enter]  Использовать / Съесть", 14.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
+                         sp.consumable ? 0.44f : 0.48f, sp.consumable ? 0.98f : 0.52f, sp.consumable ? 0.62f : 0.58f, 1.0f);
+                dy += 28.0f * sc;
+                draw_str(c3_x + 14.0f * sc, dy, "[T]  Переложить в другой контейнер", 14.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
+                         0.88f, 0.92f, 0.96f, 1.0f);
+                dy += 28.0f * sc;
+                draw_str(c3_x + 14.0f * sc, dy,
+                         snap.inv_partner_nearby ? "[P]  Передать напарнику (рядом)" : "[P]  Напарник далеко (>4.5 м)",
+                         14.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
+                         snap.inv_partner_nearby ? 0.46f : 0.52f, snap.inv_partner_nearby ? 0.94f : 0.56f,
+                         snap.inv_partner_nearby ? 0.82f : 0.62f, 1.0f);
+                dy += 36.0f * sc;
+            }
+            draw_str(c3_x + 14.0f * sc, dy, "[X]  Бросить надетую сумку на землю",
+                     14.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.98f, 0.76f, 0.36f, 1.0f);
+            draw_str(c3_x + 14.0f * sc, dy + 22.0f * sc, "(Все вещи останутся внутри, подбор [E])",
+                     12.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.74f, 0.80f, 0.92f);
+
+            // Footer bar
+            const float fy = iy + ih - 44.0f * sc;
+            draw->draw_rect(draw->ctx, ix + 24.0f * sc, fy - 10.0f * sc, iw - 48.0f * sc, 1.5f * sc,
+                            1.0f, 1.0f, 1.0f, 0.16f, 0.0f);
+            draw_str(ix + 24.0f * sc, fy + 2.0f * sc,
+                     "[←/→] Контейнер  •  [↑/↓] Предмет  •  [Enter] Исп.  •  [T] Перелож.  •  [P] Напарнику  •  [X] Бросить  •  [I/Esc] Закрыть",
+                     12.5f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.72f, 0.78f, 0.86f, 0.95f);
+            if (!snap.inv_status_msg.empty()) {
+                draw_str(ix + 24.0f * sc, fy - 28.0f * sc, snap.inv_status_msg, 13.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         0.44f, 0.98f, 0.62f, 1.0f);
+            }
+        }
+
+        // Contextual [E] Day-1 Wreck Looting / Bag Pickup prompt (bottom-center)
         if (!snap.interact_prompt.empty()) {
             const float iw = 430.0f * sc;
             const float ih = 38.0f * sc;
@@ -3982,28 +4238,29 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             draw->draw_rect(draw->ctx, pad_x, body_y, cw, body_h, 0.07f, 0.09f, 0.12f, 0.88f, 6.0f * sc);
             draw_str(pad_x + 32.0f * sc, body_y + 24.0f * sc, "УПРАВЛЕНИЕ ЗОМБИ-DLC",
                      26.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.42f, 0.96f, 0.58f, 1.0f);
-            static constexpr const char* kKeys[12][2] = {
+            static constexpr const char* kKeys[13][2] = {
+                {"[I]", "Инвентарь и 3D-сумки MVP: карманы, рюкзак, склад убежища, прерываемая еда, передача [P], сброс [X]"},
                 {"[H]", "Использовать аптечку — обнуляет зелёную шкалу укусов, лечит HP и выносливость"},
-                {"[E]", "Обыскать брошенную машину Дня 1 (аптечка, канистра, патроны; спецтранспорт даёт броню)"},
+                {"[E]", "Подобрать брошенную 3D-сумку или обыскать машину Дня 1 (еда, аптечка, канистра, броня, сумки)"},
                 {"[R]", "В машине: заправить бак (+45%) и починить двигатель и шины из канистры/ремкомплекта"},
                 {"[G]", "GPS-маршрут к ближайшему POI Леониды (Убежище -> Больница -> 24/7 -> Полиция/Оружие)"},
                 {"[N]", "Внутри убежища: поспать 8 часов (восстановить силы, переждать ночь и сохранить мир)"},
                 {"[F7]", "Переключить активного героя (Джейсон <-> Люсия); прошлый герой становится напарником"},
                 {"[B]", "Команда напарнику: «Охранять позицию» <-> «Следовать за мной»"},
-                {"[K]", "Поставить 3D-баррикаду перед собой (до 6 штук с физической коллизией)"},
+                {"[K]", "Поставить 3D-баррикаду с блокировкой навмеша (до 6 штук)"},
                 {"[L]", "Запереть или отпереть ближайшую дверь убежища / магазина 24/7"},
                 {"[F5]", "Открыть / закрыть интерактивную панель тестов зомби"},
                 {"[F6]", "Открыть / закрыть это меню сохранений и настроек Зомби-DLC"},
                 {"[F8]", "Диагностическая телеметрия и дамп клипсетов в vise.log"},
             };
-            float ky = body_y + 66.0f * sc;
-            for (int i = 0; i < 12; ++i) {
-                draw->draw_rect(draw->ctx, pad_x + 32.0f * sc, ky, 72.0f * sc, 30.0f * sc, 0.14f, 0.22f, 0.18f, 0.95f, 4.0f * sc);
-                draw_str(pad_x + 68.0f * sc, ky + 5.0f * sc, kKeys[i][0], 15.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+            float ky = body_y + 62.0f * sc;
+            for (int i = 0; i < 13; ++i) {
+                draw->draw_rect(draw->ctx, pad_x + 32.0f * sc, ky, 72.0f * sc, 28.0f * sc, 0.14f, 0.22f, 0.18f, 0.95f, 4.0f * sc);
+                draw_str(pad_x + 68.0f * sc, ky + 4.0f * sc, kKeys[i][0], 15.0f * sc, VISE_TEXT_WEIGHT_BOLD,
                          0.44f, 0.98f, 0.62f, 1.0f, VISE_TEXT_ALIGN_CENTER);
-                draw_str(pad_x + 122.0f * sc, ky + 5.0f * sc, kKeys[i][1], 16.0f * sc, VISE_TEXT_WEIGHT_REGULAR,
+                draw_str(pad_x + 122.0f * sc, ky + 4.0f * sc, kKeys[i][1], 15.5f * sc, VISE_TEXT_WEIGHT_REGULAR,
                          0.90f, 0.93f, 0.96f, 1.0f);
-                ky += 38.0f * sc;
+                ky += 35.0f * sc;
             }
         }
 

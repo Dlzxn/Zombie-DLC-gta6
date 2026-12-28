@@ -85,6 +85,7 @@ def main() -> int:
         NATIVE_DIR / "src" / "zm_save_engine.cpp",
         NATIVE_DIR / "src" / "zm_menu_fsm.cpp",
         NATIVE_DIR / "src" / "zm_zombie_engine.cpp",
+        NATIVE_DIR / "src" / "zm_inventory_engine.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_boot_cinema.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_vise_adapter.cpp",
         NATIVE_DIR / "vise_adapter" / "zm_zombie_runtime.cpp",
@@ -127,6 +128,7 @@ def main() -> int:
         NATIVE_DIR / "src" / "zm_save_engine.cpp",
         NATIVE_DIR / "src" / "zm_menu_fsm.cpp",
         NATIVE_DIR / "src" / "zm_zombie_engine.cpp",
+        NATIVE_DIR / "src" / "zm_inventory_engine.cpp",
         NATIVE_DIR / "tests" / "zm_tests.cpp",
     ]
     tests_out = OUT_DIR / "zm_tests.exe"
