@@ -96,7 +96,7 @@ def main() -> int:
         f'cl.exe /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W4 /LD '
         f'/I"{inc}" /I"{vise_inc}" '
         + " ".join(f'"{s}"' for s in src_asi)
-        + f' /Fo"{obj_dir}\\\\" /Fe"{asi_out}" /link xinput.lib user32.lib gdi32.lib gdiplus.lib'
+        + f' /Fo"{obj_dir}\\\\" /Fe"{asi_out}" /link xinput.lib user32.lib gdi32.lib d2d1.lib dwrite.lib windowscodecs.lib ole32.lib'
     )
     run_with_vcvars(vcvars, cl_asi, REPO_ROOT)
 

@@ -1,10 +1,17 @@
 #include "zm_boot_cinema.hpp"
 #include "zm_save_engine.hpp"
 
-// Note: Do NOT define NOMINMAX before <gdiplus.h> (MSVC GDI+ headers rely on min/max).
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
-#include <objidl.h>
-#include <gdiplus.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <xinput.h>
 
 #include <algorithm>
@@ -18,9 +25,13 @@
 #include <optional>
 #include <thread>
 
+using Microsoft::WRL::ComPtr;
+
 namespace zm {
 
 namespace {
+
+constexpr float kPiF = 3.14159265358979323846f;
 
 std::atomic<int32_t> g_cinema_choice{0}; // 0=waiting, 1=campaign, 2=zombie
 std::atomic<bool> g_cinema_running{false};
@@ -35,7 +46,20 @@ std::string g_cinema_loading_detail = "Инициализация Зомби-DLC
 std::string g_cinema_profile_hint = "Profile_1";
 std::filesystem::path g_cinema_saves_root;
 
-std::mutex g_gdip_decode_mu;
+std::mutex g_wic_decode_mu;
+
+float clampf(float v, float lo, float hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+float lerpf(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
+float smoothstep(float t) {
+    t = clampf(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
 
 std::filesystem::path get_local_appdata_cinema() {
     wchar_t buf[32768]{};
@@ -100,96 +124,142 @@ HWND find_game_window_cinema() {
     return ctx.best;
 }
 
-float clampf(float v, float lo, float hi) {
-    return (v < lo) ? lo : ((v > hi) ? hi : v);
-}
-
-float lerpf(float a, float b, float t) {
-    return a + (b - a) * t;
-}
-
-std::unique_ptr<Gdiplus::Bitmap> load_cached_art_bitmap(const std::filesystem::path& path, int max_w, int max_h) {
+ComPtr<ID2D1Bitmap> load_d2d_bitmap_wic(
+    IWICImagingFactory* wic,
+    ID2D1RenderTarget* rt,
+    const std::filesystem::path& path) {
+    if (!wic || !rt || path.empty()) return nullptr;
     std::error_code ec;
-    if (path.empty() || !std::filesystem::is_regular_file(path, ec)) {
+    if (!std::filesystem::is_regular_file(path, ec)) return nullptr;
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder))) {
         return nullptr;
     }
-    std::unique_ptr<Gdiplus::Bitmap> raw(Gdiplus::Bitmap::FromFile(path.c_str(), FALSE));
-    if (!raw || raw->GetLastStatus() != Gdiplus::Ok) {
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return nullptr;
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic->CreateFormatConverter(&converter))) return nullptr;
+    if (FAILED(converter->Initialize(
+            frame.Get(),
+            GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeMedianCut))) {
         return nullptr;
     }
-    const int src_w = static_cast<int>(raw->GetWidth());
-    const int src_h = static_cast<int>(raw->GetHeight());
-    if (src_w <= 0 || src_h <= 0) return nullptr;
 
-    float scale = 1.0f;
-    if (src_w > max_w) scale = (std::min)(scale, static_cast<float>(max_w) / static_cast<float>(src_w));
-    if (src_h > max_h) scale = (std::min)(scale, static_cast<float>(max_h) / static_cast<float>(src_h));
-    const int dst_w = (std::max)(1, static_cast<int>(std::lround(src_w * scale)));
-    const int dst_h = (std::max)(1, static_cast<int>(std::lround(src_h * scale)));
-
-    auto cached = std::make_unique<Gdiplus::Bitmap>(dst_w, dst_h, PixelFormat32bppPARGB);
-    if (!cached || cached->GetLastStatus() != Gdiplus::Ok) return nullptr;
-    Gdiplus::Graphics g(cached.get());
-    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    g.DrawImage(raw.get(), 0, 0, dst_w, dst_h);
-    return cached;
+    ComPtr<ID2D1Bitmap> bmp;
+    if (FAILED(rt->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &bmp))) {
+        return nullptr;
+    }
+    return bmp;
 }
 
-void draw_cover_ken_burns(
-    Gdiplus::Graphics& g,
-    Gdiplus::Bitmap* bmp,
-    const Gdiplus::RectF& dst,
+void draw_cover_ken_burns_d2d(
+    ID2D1RenderTarget* rt,
+    ID2D1Bitmap* bmp,
+    const D2D1_RECT_F& dst,
     float zoom,
     float pan_x,
     float pan_y,
     float alpha) {
-    if (!bmp || alpha <= 0.005f) return;
-    const float bw = static_cast<float>(bmp->GetWidth());
-    const float bh = static_cast<float>(bmp->GetHeight());
-    if (bw <= 1.0f || bh <= 1.0f || dst.Width <= 1.0f || dst.Height <= 1.0f) return;
+    if (!rt || !bmp || alpha <= 0.004f) return;
+    const D2D1_SIZE_F sz = bmp->GetSize();
+    const float dw = dst.right - dst.left;
+    const float dh = dst.bottom - dst.top;
+    if (sz.width <= 1.0f || sz.height <= 1.0f || dw <= 1.0f || dh <= 1.0f) return;
 
-    const float dst_aspect = dst.Width / dst.Height;
-    const float src_aspect = bw / bh;
-    float crop_w = bw;
-    float crop_h = bh;
+    const float dst_aspect = dw / dh;
+    const float src_aspect = sz.width / sz.height;
+    float crop_w = sz.width;
+    float crop_h = sz.height;
     if (src_aspect > dst_aspect) {
-        crop_w = bh * dst_aspect;
+        crop_w = sz.height * dst_aspect;
     } else {
-        crop_h = bw / dst_aspect;
+        crop_h = sz.width / dst_aspect;
     }
     const float z = clampf(zoom, 1.0f, 1.35f);
     crop_w /= z;
     crop_h /= z;
 
-    const float max_ox = (std::max)(0.0f, (bw - crop_w) * 0.5f);
-    const float max_oy = (std::max)(0.0f, (bh - crop_h) * 0.5f);
-    const float sx = clampf((bw - crop_w) * 0.5f + pan_x * max_ox, 0.0f, (std::max)(0.0f, bw - crop_w));
-    const float sy = clampf((bh - crop_h) * 0.5f + pan_y * max_oy, 0.0f, (std::max)(0.0f, bh - crop_h));
+    const float max_ox = std::max(0.0f, (sz.width - crop_w) * 0.5f);
+    const float max_oy = std::max(0.0f, (sz.height - crop_h) * 0.5f);
+    const float sx = clampf((sz.width - crop_w) * 0.5f + pan_x * max_ox, 0.0f, std::max(0.0f, sz.width - crop_w));
+    const float sy = clampf((sz.height - crop_h) * 0.5f + pan_y * max_oy, 0.0f, std::max(0.0f, sz.height - crop_h));
 
-    if (alpha >= 0.995f) {
-        g.DrawImage(bmp, dst, sx, sy, crop_w, crop_h, Gdiplus::UnitPixel);
-    } else {
-        Gdiplus::ImageAttributes ia;
-        Gdiplus::ColorMatrix cm = {{
-            {1.0f, 0.0f, 0.0f, 0.0f, 0.0f},
-            {0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
-            {0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
-            {0.0f, 0.0f, 0.0f, clampf(alpha, 0.0f, 1.0f), 0.0f},
-            {0.0f, 0.0f, 0.0f, 0.0f, 1.0f},
-        }};
-        ia.SetColorMatrix(&cm, Gdiplus::ColorMatrixFlagsDefault, Gdiplus::ColorAdjustTypeBitmap);
-        g.DrawImage(bmp, dst, sx, sy, crop_w, crop_h, Gdiplus::UnitPixel, &ia);
+    const D2D1_RECT_F src = D2D1::RectF(sx, sy, sx + crop_w, sy + crop_h);
+    rt->DrawBitmap(bmp, dst, clampf(alpha, 0.0f, 1.0f), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src);
+}
+
+void draw_arc_d2d(
+    ID2D1Factory* factory,
+    ID2D1RenderTarget* rt,
+    ID2D1Brush* brush,
+    ID2D1StrokeStyle* stroke_style,
+    float cx,
+    float cy,
+    float radius,
+    float start_deg,
+    float sweep_deg,
+    float stroke_w) {
+    if (!factory || !rt || !brush || sweep_deg <= 0.5f) return;
+    if (sweep_deg >= 359.5f) {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), brush, stroke_w);
+        return;
     }
+    const float a0 = start_deg * (kPiF / 180.0f);
+    const float a1 = (start_deg + sweep_deg) * (kPiF / 180.0f);
+    const D2D1_POINT_2F p0 = D2D1::Point2F(cx + std::cos(a0) * radius, cy + std::sin(a0) * radius);
+    const D2D1_POINT_2F p1 = D2D1::Point2F(cx + std::cos(a1) * radius, cy + std::sin(a1) * radius);
+
+    ComPtr<ID2D1PathGeometry> geom;
+    if (FAILED(factory->CreatePathGeometry(&geom))) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geom->Open(&sink))) return;
+    sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+    D2D1_ARC_SEGMENT arc{};
+    arc.point = p1;
+    arc.size = D2D1::SizeF(radius, radius);
+    arc.rotationAngle = 0.0f;
+    arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+    arc.arcSize = (sweep_deg > 180.0f) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+    sink->AddArc(arc);
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    sink->Close();
+
+    rt->DrawGeometry(geom.Get(), brush, stroke_w, stroke_style);
+}
+
+void draw_shadow_text_d2d(
+    ID2D1RenderTarget* rt,
+    const std::wstring& txt,
+    IDWriteTextFormat* fmt,
+    const D2D1_RECT_F& rect,
+    const D2D1_COLOR_F& col,
+    ID2D1SolidColorBrush* brush,
+    float shadow_px = 2.0f) {
+    if (!rt || !fmt || !brush || txt.empty()) return;
+    brush->SetColor(D2D1::ColorF(0.02f, 0.03f, 0.05f, col.a * 0.78f));
+    const D2D1_RECT_F sr = D2D1::RectF(rect.left + shadow_px, rect.top + shadow_px,
+                                       rect.right + shadow_px, rect.bottom + shadow_px);
+    rt->DrawText(txt.c_str(), static_cast<UINT32>(txt.size()), fmt, sr, brush);
+    brush->SetColor(col);
+    rt->DrawText(txt.c_str(), static_cast<UINT32>(txt.size()), fmt, rect, brush);
 }
 
 enum class CinemaPage {
-    ModeSelect = 0,       // Full-screen GTA VI split-screen (Left=Story, Right=Zombie DLC, Hold to select!)
-    ZombieMain = 1,       // Продолжить / Новая игра / Загрузить / Назад (over live Zombie art!)
+    ModeSelect = 0,       // Full-screen GPU GTA VI split-screen (Left=Story, Right=Zombie DLC, Hold to confirm!)
+    ZombieMain = 1,       // Продолжить / Новая игра / Загрузить / Назад over animated Zombie art
     NewGameSlots = 2,     // Слот 1 / Слот 2 / Назад
     LoadSlots = 3,        // Слот 1 / Слот 2 / Назад
     ConfirmOverwrite = 4, // Заменить / Отмена
     ConfirmBackup = 5,    // Восстановить / Отмена
-    LoadingWorld = 6,     // Full-screen GTA loading artwork slideshow (hides Lucia & unloaded void 100%!)
+    LoadingWorld = 6,     // Full-screen GPU GTA artwork slideshow
+    BlackSettle = 7,      // Pure cinema black settle (2.2s) -> smooth layered fade-out straight into loaded Key Lento!
 };
 
 struct CinemaMenuItem {
@@ -214,39 +284,69 @@ struct CinemaUiState {
     int height = 720;
     HWND hwnd = nullptr;
     HWND game_hwnd = nullptr;
+    bool quit_requested = false;
 
-    // Off-screen 32-bit DIB backbuffer for zero-flicker 60 FPS painting
-    HDC mem_dc = nullptr;
-    HBITMAP mem_bmp = nullptr;
-    HGDIOBJ mem_old_bmp = nullptr;
+    // Hardware Direct2D / DirectWrite / WIC resources (rendered on RTX 5070 GPU at VSync!)
+    ComPtr<ID2D1Factory> d2d_factory;
+    ComPtr<IDWriteFactory> dwrite_factory;
+    ComPtr<IWICImagingFactory> wic_factory;
+    ComPtr<ID2D1HwndRenderTarget> rt;
+    ComPtr<ID2D1SolidColorBrush> solid_brush;
+    ComPtr<ID2D1StrokeStyle> round_stroke;
+    ComPtr<ID2D1Layer> clip_layer;
 
-    // Pre-scaled artwork bitmaps
-    std::unique_ptr<Gdiplus::Bitmap> bmp_story;
-    std::unique_ptr<Gdiplus::Bitmap> bmp_zombie;
-    std::array<std::unique_ptr<Gdiplus::Bitmap>, 4> loading_slides;
+    // GPU VRAM textures
+    ComPtr<ID2D1Bitmap> bmp_story;
+    ComPtr<ID2D1Bitmap> bmp_zombie;
+    std::array<ComPtr<ID2D1Bitmap>, 4> loading_slides;
     int loading_slide_count = 0;
 
-    // Animation & timing
+    // DirectWrite text formats (rebuilt when screen scale changes)
+    float cached_font_sc = 0.0f;
+    ComPtr<IDWriteTextFormat> tf_top_c;
+    ComPtr<IDWriteTextFormat> tf_top_sub_c;
+    ComPtr<IDWriteTextFormat> tf_pill_c;
+    ComPtr<IDWriteTextFormat> tf_title_l;
+    ComPtr<IDWriteTextFormat> tf_title_r;
+    ComPtr<IDWriteTextFormat> tf_sub_l;
+    ComPtr<IDWriteTextFormat> tf_sub_r;
+    ComPtr<IDWriteTextFormat> tf_hint_l;
+    ComPtr<IDWriteTextFormat> tf_hint_r;
+    ComPtr<IDWriteTextFormat> tf_pct_c;
+    ComPtr<IDWriteTextFormat> tf_menu_hdr_l;
+    ComPtr<IDWriteTextFormat> tf_menu_sub_l;
+    ComPtr<IDWriteTextFormat> tf_menu_it_l;
+    ComPtr<IDWriteTextFormat> tf_menu_its_l;
+    ComPtr<IDWriteTextFormat> tf_load_brand_l;
+    ComPtr<IDWriteTextFormat> tf_load_tip_l;
+    ComPtr<IDWriteTextFormat> tf_load_stage_r;
+    ComPtr<IDWriteTextFormat> tf_load_pct_l;
+
+    // High-precision timing (QueryPerformanceCounter)
+    LARGE_INTEGER qpc_freq{};
+    LARGE_INTEGER qpc_last{};
     uint64_t opened_ms = 0;
-    uint64_t last_tick_ms = 0;
     double elapsed_sec = 0.0;
     double loading_elapsed_sec = 0.0;
 
     // Split-screen mode selector dynamics
     int focused_side = 1; // 0 = Story (Left), 1 = Zombie DLC (Right)
-    int holding_side = -1; // -1 = none, 0 = holding Left, 1 = holding Right
-    float hold_progress = 0.0f; // 0..1 (reaches 1.0 in ~0.68s -> confirms!)
-    float split_ratio = 0.50f;  // smooth animated center divider ratio
+    int holding_side = -1;
+    float hold_progress = 0.0f;
+    float split_ratio = 0.50f;
     bool mouse_down_mode = false;
     int mouse_down_side = -1;
 
-    // Layered fade-out state (smooth alpha 255 -> 0 when Story chosen or World READY!)
-    bool fading_out = false;
-    float window_alpha = 1.0f;
-    double ready_hold_sec = 0.0;
+    // Loading -> BlackSettle -> Smooth layered fade-out
     float displayed_load_progress = 0.08f;
+    float black_overlay_alpha = 0.0f; // 0 = art visible, 1 = pure black
+    bool fading_to_black = false;
+    bool story_chosen = false;
+    double black_settle_sec = 0.0;    // counts up to 2.2s pure black settle!
+    bool layered_reveal_active = false;
+    float reveal_alpha = 1.0f;        // 1.0 -> 0.0 over 0.95s smooth ease-out!
 
-    // Slot submenu state
+    // Submenu state
     int selected = 0;
     int hovered = -1;
     int pending_slot = 1;
@@ -262,62 +362,92 @@ struct CinemaUiState {
     std::wstring panel_subtitle;
     std::wstring error_banner;
 
-    void create_backbuffer(int w, int h) {
-        destroy_backbuffer();
-        width = (std::max)(640, w);
-        height = (std::max)(360, h);
-        HDC screen_dc = GetDC(nullptr);
-        mem_dc = CreateCompatibleDC(screen_dc);
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = width;
-        bmi.bmiHeader.biHeight = -height; // top-down
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        void* bits = nullptr;
-        mem_bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        mem_old_bmp = SelectObject(mem_dc, mem_bmp);
-        ReleaseDC(nullptr, screen_dc);
-    }
-
-    void destroy_backbuffer() {
-        if (mem_dc) {
-            if (mem_old_bmp) SelectObject(mem_dc, mem_old_bmp);
-            if (mem_bmp) DeleteObject(mem_bmp);
-            DeleteDC(mem_dc);
-        }
-        mem_dc = nullptr;
-        mem_bmp = nullptr;
-        mem_old_bmp = nullptr;
-    }
-
-    void load_artworks() {
-        const auto art_dir = find_art_directory();
-        if (art_dir.empty()) return;
-        bmp_story = load_cached_art_bitmap(art_dir / L"mode_story.jpg", 1600, 900);
-        bmp_zombie = load_cached_art_bitmap(art_dir / L"mode_zombie.jpg", 1600, 900);
-
-        const wchar_t* slide_names[4] = {
-            L"load_slide_1.jpg",
-            L"load_slide_2.jpg",
-            L"load_slide_3.jpg",
-            L"mode_zombie.jpg",
-        };
+    void release_device_resources() {
+        bmp_story.Reset();
+        bmp_zombie.Reset();
+        for (auto& s : loading_slides) s.Reset();
         loading_slide_count = 0;
-        for (int i = 0; i < 4; ++i) {
-            auto b = load_cached_art_bitmap(art_dir / slide_names[i], 1600, 900);
-            if (b) {
-                loading_slides[static_cast<size_t>(loading_slide_count++)] = std::move(b);
+        clip_layer.Reset();
+        solid_brush.Reset();
+        rt.Reset();
+    }
+
+    void ensure_fonts(float sc) {
+        if (std::fabs(sc - cached_font_sc) < 0.01f && tf_title_l) return;
+        if (!dwrite_factory) return;
+        cached_font_sc = sc;
+
+        auto make_tf = [&](float px, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT align) -> ComPtr<IDWriteTextFormat> {
+            ComPtr<IDWriteTextFormat> tf;
+            if (SUCCEEDED(dwrite_factory->CreateTextFormat(
+                    L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    std::max(11.0f, px), L"ru-RU", &tf))) {
+                tf->SetTextAlignment(align);
+                tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+            return tf;
+        };
+
+        tf_top_c        = make_tf(22.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_CENTER);
+        tf_top_sub_c    = make_tf(13.5f * sc, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+        tf_pill_c       = make_tf(12.5f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_CENTER);
+        tf_title_l      = make_tf(54.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf_title_r      = make_tf(54.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_TRAILING);
+        tf_sub_l        = make_tf(18.0f * sc, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf_sub_r        = make_tf(18.0f * sc, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_TRAILING);
+        tf_hint_l       = make_tf(16.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf_hint_r       = make_tf(16.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_TRAILING);
+        tf_pct_c        = make_tf(19.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_CENTER);
+        tf_menu_hdr_l   = make_tf(28.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf_menu_sub_l   = make_tf(14.5f * sc, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf_menu_it_l    = make_tf(21.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf_menu_its_l   = make_tf(13.5f * sc, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf_load_brand_l = make_tf(20.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf_load_tip_l   = make_tf(17.0f * sc, DWRITE_FONT_WEIGHT_REGULAR,   DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf_load_stage_r = make_tf(16.5f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_TRAILING);
+        tf_load_pct_l   = make_tf(15.0f * sc, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+
+    bool ensure_device_resources() {
+        if (rt) return true;
+        if (!d2d_factory || !hwnd) return false;
+
+        D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+        D2D1_HWND_RENDER_TARGET_PROPERTIES hrtp = D2D1::HwndRenderTargetProperties(
+            hwnd,
+            D2D1::SizeU(static_cast<UINT32>(std::max(1, width)), static_cast<UINT32>(std::max(1, height))),
+            D2D1_PRESENT_OPTIONS_NONE); // Hardware VSync!
+
+        if (FAILED(d2d_factory->CreateHwndRenderTarget(rtp, hrtp, &rt))) {
+            return false;
+        }
+        rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &solid_brush);
+        rt->CreateLayer(nullptr, &clip_layer);
+
+        // Upload artworks straight into GPU VRAM via WIC
+        const auto art_dir = find_art_directory();
+        if (!art_dir.empty() && wic_factory) {
+            bmp_story = load_d2d_bitmap_wic(wic_factory.Get(), rt.Get(), art_dir / L"mode_story.jpg");
+            bmp_zombie = load_d2d_bitmap_wic(wic_factory.Get(), rt.Get(), art_dir / L"mode_zombie.jpg");
+            const wchar_t* slide_names[4] = {
+                L"load_slide_1.jpg",
+                L"load_slide_2.jpg",
+                L"load_slide_3.jpg",
+                L"mode_zombie.jpg",
+            };
+            loading_slide_count = 0;
+            for (int i = 0; i < 4; ++i) {
+                auto b = load_d2d_bitmap_wic(wic_factory.Get(), rt.Get(), art_dir / slide_names[i]);
+                if (b) {
+                    loading_slides[static_cast<size_t>(loading_slide_count++)] = b;
+                }
             }
         }
-    }
-
-    void release_artworks() {
-        bmp_story.reset();
-        bmp_zombie.reset();
-        for (auto& s : loading_slides) s.reset();
-        loading_slide_count = 0;
+        return true;
     }
 
     void refresh_slots() {
@@ -396,7 +526,6 @@ struct CinemaUiState {
             items.push_back({L"Отмена", L"", false, false, {}});
         }
 
-        // Right-side translucent glass card geometry scaled to current screen
         const float sc = clampf(static_cast<float>(height) / 1080.0f, 0.72f, 1.45f);
         const int card_w = static_cast<int>(520.0f * sc);
         const int card_right = width - static_cast<int>(84.0f * sc);
@@ -410,7 +539,7 @@ struct CinemaUiState {
         for (const auto& it : items) {
             total_h += (it.subtitle.empty() ? back_h : row_h) + gap;
         }
-        const int card_top = (std::max)(static_cast<int>(60.0f * sc), (height - total_h) / 2);
+        const int card_top = std::max(static_cast<int>(60.0f * sc), (height - total_h) / 2);
         int y = card_top + static_cast<int>(118.0f * sc);
         for (auto& it : items) {
             const int h = it.subtitle.empty() ? back_h : row_h;
@@ -447,24 +576,26 @@ void begin_zombie_loading_screen(CinemaUiState& ui, const std::string& action, i
     g_cinema_world_failed.store(false, std::memory_order_release);
     g_cinema_progress_pm.store(80, std::memory_order_release);
 
-    // Stay full-screen & transition straight into GTA VI Artwork Loading Slideshow!
-    // Unblock AutoloadTask NOW while our loading art completely masks Lucia & the unloaded void!
     ui.page = CinemaPage::LoadingWorld;
     ui.loading_elapsed_sec = 0.0;
     ui.displayed_load_progress = 0.08f;
-    ui.ready_hold_sec = 0.0;
-    ui.fading_out = false;
-    ui.window_alpha = 1.0f;
+    ui.black_overlay_alpha = 0.0f;
+    ui.fading_to_black = false;
+    ui.story_chosen = false;
+    ui.black_settle_sec = 0.0;
+    ui.layered_reveal_active = false;
+    ui.reveal_alpha = 1.0f;
     g_cinema_choice.store(2, std::memory_order_release);
 }
 
-void begin_story_mode_fadeout(CinemaUiState& ui) {
+void begin_story_mode_transition(CinemaUiState& ui) {
     {
         std::lock_guard<std::mutex> lk(g_cinema_mu);
         g_cinema_sel.choice = 1;
     }
     g_cinema_choice.store(1, std::memory_order_release);
-    ui.fading_out = true;
+    ui.story_chosen = true;
+    ui.fading_to_black = true;
 }
 
 void activate_submenu_item(CinemaUiState& ui, int idx) {
@@ -572,7 +703,7 @@ void activate_submenu_item(CinemaUiState& ui, int idx) {
 }
 
 void submenu_go_back(CinemaUiState& ui) {
-    if (ui.page == CinemaPage::ModeSelect || ui.page == CinemaPage::LoadingWorld) return;
+    if (ui.page == CinemaPage::ModeSelect || ui.page == CinemaPage::LoadingWorld || ui.page == CinemaPage::BlackSettle) return;
     if (ui.page == CinemaPage::ZombieMain) {
         ui.page = CinemaPage::ModeSelect;
         ui.focused_side = 1;
@@ -603,168 +734,159 @@ void submenu_move_cursor(CinemaUiState& ui, int dir) {
     ui.hovered = -1;
 }
 
-void draw_shadow_text(
-    Gdiplus::Graphics& g,
-    const std::wstring& txt,
-    const Gdiplus::Font& font,
-    const Gdiplus::RectF& rect,
-    const Gdiplus::StringFormat& fmt,
-    const Gdiplus::Color& col,
-    float shadow_px = 2.0f) {
-    Gdiplus::SolidBrush sb(Gdiplus::Color(static_cast<BYTE>(col.GetA() * 0.72f), 6, 8, 12));
-    Gdiplus::RectF sr = rect;
-    sr.X += shadow_px;
-    sr.Y += shadow_px;
-    g.DrawString(txt.c_str(), -1, &font, sr, &fmt, &sb);
-    Gdiplus::SolidBrush tb(col);
-    g.DrawString(txt.c_str(), -1, &font, rect, &fmt, &tb);
+ComPtr<ID2D1LinearGradientBrush> make_vgrad(
+    ID2D1RenderTarget* rt,
+    float y0,
+    float y1,
+    const D2D1_COLOR_F& c0,
+    const D2D1_COLOR_F& c1) {
+    D2D1_GRADIENT_STOP stops[2] = {{0.0f, c0}, {1.0f, c1}};
+    ComPtr<ID2D1GradientStopCollection> col;
+    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &col))) return nullptr;
+    ComPtr<ID2D1LinearGradientBrush> br;
+    rt->CreateLinearGradientBrush(
+        D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, y0), D2D1::Point2F(0.0f, y1)),
+        col.Get(), &br);
+    return br;
 }
 
-void render_mode_select(Gdiplus::Graphics& g, CinemaUiState& ui) {
-    const float W = static_cast<float>(ui.width);
-    const float H = static_cast<float>(ui.height);
-    const float sc = clampf(H / 1080.0f, 0.72f, 1.45f);
-    const float t = static_cast<float>(ui.elapsed_sec);
+ComPtr<ID2D1LinearGradientBrush> make_hgrad(
+    ID2D1RenderTarget* rt,
+    float x0,
+    float x1,
+    const D2D1_COLOR_F& c0,
+    const D2D1_COLOR_F& c1) {
+    D2D1_GRADIENT_STOP stops[2] = {{0.0f, c0}, {1.0f, c1}};
+    ComPtr<ID2D1GradientStopCollection> col;
+    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &col))) return nullptr;
+    ComPtr<ID2D1LinearGradientBrush> br;
+    rt->CreateLinearGradientBrush(
+        D2D1::LinearGradientBrushProperties(D2D1::Point2F(x0, 0.0f), D2D1::Point2F(x1, 0.0f)),
+        col.Get(), &br);
+    return br;
+}
 
+ComPtr<ID2D1PathGeometry> make_quad_geom(
+    ID2D1Factory* factory,
+    D2D1_POINT_2F p0,
+    D2D1_POINT_2F p1,
+    D2D1_POINT_2F p2,
+    D2D1_POINT_2F p3) {
+    ComPtr<ID2D1PathGeometry> geom;
+    if (FAILED(factory->CreatePathGeometry(&geom))) return nullptr;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geom->Open(&sink))) return nullptr;
+    sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_FILLED);
+    D2D1_POINT_2F pts[3] = {p1, p2, p3};
+    sink->AddLines(pts, 3);
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink->Close();
+    return geom;
+}
+
+void render_mode_select_d2d(CinemaUiState& ui, float W, float H, float sc) {
+    auto* rt = ui.rt.Get();
+    auto* br = ui.solid_brush.Get();
+    const float t = static_cast<float>(ui.elapsed_sec);
     const float slash = 54.0f * sc;
     const float split_x = W * ui.split_ratio;
 
-    // 1. LEFT HALF — STORY MODE (clipped polygon)
+    // 1. LEFT HALF — STORY MODE (GPU-clipped diagonal polygon)
     {
-        Gdiplus::GraphicsState st = g.Save();
-        Gdiplus::PointF left_poly[4] = {
-            {0.0f, 0.0f},
-            {split_x + slash, 0.0f},
-            {split_x - slash, H},
-            {0.0f, H},
-        };
-        Gdiplus::GraphicsPath lp;
-        lp.AddPolygon(left_poly, 4);
-        g.SetClip(&lp);
-
+        auto poly = make_quad_geom(ui.d2d_factory.Get(),
+                                   {0.0f, 0.0f}, {split_x + slash, 0.0f},
+                                   {split_x - slash, H}, {0.0f, H});
+        if (poly && ui.clip_layer) {
+            rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), poly.Get()), ui.clip_layer.Get());
+        }
         const bool active = (ui.focused_side == 0);
         const bool holding = (ui.holding_side == 0 && ui.hold_progress > 0.01f);
-        const float zoom = 1.07f + 0.035f * std::sin(t * 0.28f) + (active ? 0.03f : 0.0f) + (holding ? ui.hold_progress * 0.05f : 0.0f);
-        const float px = 0.25f * std::sin(t * 0.19f);
-        const float py = 0.18f * std::cos(t * 0.16f);
+        const float zoom = 1.07f + 0.032f * std::sin(t * 0.28f) + (active ? 0.03f : 0.0f) + (holding ? ui.hold_progress * 0.05f : 0.0f);
+        const float px = 0.24f * std::sin(t * 0.19f);
+        const float py = 0.16f * std::cos(t * 0.16f);
 
         if (ui.bmp_story) {
-            draw_cover_ken_burns(g, ui.bmp_story.get(), {0.0f, 0.0f, W * 0.68f, H}, zoom, px, py, 1.0f);
+            draw_cover_ken_burns_d2d(rt, ui.bmp_story.Get(), D2D1::RectF(0.0f, 0.0f, W * 0.68f, H), zoom, px, py, 1.0f);
         } else {
-            Gdiplus::LinearGradientBrush fb(
-                Gdiplus::PointF(0, 0), Gdiplus::PointF(W * 0.6f, H),
-                Gdiplus::Color(255, 224, 92, 138), Gdiplus::Color(255, 38, 22, 62));
-            g.FillRectangle(&fb, 0.0f, 0.0f, W, H);
+            auto fb = make_vgrad(rt, 0.0f, H, D2D1::ColorF(0.88f, 0.36f, 0.54f, 1.0f), D2D1::ColorF(0.15f, 0.09f, 0.24f, 1.0f));
+            if (fb) rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), fb.Get());
         }
 
-        // Dim inactive side; brighten focused/holding side
-        const BYTE dim_a = holding ? 22 : (active ? 44 : 138);
-        Gdiplus::SolidBrush dim(Gdiplus::Color(dim_a, 10, 8, 18));
-        g.FillRectangle(&dim, 0.0f, 0.0f, W, H);
+        const float dim_a = holding ? 0.08f : (active ? 0.16f : 0.54f);
+        br->SetColor(D2D1::ColorF(0.04f, 0.03f, 0.07f, dim_a));
+        rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), br);
 
-        // Warm sunset bottom readability gradient
-        Gdiplus::LinearGradientBrush vg(
-            Gdiplus::PointF(0, H * 0.45f), Gdiplus::PointF(0, H),
-            Gdiplus::Color(0, 14, 10, 22), Gdiplus::Color(232, 14, 10, 22));
-        g.FillRectangle(&vg, 0.0f, H * 0.45f, W, H * 0.55f);
+        auto vg = make_vgrad(rt, H * 0.45f, H, D2D1::ColorF(0.05f, 0.04f, 0.09f, 0.0f), D2D1::ColorF(0.05f, 0.04f, 0.09f, 0.91f));
+        if (vg) rt->FillRectangle(D2D1::RectF(0.0f, H * 0.45f, W, H), vg.Get());
 
-        g.Restore(st);
+        if (poly && ui.clip_layer) rt->PopLayer();
     }
 
-    // 2. RIGHT HALF — ZOMBIE DLC (clipped polygon)
+    // 2. RIGHT HALF — ZOMBIE DLC (GPU-clipped diagonal polygon)
     {
-        Gdiplus::GraphicsState st = g.Save();
-        Gdiplus::PointF right_poly[4] = {
-            {split_x + slash, 0.0f},
-            {W, 0.0f},
-            {W, H},
-            {split_x - slash, H},
-        };
-        Gdiplus::GraphicsPath rp;
-        rp.AddPolygon(right_poly, 4);
-        g.SetClip(&rp);
-
+        auto poly = make_quad_geom(ui.d2d_factory.Get(),
+                                   {split_x + slash, 0.0f}, {W, 0.0f},
+                                   {W, H}, {split_x - slash, H});
+        if (poly && ui.clip_layer) {
+            rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), poly.Get()), ui.clip_layer.Get());
+        }
         const bool active = (ui.focused_side == 1);
         const bool holding = (ui.holding_side == 1 && ui.hold_progress > 0.01f);
-        const float zoom = 1.07f + 0.035f * std::cos(t * 0.25f) + (active ? 0.03f : 0.0f) + (holding ? ui.hold_progress * 0.05f : 0.0f);
-        const float px = -0.25f * std::cos(t * 0.17f);
-        const float py = 0.18f * std::sin(t * 0.15f);
+        const float zoom = 1.07f + 0.032f * std::cos(t * 0.25f) + (active ? 0.03f : 0.0f) + (holding ? ui.hold_progress * 0.05f : 0.0f);
+        const float px = -0.24f * std::cos(t * 0.17f);
+        const float py = 0.16f * std::sin(t * 0.15f);
 
         if (ui.bmp_zombie) {
-            draw_cover_ken_burns(g, ui.bmp_zombie.get(), {W * 0.32f, 0.0f, W * 0.68f, H}, zoom, px, py, 1.0f);
+            draw_cover_ken_burns_d2d(rt, ui.bmp_zombie.Get(), D2D1::RectF(W * 0.32f, 0.0f, W, H), zoom, px, py, 1.0f);
         } else {
-            Gdiplus::LinearGradientBrush fb(
-                Gdiplus::PointF(W * 0.4f, 0), Gdiplus::PointF(W, H),
-                Gdiplus::Color(255, 22, 68, 48), Gdiplus::Color(255, 16, 12, 18));
-            g.FillRectangle(&fb, 0.0f, 0.0f, W, H);
+            auto fb = make_vgrad(rt, 0.0f, H, D2D1::ColorF(0.09f, 0.27f, 0.19f, 1.0f), D2D1::ColorF(0.06f, 0.05f, 0.07f, 1.0f));
+            if (fb) rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), fb.Get());
         }
 
-        const BYTE dim_a = holding ? 18 : (active ? 42 : 142);
-        Gdiplus::SolidBrush dim(Gdiplus::Color(dim_a, 6, 14, 10));
-        g.FillRectangle(&dim, 0.0f, 0.0f, W, H);
+        const float dim_a = holding ? 0.06f : (active ? 0.15f : 0.56f);
+        br->SetColor(D2D1::ColorF(0.02f, 0.05f, 0.04f, dim_a));
+        rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), br);
 
-        Gdiplus::LinearGradientBrush vg(
-            Gdiplus::PointF(0, H * 0.45f), Gdiplus::PointF(0, H),
-            Gdiplus::Color(0, 8, 14, 12), Gdiplus::Color(238, 6, 12, 10));
-        g.FillRectangle(&vg, 0.0f, H * 0.45f, W, H * 0.55f);
+        auto vg = make_vgrad(rt, H * 0.45f, H, D2D1::ColorF(0.03f, 0.05f, 0.04f, 0.0f), D2D1::ColorF(0.02f, 0.05f, 0.04f, 0.93f));
+        if (vg) rt->FillRectangle(D2D1::RectF(0.0f, H * 0.45f, W, H), vg.Get());
 
-        g.Restore(st);
+        if (poly && ui.clip_layer) rt->PopLayer();
     }
 
-    // 3. Top vignette + Center diagonal neon divider
+    // 3. Top vignette & glowing diagonal divider slash
     {
-        Gdiplus::LinearGradientBrush tg(
-            Gdiplus::PointF(0, 0), Gdiplus::PointF(0, H * 0.22f),
-            Gdiplus::Color(210, 6, 8, 14), Gdiplus::Color(0, 6, 8, 14));
-        g.FillRectangle(&tg, 0.0f, 0.0f, W, H * 0.22f);
+        auto tg = make_vgrad(rt, 0.0f, H * 0.22f, D2D1::ColorF(0.02f, 0.03f, 0.05f, 0.82f), D2D1::ColorF(0.02f, 0.03f, 0.05f, 0.0f));
+        if (tg) rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H * 0.22f), tg.Get());
 
-        const Gdiplus::Color glow_col = (ui.focused_side == 0)
-                                            ? Gdiplus::Color(150, 255, 128, 186)
-                                            : Gdiplus::Color(165, 72, 245, 134);
-        Gdiplus::Pen glow_pen(glow_col, 9.0f * sc);
-        g.DrawLine(&glow_pen, split_x + slash, 0.0f, split_x - slash, H);
-
-        Gdiplus::Pen core_pen(Gdiplus::Color(240, 248, 252, 255), 2.5f * sc);
-        g.DrawLine(&core_pen, split_x + slash, 0.0f, split_x - slash, H);
+        br->SetColor(ui.focused_side == 0
+                         ? D2D1::ColorF(1.0f, 0.50f, 0.73f, 0.58f)
+                         : D2D1::ColorF(0.28f, 0.96f, 0.53f, 0.62f));
+        rt->DrawLine(D2D1::Point2F(split_x + slash, 0.0f), D2D1::Point2F(split_x - slash, H), br, 9.0f * sc);
+        br->SetColor(D2D1::ColorF(0.97f, 0.99f, 1.0f, 0.95f));
+        rt->DrawLine(D2D1::Point2F(split_x + slash, 0.0f), D2D1::Point2F(split_x - slash, H), br, 2.5f * sc);
     }
 
-    // 4. Typography & Hold-to-Confirm rings/bars on BOTH halves
-    Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font f_top(&ff, 22.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_top_sub(&ff, 14.0f * sc, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::Font f_pill(&ff, 13.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_title(&ff, 54.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_sub(&ff, 18.0f * sc, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::Font f_hint(&ff, 16.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_pct(&ff, 20.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-
-    Gdiplus::StringFormat fmt_c;
-    fmt_c.SetAlignment(Gdiplus::StringAlignmentCenter);
-    fmt_c.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    Gdiplus::StringFormat fmt_l;
-    fmt_l.SetAlignment(Gdiplus::StringAlignmentNear);
-    fmt_l.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    Gdiplus::StringFormat fmt_r;
-    fmt_r.SetAlignment(Gdiplus::StringAlignmentFar);
-    fmt_r.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-    // Top centered header pill
+    // 4. Centered top header badge
     {
-        const float bw = 460.0f * sc;
+        const float bw = 470.0f * sc;
         const float bh = 62.0f * sc;
         const float bx = (W - bw) * 0.5f;
         const float by = 24.0f * sc;
-        Gdiplus::SolidBrush bg(Gdiplus::Color(186, 10, 12, 20));
-        g.FillRectangle(&bg, bx, by, bw, bh);
-        Gdiplus::Pen bp(Gdiplus::Color(90, 255, 255, 255), 1.2f * sc);
-        g.DrawRectangle(&bp, bx, by, bw, bh);
-        draw_shadow_text(g, L"GRAND THEFT AUTO VI", f_top, {bx, by + 6.0f * sc, bw, 28.0f * sc}, fmt_c,
-                         Gdiplus::Color(250, 250, 252, 255), 1.5f);
-        draw_shadow_text(g, L"ЗАЖМИТЕ ВЛЕВО ИЛИ ВПРАВО ДЛЯ ВЫБОРА РЕЖИМА", f_top_sub, {bx, by + 34.0f * sc, bw, 22.0f * sc}, fmt_c,
-                         Gdiplus::Color(210, 195, 204, 224), 1.0f);
+        const D2D1_RECT_F r = D2D1::RectF(bx, by, bx + bw, by + bh);
+        br->SetColor(D2D1::ColorF(0.04f, 0.05f, 0.08f, 0.76f));
+        rt->FillRectangle(r, br);
+        br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.34f));
+        rt->DrawRectangle(r, br, 1.2f * sc);
+        draw_shadow_text_d2d(rt, L"GRAND THEFT AUTO VI", ui.tf_top_c.Get(),
+                             D2D1::RectF(bx, by + 4.0f * sc, bx + bw, by + 34.0f * sc),
+                             D2D1::ColorF(0.98f, 0.99f, 1.0f, 0.98f), br, 1.5f);
+        draw_shadow_text_d2d(rt, L"ЗАЖМИТЕ ВЛЕВО ИЛИ ВПРАВО ДЛЯ ВЫБОРА РЕЖИМА", ui.tf_top_sub_c.Get(),
+                             D2D1::RectF(bx, by + 33.0f * sc, bx + bw, by + 58.0f * sc),
+                             D2D1::ColorF(0.78f, 0.82f, 0.89f, 0.88f), br, 1.0f);
     }
 
-    auto draw_side_hud = [&](int side) {
+    // 5. Left & Right side typography + GPU circular hold ring + progress bar
+    auto draw_side = [&](int side) {
         const bool is_left = (side == 0);
         const bool active = (ui.focused_side == side);
         const float hp = (ui.holding_side == side) ? ui.hold_progress : 0.0f;
@@ -772,279 +894,238 @@ void render_mode_select(Gdiplus::Graphics& g, CinemaUiState& ui) {
         const float box_w = 560.0f * sc;
         const float x0 = is_left ? margin : (W - margin - box_w);
         const float base_y = H - 235.0f * sc;
-        const Gdiplus::StringFormat& afmt = is_left ? fmt_l : fmt_r;
-        const Gdiplus::Color accent = is_left ? Gdiplus::Color(255, 255, 134, 178)
-                                              : Gdiplus::Color(255, 76, 240, 132);
-        const BYTE text_a = active ? 255 : 175;
+        const float ta = active ? 1.0f : 0.68f;
+        const D2D1_COLOR_F accent = is_left
+                                        ? D2D1::ColorF(1.0f, 0.52f, 0.70f, 1.0f)
+                                        : D2D1::ColorF(0.30f, 0.95f, 0.52f, 1.0f);
 
         // Category pill
         const float pw = 270.0f * sc;
         const float ph = 28.0f * sc;
         const float px = is_left ? x0 : (x0 + box_w - pw);
-        Gdiplus::SolidBrush pbg(Gdiplus::Color(active ? 210 : 120, is_left ? 95 : 18, is_left ? 28 : 74, is_left ? 58 : 38));
-        g.FillRectangle(&pbg, px, base_y, pw, ph);
-        Gdiplus::Pen pp(Gdiplus::Color(active ? 235 : 110, accent.GetR(), accent.GetG(), accent.GetB()), 1.4f * sc);
-        g.DrawRectangle(&pp, px, base_y, pw, ph);
-        draw_shadow_text(g, is_left ? L"ОРИГИНАЛЬНАЯ КАМПАНИЯ" : L"РЕЖИМ ВЫЖИВАНИЯ",
-                         f_pill, {px, base_y, pw, ph}, fmt_c,
-                         Gdiplus::Color(text_a, 248, 252, 255), 1.0f);
+        const D2D1_RECT_F pr = D2D1::RectF(px, base_y, px + pw, base_y + ph);
+        br->SetColor(is_left
+                         ? D2D1::ColorF(0.37f, 0.11f, 0.23f, active ? 0.84f : 0.48f)
+                         : D2D1::ColorF(0.07f, 0.29f, 0.15f, active ? 0.84f : 0.48f));
+        rt->FillRectangle(pr, br);
+        br->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, active ? 0.92f : 0.44f));
+        rt->DrawRectangle(pr, br, 1.4f * sc);
+        draw_shadow_text_d2d(rt, is_left ? L"ОРИГИНАЛЬНАЯ КАМПАНИЯ" : L"РЕЖИМ ВЫЖИВАНИЯ",
+                             ui.tf_pill_c.Get(), pr, D2D1::ColorF(0.98f, 0.99f, 1.0f, ta), br, 1.0f);
 
-        // Main Title
-        draw_shadow_text(g, is_left ? L"СЮЖЕТНЫЙ РЕЖИМ" : L"ЗОМБИ-DLC",
-                         f_title, {x0, base_y + 34.0f * sc, box_w, 66.0f * sc}, afmt,
-                         Gdiplus::Color(text_a, 255, 255, 255), 3.0f * sc);
+        // Title & subtitle
+        draw_shadow_text_d2d(rt, is_left ? L"СЮЖЕТНЫЙ РЕЖИМ" : L"ЗОМБИ-DLC",
+                             is_left ? ui.tf_title_l.Get() : ui.tf_title_r.Get(),
+                             D2D1::RectF(x0, base_y + 34.0f * sc, x0 + box_w, base_y + 100.0f * sc),
+                             D2D1::ColorF(1.0f, 1.0f, 1.0f, ta), br, 3.0f * sc);
+        draw_shadow_text_d2d(rt, is_left ? L"Классическая GTA VI • Сюжетные сейвы защищены"
+                                         : L"Охваченный эпидемией Key Lento • Отдельные слоты",
+                             is_left ? ui.tf_sub_l.Get() : ui.tf_sub_r.Get(),
+                             D2D1::RectF(x0, base_y + 102.0f * sc, x0 + box_w, base_y + 132.0f * sc),
+                             D2D1::ColorF(0.85f, 0.88f, 0.93f, active ? 0.92f : 0.56f), br, 1.5f);
 
-        // Subtitle
-        draw_shadow_text(g, is_left ? L"Классическая GTA VI • Сюжетные сейвы защищены"
-                                    : L"Охваченный эпидемией Key Lento • Отдельные слоты",
-                         f_sub, {x0, base_y + 104.0f * sc, box_w, 28.0f * sc}, afmt,
-                         Gdiplus::Color(static_cast<BYTE>(active ? 232 : 145), 215, 224, 236), 1.5f);
-
-        // Hold ring + prompt bar
-        const float ring_d = 46.0f * sc;
+        // Hold ring
+        const float ring_d = 48.0f * sc;
         const float ry = base_y + 144.0f * sc;
         const float rx = is_left ? x0 : (x0 + box_w - ring_d);
+        const float rcx = rx + ring_d * 0.5f;
+        const float rcy = ry + ring_d * 0.5f;
+        const float rad = (ring_d - 8.0f * sc) * 0.5f;
 
-        // Ring background
-        Gdiplus::SolidBrush rbg(Gdiplus::Color(180, 12, 16, 22));
-        g.FillEllipse(&rbg, rx, ry, ring_d, ring_d);
-        Gdiplus::Pen rtrack(Gdiplus::Color(active ? 115 : 55, 255, 255, 255), 3.5f * sc);
-        g.DrawEllipse(&rtrack, rx + 3.0f * sc, ry + 3.0f * sc, ring_d - 6.0f * sc, ring_d - 6.0f * sc);
+        br->SetColor(D2D1::ColorF(0.05f, 0.06f, 0.09f, 0.72f));
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), ring_d * 0.5f, ring_d * 0.5f), br);
+        br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, active ? 0.44f : 0.22f));
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), rad, rad), br, 3.2f * sc);
 
         if (hp > 0.005f) {
-            Gdiplus::Pen rprog(accent, 4.5f * sc);
-            rprog.SetStartCap(Gdiplus::LineCapRound);
-            rprog.SetEndCap(Gdiplus::LineCapRound);
-            g.DrawArc(&rprog, rx + 3.0f * sc, ry + 3.0f * sc, ring_d - 6.0f * sc, ring_d - 6.0f * sc,
-                      -90.0f, 360.0f * clampf(hp, 0.0f, 1.0f));
+            br->SetColor(accent);
+            draw_arc_d2d(ui.d2d_factory.Get(), rt, br, ui.round_stroke.Get(),
+                         rcx, rcy, rad, -90.0f, 360.0f * clampf(hp, 0.0f, 1.0f), 4.5f * sc);
         }
 
-        // Arrow or percentage inside ring
         std::wstring ring_lbl = is_left ? L"←" : L"→";
-        if (hp > 0.05f) {
+        if (hp > 0.04f) {
             wchar_t pb[16]{};
             std::swprintf(pb, 16, L"%d", static_cast<int>(std::lround(hp * 100.0f)));
             ring_lbl = pb;
         }
-        draw_shadow_text(g, ring_lbl, f_pct, {rx, ry, ring_d, ring_d}, fmt_c,
-                         Gdiplus::Color(text_a, 255, 255, 255), 1.0f);
+        draw_shadow_text_d2d(rt, ring_lbl, ui.tf_pct_c.Get(),
+                             D2D1::RectF(rx, ry, rx + ring_d, ry + ring_d),
+                             D2D1::ColorF(1.0f, 1.0f, 1.0f, ta), br, 1.0f);
 
-        // Prompt label beside ring
+        // Prompt label + smooth GPU fill bar
         const float lx = is_left ? (rx + ring_d + 16.0f * sc) : x0;
         const float lw = box_w - ring_d - 16.0f * sc;
-        const std::wstring prompt_txt =
+        const std::wstring prompt =
             (hp > 0.02f)
                 ? (is_left ? L"УДЕРЖИВАЙТЕ... ВХОД В СЮЖЕТ" : L"УДЕРЖИВАЙТЕ... ВХОД В ЗОМБИ-DLC")
                 : (is_left ? L"ЗАЖМИТЕ  [← / A / ЛКМ]  —  СЮЖЕТ" : L"ЗАЖМИТЕ  [→ / D / ЛКМ]  —  ЗОМБИ-DLC");
-        draw_shadow_text(g, prompt_txt, f_hint, {lx, ry + 4.0f * sc, lw, 24.0f * sc}, afmt,
-                         hp > 0.02f ? accent : Gdiplus::Color(text_a, 238, 244, 252), 1.5f);
+        draw_shadow_text_d2d(rt, prompt, is_left ? ui.tf_hint_l.Get() : ui.tf_hint_r.Get(),
+                             D2D1::RectF(lx, ry + 2.0f * sc, lx + lw, ry + 28.0f * sc),
+                             hp > 0.02f ? accent : D2D1::ColorF(0.94f, 0.96f, 0.99f, ta), br, 1.5f);
 
-        // Sleek bottom hold progress bar
-        const float bar_y = ry + 32.0f * sc;
+        const float bar_y = ry + 33.0f * sc;
         const float bar_h = 6.0f * sc;
-        Gdiplus::SolidBrush btr(Gdiplus::Color(active ? 95 : 42, 255, 255, 255));
-        g.FillRectangle(&btr, lx, bar_y, lw, bar_h);
+        br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, active ? 0.36f : 0.16f));
+        rt->FillRectangle(D2D1::RectF(lx, bar_y, lx + lw, bar_y + bar_h), br);
         if (hp > 0.005f) {
             const float fw = lw * clampf(hp, 0.0f, 1.0f);
             const float fx = is_left ? lx : (lx + lw - fw);
-            Gdiplus::SolidBrush bfl(accent);
-            g.FillRectangle(&bfl, fx, bar_y, fw, bar_h);
+            br->SetColor(accent);
+            rt->FillRectangle(D2D1::RectF(fx, bar_y, fx + fw, bar_y + bar_h), br);
         }
     };
 
-    draw_side_hud(0);
-    draw_side_hud(1);
+    draw_side(0);
+    draw_side(1);
 }
 
-void render_zombie_submenu(Gdiplus::Graphics& g, CinemaUiState& ui) {
-    const float W = static_cast<float>(ui.width);
-    const float H = static_cast<float>(ui.height);
-    const float sc = clampf(H / 1080.0f, 0.72f, 1.45f);
+void render_zombie_submenu_d2d(CinemaUiState& ui, float W, float H, float sc) {
+    auto* rt = ui.rt.Get();
+    auto* br = ui.solid_brush.Get();
     const float t = static_cast<float>(ui.elapsed_sec);
 
-    // Full-screen live animated Zombie DLC art background
-    const float zoom = 1.06f + 0.03f * std::sin(t * 0.22f);
-    const float px = 0.20f * std::cos(t * 0.14f);
-    const float py = 0.12f * std::sin(t * 0.12f);
     if (ui.bmp_zombie) {
-        draw_cover_ken_burns(g, ui.bmp_zombie.get(), {0.0f, 0.0f, W, H}, zoom, px, py, 1.0f);
+        draw_cover_ken_burns_d2d(rt, ui.bmp_zombie.Get(), D2D1::RectF(0.0f, 0.0f, W, H),
+                                 1.06f + 0.03f * std::sin(t * 0.22f),
+                                 0.20f * std::cos(t * 0.14f),
+                                 0.12f * std::sin(t * 0.12f), 1.0f);
     } else {
-        Gdiplus::SolidBrush bg(Gdiplus::Color(255, 10, 16, 14));
-        g.FillRectangle(&bg, 0.0f, 0.0f, W, H);
+        rt->Clear(D2D1::ColorF(0.04f, 0.06f, 0.05f, 1.0f));
     }
 
-    // Smooth dark side gradient toward right menu panel
-    Gdiplus::LinearGradientBrush shade(
-        Gdiplus::PointF(0, 0), Gdiplus::PointF(W, 0),
-        Gdiplus::Color(95, 6, 10, 10), Gdiplus::Color(228, 8, 12, 14));
-    g.FillRectangle(&shade, 0.0f, 0.0f, W, H);
+    auto shade = make_hgrad(rt, 0.0f, W, D2D1::ColorF(0.02f, 0.04f, 0.04f, 0.36f), D2D1::ColorF(0.03f, 0.05f, 0.06f, 0.90f));
+    if (shade) rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), shade.Get());
 
-    // Left hero branding caption
-    Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font f_big(&ff, 58.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_tag(&ff, 18.0f * sc, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::StringFormat fmt_l;
-    fmt_l.SetAlignment(Gdiplus::StringAlignmentNear);
-    fmt_l.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    draw_shadow_text_d2d(rt, L"ЗОМБИ-DLC", ui.tf_title_l.Get(),
+                         D2D1::RectF(76.0f * sc, H - 172.0f * sc, 680.0f * sc, H - 100.0f * sc),
+                         D2D1::ColorF(0.96f, 0.99f, 0.97f, 0.98f), br, 3.0f * sc);
+    draw_shadow_text_d2d(rt, L"Сюжетные сохранения полностью изолированы и защищены", ui.tf_sub_l.Get(),
+                         D2D1::RectF(78.0f * sc, H - 102.0f * sc, 720.0f * sc, H - 70.0f * sc),
+                         D2D1::ColorF(0.50f, 0.92f, 0.66f, 0.88f), br, 1.5f);
 
-    draw_shadow_text(g, L"ЗОМБИ-DLC", f_big, {76.0f * sc, H - 172.0f * sc, 600.0f * sc, 72.0f * sc}, fmt_l,
-                     Gdiplus::Color(250, 245, 252, 248), 3.0f * sc);
-    draw_shadow_text(g, L"Сюжетные сохранения полностью изолированы и защищены",
-                     f_tag, {78.0f * sc, H - 102.0f * sc, 640.0f * sc, 30.0f * sc}, fmt_l,
-                     Gdiplus::Color(215, 130, 232, 168), 1.5f);
-
-    // Right frosted dark panel
     const float card_w = 520.0f * sc;
     const float card_right = W - 84.0f * sc;
     const float card_left = card_right - card_w;
-    int top_y = static_cast<int>(120.0f * sc);
-    int bot_y = static_cast<int>(H - 120.0f * sc);
+    float top_y = 120.0f * sc;
+    float bot_y = H - 120.0f * sc;
     if (!ui.items.empty()) {
-        top_y = ui.items.front().rect.top - static_cast<int>(118.0f * sc);
-        bot_y = ui.items.back().rect.bottom + static_cast<int>(64.0f * sc);
+        top_y = static_cast<float>(ui.items.front().rect.top) - 118.0f * sc;
+        bot_y = static_cast<float>(ui.items.back().rect.bottom) + 64.0f * sc;
     }
-    const float card_h = static_cast<float>(bot_y - top_y);
 
-    Gdiplus::SolidBrush cbg(Gdiplus::Color(226, 12, 16, 20));
-    g.FillRectangle(&cbg, card_left, static_cast<float>(top_y), card_w, card_h);
-    Gdiplus::Pen cbd(Gdiplus::Color(125, 72, 224, 128), 1.5f * sc);
-    g.DrawRectangle(&cbd, card_left, static_cast<float>(top_y), card_w, card_h);
+    const D2D1_RECT_F cr = D2D1::RectF(card_left, top_y, card_right, bot_y);
+    br->SetColor(D2D1::ColorF(0.05f, 0.06f, 0.08f, 0.89f));
+    rt->FillRectangle(cr, br);
+    br->SetColor(D2D1::ColorF(0.28f, 0.88f, 0.50f, 0.52f));
+    rt->DrawRectangle(cr, br, 1.5f * sc);
+    br->SetColor(D2D1::ColorF(0.23f, 0.88f, 0.48f, 1.0f));
+    rt->FillRectangle(D2D1::RectF(card_left, top_y, card_right, top_y + 4.5f * sc), br);
 
-    // Top emerald accent bar
-    Gdiplus::SolidBrush acc(Gdiplus::Color(255, 58, 224, 122));
-    g.FillRectangle(&acc, card_left, static_cast<float>(top_y), card_w, 4.5f * sc);
-
-    Gdiplus::Font f_hdr(&ff, 28.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_sub(&ff, 14.5f * sc, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::Font f_it(&ff, 21.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_its(&ff, 13.5f * sc, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-
-    draw_shadow_text(g, ui.panel_title, f_hdr,
-                     {card_left + 36.0f * sc, static_cast<float>(top_y) + 24.0f * sc, card_w - 72.0f * sc, 38.0f * sc},
-                     fmt_l, Gdiplus::Color(255, 246, 250, 252), 1.5f);
-    draw_shadow_text(g, ui.panel_subtitle, f_sub,
-                     {card_left + 36.0f * sc, static_cast<float>(top_y) + 64.0f * sc, card_w - 72.0f * sc, 24.0f * sc},
-                     fmt_l, Gdiplus::Color(200, 162, 180, 174), 1.0f);
+    draw_shadow_text_d2d(rt, ui.panel_title, ui.tf_menu_hdr_l.Get(),
+                         D2D1::RectF(card_left + 36.0f * sc, top_y + 22.0f * sc, card_right - 36.0f * sc, top_y + 62.0f * sc),
+                         D2D1::ColorF(0.97f, 0.98f, 0.99f, 1.0f), br, 1.5f);
+    draw_shadow_text_d2d(rt, ui.panel_subtitle, ui.tf_menu_sub_l.Get(),
+                         D2D1::RectF(card_left + 36.0f * sc, top_y + 62.0f * sc, card_right - 36.0f * sc, top_y + 90.0f * sc),
+                         D2D1::ColorF(0.64f, 0.72f, 0.69f, 0.84f), br, 1.0f);
 
     const int hi = (ui.hovered >= 0) ? ui.hovered : ui.selected;
     for (size_t i = 0; i < ui.items.size(); ++i) {
         const auto& it = ui.items[i];
         const bool active = (hi == static_cast<int>(i)) && !it.disabled;
-        const Gdiplus::RectF r(
-            static_cast<float>(it.rect.left),
-            static_cast<float>(it.rect.top),
-            static_cast<float>(it.rect.right - it.rect.left),
-            static_cast<float>(it.rect.bottom - it.rect.top));
+        const D2D1_RECT_F r = D2D1::RectF(
+            static_cast<float>(it.rect.left), static_cast<float>(it.rect.top),
+            static_cast<float>(it.rect.right), static_cast<float>(it.rect.bottom));
 
-        const Gdiplus::Color rbg = active
-                                       ? (it.accent_zombie ? Gdiplus::Color(235, 24, 62, 42) : Gdiplus::Color(225, 34, 44, 58))
-                                       : Gdiplus::Color(175, 20, 24, 30);
-        const Gdiplus::Color rbd = active
-                                       ? (it.accent_zombie ? Gdiplus::Color(255, 74, 240, 134) : Gdiplus::Color(240, 224, 232, 246))
-                                       : Gdiplus::Color(85, 72, 82, 96);
-        Gdiplus::SolidBrush rb(rbg);
-        g.FillRectangle(&rb, r);
-        Gdiplus::Pen rp(rbd, active ? 2.0f * sc : 1.0f * sc);
-        g.DrawRectangle(&rp, r);
+        br->SetColor(active
+                         ? (it.accent_zombie ? D2D1::ColorF(0.09f, 0.25f, 0.16f, 0.94f) : D2D1::ColorF(0.13f, 0.17f, 0.23f, 0.90f))
+                         : D2D1::ColorF(0.08f, 0.09f, 0.12f, 0.72f));
+        rt->FillRectangle(r, br);
+        br->SetColor(active
+                         ? (it.accent_zombie ? D2D1::ColorF(0.29f, 0.94f, 0.53f, 1.0f) : D2D1::ColorF(0.88f, 0.91f, 0.96f, 0.94f))
+                         : D2D1::ColorF(0.28f, 0.32f, 0.38f, 0.36f));
+        rt->DrawRectangle(r, br, active ? 2.0f * sc : 1.0f * sc);
 
         if (active) {
-            Gdiplus::SolidBrush strip(it.accent_zombie ? Gdiplus::Color(255, 74, 240, 134) : Gdiplus::Color(255, 240, 245, 255));
-            g.FillRectangle(&strip, r.X, r.Y + 6.0f * sc, 4.5f * sc, r.Height - 12.0f * sc);
+            br->SetColor(it.accent_zombie ? D2D1::ColorF(0.29f, 0.94f, 0.53f, 1.0f) : D2D1::ColorF(0.94f, 0.96f, 1.0f, 1.0f));
+            rt->FillRectangle(D2D1::RectF(r.left, r.top + 6.0f * sc, r.left + 4.5f * sc, r.bottom - 6.0f * sc), br);
         }
 
-        const Gdiplus::Color tcol = it.disabled ? Gdiplus::Color(115, 135, 145, 155) : Gdiplus::Color(255, 246, 250, 254);
-        const Gdiplus::Color scol = it.disabled ? Gdiplus::Color(95, 115, 125, 135) : Gdiplus::Color(215, 174, 192, 186);
-
+        const D2D1_COLOR_F tcol = it.disabled ? D2D1::ColorF(0.50f, 0.54f, 0.58f, 0.48f) : D2D1::ColorF(0.97f, 0.98f, 1.0f, 1.0f);
+        const D2D1_COLOR_F scol = it.disabled ? D2D1::ColorF(0.42f, 0.46f, 0.50f, 0.40f) : D2D1::ColorF(0.68f, 0.76f, 0.73f, 0.88f);
         if (it.subtitle.empty()) {
-            draw_shadow_text(g, it.title, f_it, {r.X + 20.0f * sc, r.Y, r.Width - 36.0f * sc, r.Height}, fmt_l, tcol, 1.0f);
+            draw_shadow_text_d2d(rt, it.title, ui.tf_menu_it_l.Get(),
+                                 D2D1::RectF(r.left + 20.0f * sc, r.top, r.right - 16.0f * sc, r.bottom), tcol, br, 1.0f);
         } else {
-            draw_shadow_text(g, it.title, f_it, {r.X + 20.0f * sc, r.Y + 10.0f * sc, r.Width - 36.0f * sc, 28.0f * sc}, fmt_l, tcol, 1.0f);
-            draw_shadow_text(g, it.subtitle, f_its, {r.X + 20.0f * sc, r.Y + 40.0f * sc, r.Width - 36.0f * sc, 24.0f * sc}, fmt_l, scol, 1.0f);
+            draw_shadow_text_d2d(rt, it.title, ui.tf_menu_it_l.Get(),
+                                 D2D1::RectF(r.left + 20.0f * sc, r.top + 8.0f * sc, r.right - 16.0f * sc, r.top + 38.0f * sc), tcol, br, 1.0f);
+            draw_shadow_text_d2d(rt, it.subtitle, ui.tf_menu_its_l.Get(),
+                                 D2D1::RectF(r.left + 20.0f * sc, r.top + 38.0f * sc, r.right - 16.0f * sc, r.bottom - 6.0f * sc), scol, br, 1.0f);
         }
     }
 
     if (!ui.error_banner.empty()) {
-        draw_shadow_text(g, ui.error_banner, f_its,
-                         {card_left + 36.0f * sc, static_cast<float>(bot_y) - 52.0f * sc, card_w - 72.0f * sc, 22.0f * sc},
-                         fmt_l, Gdiplus::Color(255, 255, 120, 120), 1.0f);
+        draw_shadow_text_d2d(rt, ui.error_banner, ui.tf_menu_its_l.Get(),
+                             D2D1::RectF(card_left + 36.0f * sc, bot_y - 54.0f * sc, card_right - 36.0f * sc, bot_y - 32.0f * sc),
+                             D2D1::ColorF(1.0f, 0.48f, 0.48f, 1.0f), br, 1.0f);
     }
-
-    draw_shadow_text(g, L"Enter / ЛКМ / A — Выбор    •    Esc / B — Назад", f_its,
-                     {card_left + 36.0f * sc, static_cast<float>(bot_y) - 32.0f * sc, card_w - 72.0f * sc, 22.0f * sc},
-                     fmt_l, Gdiplus::Color(180, 165, 178, 188), 1.0f);
+    draw_shadow_text_d2d(rt, L"Enter / ЛКМ / A — Выбор    •    Esc / B — Назад", ui.tf_menu_its_l.Get(),
+                         D2D1::RectF(card_left + 36.0f * sc, bot_y - 34.0f * sc, card_right - 36.0f * sc, bot_y - 10.0f * sc),
+                         D2D1::ColorF(0.65f, 0.70f, 0.74f, 0.74f), br, 1.0f);
 }
 
-void render_loading_slideshow(Gdiplus::Graphics& g, CinemaUiState& ui) {
-    const float W = static_cast<float>(ui.width);
-    const float H = static_cast<float>(ui.height);
-    const float sc = clampf(H / 1080.0f, 0.72f, 1.45f);
+void render_loading_slideshow_d2d(CinemaUiState& ui, float W, float H, float sc) {
+    auto* rt = ui.rt.Get();
+    auto* br = ui.solid_brush.Get();
     const float t = static_cast<float>(ui.loading_elapsed_sec);
 
-    Gdiplus::SolidBrush black(Gdiplus::Color(255, 8, 10, 14));
-    g.FillRectangle(&black, 0.0f, 0.0f, W, H);
+    rt->Clear(D2D1::ColorF(0.02f, 0.03f, 0.04f, 1.0f));
 
-    // 1. Cross-fading GTA VI artwork slides with slow Ken Burns pan/zoom
-    constexpr float kSlideDur = 5.2f;
-    constexpr float kFadeDur = 0.95f;
+    // 1. Silky GPU Ken Burns cross-fading loading artwork slides
+    constexpr float kSlideDur = 5.4f;
+    constexpr float kFadeDur = 1.0f;
     if (ui.loading_slide_count > 0) {
         const int idx = static_cast<int>(t / kSlideDur) % ui.loading_slide_count;
         const int next_idx = (idx + 1) % ui.loading_slide_count;
         const float local_t = std::fmod(t, kSlideDur);
-
         const float frac = local_t / kSlideDur;
         const float dir = (idx % 2 == 0) ? 1.0f : -1.0f;
-        draw_cover_ken_burns(g, ui.loading_slides[static_cast<size_t>(idx)].get(),
-                             {0.0f, 0.0f, W, H},
-                             1.04f + 0.08f * frac,
-                             dir * (-0.30f + 0.60f * frac),
-                             0.12f * std::sin(frac * 3.14159f),
-                             1.0f);
+
+        draw_cover_ken_burns_d2d(rt, ui.loading_slides[static_cast<size_t>(idx)].Get(),
+                                 D2D1::RectF(0.0f, 0.0f, W, H),
+                                 1.04f + 0.08f * frac,
+                                 dir * (-0.30f + 0.60f * frac),
+                                 0.10f * std::sin(frac * kPiF),
+                                 1.0f);
 
         if (ui.loading_slide_count > 1 && local_t >= (kSlideDur - kFadeDur)) {
-            const float blend = clampf((local_t - (kSlideDur - kFadeDur)) / kFadeDur, 0.0f, 1.0f);
+            const float blend = smoothstep((local_t - (kSlideDur - kFadeDur)) / kFadeDur);
             const float next_dir = (next_idx % 2 == 0) ? 1.0f : -1.0f;
-            draw_cover_ken_burns(g, ui.loading_slides[static_cast<size_t>(next_idx)].get(),
-                                 {0.0f, 0.0f, W, H},
-                                 1.04f,
-                                 next_dir * -0.30f,
-                                 0.0f,
-                                 blend);
+            draw_cover_ken_burns_d2d(rt, ui.loading_slides[static_cast<size_t>(next_idx)].Get(),
+                                     D2D1::RectF(0.0f, 0.0f, W, H),
+                                     1.04f,
+                                     next_dir * -0.30f,
+                                     0.0f,
+                                     blend);
         }
     }
 
     // 2. Cinematic bottom & top dark gradients
-    Gdiplus::LinearGradientBrush bg_bot(
-        Gdiplus::PointF(0, H * 0.56f), Gdiplus::PointF(0, H),
-        Gdiplus::Color(0, 6, 9, 12), Gdiplus::Color(242, 6, 9, 12));
-    g.FillRectangle(&bg_bot, 0.0f, H * 0.56f, W, H * 0.44f);
+    auto bg_bot = make_vgrad(rt, H * 0.56f, H, D2D1::ColorF(0.02f, 0.03f, 0.04f, 0.0f), D2D1::ColorF(0.02f, 0.03f, 0.04f, 0.95f));
+    if (bg_bot) rt->FillRectangle(D2D1::RectF(0.0f, H * 0.56f, W, H), bg_bot.Get());
+    auto bg_top = make_vgrad(rt, 0.0f, H * 0.16f, D2D1::ColorF(0.02f, 0.03f, 0.04f, 0.58f), D2D1::ColorF(0.02f, 0.03f, 0.04f, 0.0f));
+    if (bg_top) rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H * 0.16f), bg_top.Get());
 
-    Gdiplus::LinearGradientBrush bg_top(
-        Gdiplus::PointF(0, 0), Gdiplus::PointF(0, H * 0.16f),
-        Gdiplus::Color(150, 6, 9, 12), Gdiplus::Color(0, 6, 9, 12));
-    g.FillRectangle(&bg_top, 0.0f, 0.0f, W, H * 0.16f);
-
-    // 3. Bottom-left rotating survival tip + DLC branding
-    Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font f_brand(&ff, 20.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_tip(&ff, 17.0f * sc, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::Font f_stage(&ff, 16.5f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_pct(&ff, 15.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::StringFormat fmt_l;
-    fmt_l.SetAlignment(Gdiplus::StringAlignmentNear);
-    fmt_l.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    Gdiplus::StringFormat fmt_r;
-    fmt_r.SetAlignment(Gdiplus::StringAlignmentFar);
-    fmt_r.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
+    // 3. Bottom-left rotating survival tip
     const int tip_idx = static_cast<int>(t / kSlideDur) % 5;
-    draw_shadow_text(g, L"GTA VI  •  ЗОМБИ-DLC (KEY LENTO)", f_brand,
-                     {64.0f * sc, H - 118.0f * sc, 780.0f * sc, 28.0f * sc}, fmt_l,
-                     Gdiplus::Color(245, 78, 240, 138), 1.5f);
-    draw_shadow_text(g, kLoadingTips[tip_idx], f_tip,
-                     {64.0f * sc, H - 84.0f * sc, W * 0.56f, 44.0f * sc}, fmt_l,
-                     Gdiplus::Color(232, 224, 232, 238), 1.5f);
+    draw_shadow_text_d2d(rt, L"GTA VI  •  ЗОМБИ-DLC (KEY LENTO)", ui.tf_load_brand_l.Get(),
+                         D2D1::RectF(64.0f * sc, H - 118.0f * sc, 820.0f * sc, H - 88.0f * sc),
+                         D2D1::ColorF(0.30f, 0.95f, 0.54f, 0.98f), br, 1.5f);
+    draw_shadow_text_d2d(rt, kLoadingTips[tip_idx], ui.tf_load_tip_l.Get(),
+                         D2D1::RectF(64.0f * sc, H - 86.0f * sc, W * 0.58f, H - 38.0f * sc),
+                         D2D1::ColorF(0.89f, 0.92f, 0.95f, 0.92f), br, 1.5f);
 
-    // 4. Bottom-right spinning GTA VI ring + stage text + glowing progress bar
+    // 4. Bottom-right silky spinning GTA VI arc + stage + glowing progress bar
     std::string detail_utf8;
     {
         std::lock_guard<std::mutex> lk(g_cinema_mu);
@@ -1053,129 +1134,168 @@ void render_loading_slideshow(Gdiplus::Graphics& g, CinemaUiState& ui) {
     const std::wstring detail_w = utf8_to_wide_cinema(detail_utf8.empty() ? "Загрузка мира..." : detail_utf8);
     const float prog = clampf(ui.displayed_load_progress, 0.05f, 1.0f);
 
-    const float bar_w = 360.0f * sc;
+    const float bar_w = 370.0f * sc;
     const float bar_h = 5.5f * sc;
     const float bx = W - 64.0f * sc - bar_w;
     const float by = H - 56.0f * sc;
 
-    // Spinning circular loader
     const float spin_d = 32.0f * sc;
-    const float spin_x = W - 64.0f * sc - spin_d;
-    const float spin_y = by - 44.0f * sc;
-    Gdiplus::Pen s_tr(Gdiplus::Color(70, 255, 255, 255), 3.0f * sc);
-    g.DrawEllipse(&s_tr, spin_x, spin_y, spin_d, spin_d);
-    Gdiplus::Pen s_arc(Gdiplus::Color(255, 76, 242, 134), 3.4f * sc);
-    s_arc.SetStartCap(Gdiplus::LineCapRound);
-    s_arc.SetEndCap(Gdiplus::LineCapRound);
-    g.DrawArc(&s_arc, spin_x, spin_y, spin_d, spin_d, std::fmod(t * 270.0f, 360.0f), 115.0f);
+    const float scx = W - 64.0f * sc - spin_d * 0.5f;
+    const float scy = by - 28.0f * sc;
+    const float srad = spin_d * 0.5f - 2.0f * sc;
+    br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.26f));
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), srad, srad), br, 3.0f * sc);
+    br->SetColor(D2D1::ColorF(0.30f, 0.95f, 0.53f, 1.0f));
+    draw_arc_d2d(ui.d2d_factory.Get(), rt, br, ui.round_stroke.Get(),
+                 scx, scy, srad, std::fmod(t * 280.0f, 360.0f), 115.0f, 3.4f * sc);
 
     wchar_t pct_buf[16]{};
     std::swprintf(pct_buf, 16, L"%d%%", static_cast<int>(std::lround(prog * 100.0f)));
-    draw_shadow_text(g, detail_w, f_stage, {bx - 120.0f * sc, spin_y + 2.0f * sc, bar_w + 120.0f * sc - spin_d - 14.0f * sc, 28.0f * sc},
-                     fmt_r, Gdiplus::Color(246, 244, 248, 252), 1.5f);
-    draw_shadow_text(g, pct_buf, f_pct, {bx, by - 24.0f * sc, 70.0f * sc, 20.0f * sc},
-                     fmt_l, Gdiplus::Color(220, 124, 242, 162), 1.0f);
+    draw_shadow_text_d2d(rt, detail_w, ui.tf_load_stage_r.Get(),
+                         D2D1::RectF(bx - 160.0f * sc, scy - 16.0f * sc, W - 64.0f * sc - spin_d - 14.0f * sc, scy + 16.0f * sc),
+                         D2D1::ColorF(0.96f, 0.97f, 0.99f, 0.98f), br, 1.5f);
+    draw_shadow_text_d2d(rt, pct_buf, ui.tf_load_pct_l.Get(),
+                         D2D1::RectF(bx, by - 26.0f * sc, bx + 72.0f * sc, by - 4.0f * sc),
+                         D2D1::ColorF(0.48f, 0.95f, 0.64f, 0.90f), br, 1.0f);
 
-    Gdiplus::SolidBrush btr(Gdiplus::Color(68, 255, 255, 255));
-    g.FillRectangle(&btr, bx, by, bar_w, bar_h);
-    Gdiplus::LinearGradientBrush bfl(
-        Gdiplus::PointF(bx, by), Gdiplus::PointF(bx + bar_w, by),
-        Gdiplus::Color(255, 52, 224, 120), Gdiplus::Color(255, 228, 66, 78));
-    g.FillRectangle(&bfl, bx, by, bar_w * prog, bar_h);
+    br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.25f));
+    rt->FillRectangle(D2D1::RectF(bx, by, bx + bar_w, by + bar_h), br);
+    auto bfl = make_hgrad(rt, bx, bx + bar_w, D2D1::ColorF(0.20f, 0.89f, 0.47f, 1.0f), D2D1::ColorF(0.90f, 0.26f, 0.30f, 1.0f));
+    if (bfl) rt->FillRectangle(D2D1::RectF(bx, by, bx + bar_w * prog, by + bar_h), bfl.Get());
 }
 
-void paint_cinema_frame(HWND hwnd, CinemaUiState& ui) {
-    if (!ui.mem_dc) return;
-    Gdiplus::Graphics g(ui.mem_dc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-    g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
-    g.SetCompositingQuality(Gdiplus::CompositingQualityHighSpeed);
+void render_cinema_frame_d2d(CinemaUiState& ui) {
+    if (!ui.ensure_device_resources()) return;
+    const float W = static_cast<float>(ui.width);
+    const float H = static_cast<float>(ui.height);
+    const float sc = clampf(H / 1080.0f, 0.72f, 1.45f);
+    ui.ensure_fonts(sc);
 
-    if (ui.page == CinemaPage::ModeSelect) {
-        render_mode_select(g, ui);
+    auto* rt = ui.rt.Get();
+    auto* br = ui.solid_brush.Get();
+    rt->BeginDraw();
+
+    if (ui.page == CinemaPage::BlackSettle) {
+        // Pure cinema black while world finishes streaming 100% of textures/LODs underneath!
+        rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+    } else if (ui.page == CinemaPage::ModeSelect) {
+        render_mode_select_d2d(ui, W, H, sc);
     } else if (ui.page == CinemaPage::LoadingWorld) {
-        render_loading_slideshow(g, ui);
+        render_loading_slideshow_d2d(ui, W, H, sc);
     } else {
-        render_zombie_submenu(g, ui);
+        render_zombie_submenu_d2d(ui, W, H, sc);
     }
 
-    HDC hdc = GetDC(hwnd);
-    if (hdc) {
-        BitBlt(hdc, 0, 0, ui.width, ui.height, ui.mem_dc, 0, 0, SRCCOPY);
-        ReleaseDC(hwnd, hdc);
+    // Smooth GPU fade-to-black veil (from ModeSelect/LoadingWorld -> pure black settle!)
+    if (ui.black_overlay_alpha > 0.004f && ui.page != CinemaPage::BlackSettle) {
+        br->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, clampf(ui.black_overlay_alpha, 0.0f, 1.0f)));
+        rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), br);
+    }
+
+    const HRESULT hr = rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        ui.release_device_resources();
     }
 }
 
-void update_cinema_tick(HWND hwnd, CinemaUiState& ui) {
+void step_cinema_frame(CinemaUiState& ui) {
     if (g_cinema_force_close.load(std::memory_order_acquire)) {
-        DestroyWindow(hwnd);
+        ui.quit_requested = true;
         return;
     }
 
-    const uint64_t now = GetTickCount64();
-    double dt = static_cast<double>(now - ui.last_tick_ms) / 1000.0;
-    ui.last_tick_ms = now;
-    if (dt < 0.001) dt = 0.016;
-    if (dt > 0.1) dt = 0.1;
+    LARGE_INTEGER now_qpc{};
+    QueryPerformanceCounter(&now_qpc);
+    double dt = static_cast<double>(now_qpc.QuadPart - ui.qpc_last.QuadPart) /
+                static_cast<double>(std::max<LONGLONG>(1, ui.qpc_freq.QuadPart));
+    ui.qpc_last = now_qpc;
+    if (dt < 0.0005) dt = 0.0005;
+    if (dt > 0.05) dt = 0.05;
     ui.elapsed_sec += dt;
 
-    // Keep pinned on top of game window while active
+    // Keep aligned with game window (resize GPU render target only if size actually changed)
     if (ui.game_hwnd && IsWindow(ui.game_hwnd)) {
         RECT gr{};
         if (GetWindowRect(ui.game_hwnd, &gr) && (gr.right - gr.left) >= 640 && (gr.bottom - gr.top) >= 360) {
             const int gw = gr.right - gr.left;
             const int gh = gr.bottom - gr.top;
             if (gw != ui.width || gh != ui.height) {
-                SetWindowPos(hwnd, HWND_TOPMOST, gr.left, gr.top, gw, gh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                ui.create_backbuffer(gw, gh);
-                if (ui.page != CinemaPage::ModeSelect && ui.page != CinemaPage::LoadingWorld) {
+                ui.width = gw;
+                ui.height = gh;
+                SetWindowPos(ui.hwnd, HWND_TOPMOST, gr.left, gr.top, gw, gh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if (ui.rt) ui.rt->Resize(D2D1::SizeU(static_cast<UINT32>(gw), static_cast<UINT32>(gh)));
+                if (ui.page != CinemaPage::ModeSelect && ui.page != CinemaPage::LoadingWorld && ui.page != CinemaPage::BlackSettle) {
                     ui.rebuild_items();
                 }
-            } else {
-                SetWindowPos(hwnd, HWND_TOPMOST, gr.left, gr.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
         }
-    } else {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
-    // Handle smooth layered window fade-out (Story chosen OR Zombie world 100% READY!)
-    if (ui.fading_out) {
-        const float fade_speed = (ui.page == CinemaPage::LoadingWorld) ? (1.0f / 0.72f) : (1.0f / 0.30f);
-        ui.window_alpha = clampf(ui.window_alpha - static_cast<float>(dt) * fade_speed, 0.0f, 1.0f);
-        const BYTE alpha_b = static_cast<BYTE>(std::lround(ui.window_alpha * 255.0f));
-        SetLayeredWindowAttributes(hwnd, 0, alpha_b, LWA_ALPHA);
-        if (ui.window_alpha <= 0.01f) {
-            DestroyWindow(hwnd);
+    // 1. Layered black-to-game smooth reveal (0.95s cubic ease-out straight into loaded Key Lento!)
+    if (ui.layered_reveal_active) {
+        const float reveal_dur = ui.story_chosen ? 0.30f : 0.95f;
+        ui.reveal_alpha = clampf(ui.reveal_alpha - static_cast<float>(dt) / reveal_dur, 0.0f, 1.0f);
+        const float eased = smoothstep(ui.reveal_alpha);
+        const BYTE alpha_b = static_cast<BYTE>(std::lround(eased * 255.0f));
+        SetLayeredWindowAttributes(ui.hwnd, 0, alpha_b, LWA_ALPHA);
+        if (ui.reveal_alpha <= 0.005f) {
+            ui.quit_requested = true;
             return;
         }
-        paint_cinema_frame(hwnd, ui);
+        Sleep(8); // Pure DWM GPU alpha fade — zero redraw needed!
         return;
     }
 
-    // LoadingWorld progression & post-ready hold buffer (eliminates Lucia / unloaded-world flash 100%!)
+    // 2. Pure Cinema Black Settle screen (2.2s after loading art fades to black so all world LODs/textures settle!)
+    if (ui.page == CinemaPage::BlackSettle) {
+        ui.black_settle_sec += dt;
+        const double target_black_sec = ui.story_chosen ? 0.10 : 2.20;
+        render_cinema_frame_d2d(ui);
+        if (ui.black_settle_sec >= target_black_sec) {
+            // Switch on WS_EX_LAYERED ONLY NOW while screen is 100% solid black (zero flicker, zero FPS hit!)
+            const LONG_PTR ex = GetWindowLongPtrW(ui.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(ui.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+            SetLayeredWindowAttributes(ui.hwnd, 0, 255, LWA_ALPHA);
+            ui.layered_reveal_active = true;
+            ui.reveal_alpha = 1.0f;
+        }
+        return;
+    }
+
+    // 3. Smooth fade-to-black transition (Story chosen OR World verified READY -> enter 2.2s BlackSettle!)
+    if (ui.fading_to_black) {
+        const float dur = ui.story_chosen ? 0.25f : 0.55f;
+        ui.black_overlay_alpha = clampf(ui.black_overlay_alpha + static_cast<float>(dt) / dur, 0.0f, 1.0f);
+        render_cinema_frame_d2d(ui);
+        if (ui.black_overlay_alpha >= 0.995f) {
+            ui.page = CinemaPage::BlackSettle;
+            ui.black_settle_sec = 0.0;
+        }
+        return;
+    }
+
+    // 4. LoadingWorld artwork slideshow progression
     if (ui.page == CinemaPage::LoadingWorld) {
         ui.loading_elapsed_sec += dt;
         const float target_p = clampf(static_cast<float>(g_cinema_progress_pm.load(std::memory_order_acquire)) / 1000.0f, 0.08f, 1.0f);
-        ui.displayed_load_progress = lerpf(ui.displayed_load_progress, target_p, clampf(static_cast<float>(dt) * 4.5f, 0.0f, 1.0f));
+        // Smooth asymptotic bar glide (never teleports/jerks!)
+        ui.displayed_load_progress = lerpf(ui.displayed_load_progress, target_p, clampf(static_cast<float>(dt) * 3.8f, 0.0f, 1.0f));
 
         const bool ready = g_cinema_world_ready.load(std::memory_order_acquire);
         const bool failed = g_cinema_world_failed.load(std::memory_order_acquire);
         if (ready || failed || ui.loading_elapsed_sec >= 48.0) {
-            ui.displayed_load_progress = 1.0f;
-            ui.ready_hold_sec += dt;
-            // Hold 0.45s after World verified READY so first Key Lento frames are 100% painted underneath!
-            if (failed || ui.ready_hold_sec >= 0.45) {
-                ui.fading_out = true;
+            ui.displayed_load_progress = lerpf(ui.displayed_load_progress, 1.0f, clampf(static_cast<float>(dt) * 8.0f, 0.0f, 1.0f));
+            if (ui.displayed_load_progress >= 0.985f || failed) {
+                ui.displayed_load_progress = 1.0f;
+                ui.fading_to_black = true;
             }
         }
-        paint_cinema_frame(hwnd, ui);
+        render_cinema_frame_d2d(ui);
         return;
     }
 
-    // Input handling (after initial 350ms safety grace so launch click doesn't misfire)
-    const bool input_ready = (now - ui.opened_ms) >= 350u;
+    // 5. ModeSelect & Zombie Submenu input (polled every VSync frame for ultra-responsive controls!)
+    const bool input_ready = (GetTickCount64() - ui.opened_ms) >= 350u;
     XINPUT_STATE xst{};
     const bool has_pad = (XInputGetState(0, &xst) == ERROR_SUCCESS);
 
@@ -1216,12 +1336,11 @@ void update_cinema_tick(HWND hwnd, CinemaUiState& ui) {
                 ui.holding_side = hold_dir;
                 ui.hold_progress = 0.0f;
             }
-            // Smooth 0.68s hold-to-confirm!
             ui.hold_progress = clampf(ui.hold_progress + static_cast<float>(dt) / 0.68f, 0.0f, 1.0f);
             if (ui.hold_progress >= 1.0f) {
                 ui.mouse_down_mode = false;
                 if (hold_dir == 0) {
-                    begin_story_mode_fadeout(ui);
+                    begin_story_mode_transition(ui);
                 } else {
                     ui.page = CinemaPage::ZombieMain;
                     ui.selected = 0;
@@ -1235,11 +1354,10 @@ void update_cinema_tick(HWND hwnd, CinemaUiState& ui) {
             if (ui.hold_progress <= 0.001f) ui.holding_side = -1;
         }
 
-        // Smooth dynamic split-screen ratio (expands active/holding side!)
         float target_split = (ui.focused_side == 0) ? 0.56f : 0.44f;
         if (ui.holding_side == 0) target_split = lerpf(0.56f, 0.64f, ui.hold_progress);
         else if (ui.holding_side == 1) target_split = lerpf(0.44f, 0.36f, ui.hold_progress);
-        ui.split_ratio = lerpf(ui.split_ratio, target_split, clampf(static_cast<float>(dt) * 7.5f, 0.0f, 1.0f));
+        ui.split_ratio = lerpf(ui.split_ratio, target_split, clampf(static_cast<float>(dt) * 8.0f, 0.0f, 1.0f));
     } else if (input_ready && has_pad) {
         const uint16_t cur = xst.Gamepad.wButtons;
         const uint16_t pressed = static_cast<uint16_t>(cur & ~ui.prev_pad);
@@ -1259,7 +1377,7 @@ void update_cinema_tick(HWND hwnd, CinemaUiState& ui) {
         ui.prev_stick_y = sy;
     }
 
-    paint_cinema_frame(hwnd, ui);
+    render_cinema_frame_d2d(ui);
 }
 
 LRESULT CALLBACK cinema_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1267,16 +1385,12 @@ LRESULT CALLBACK cinema_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {
-            PAINTSTRUCT ps{};
-            HDC hdc = BeginPaint(hwnd, &ps);
-            if (g_ui && g_ui->mem_dc) {
-                BitBlt(hdc, 0, 0, g_ui->width, g_ui->height, g_ui->mem_dc, 0, 0, SRCCOPY);
-            }
-            EndPaint(hwnd, &ps);
+            ValidateRect(hwnd, nullptr);
             return 0;
         }
         case WM_MOUSEMOVE: {
-            if (!g_ui || g_ui->fading_out || g_ui->page == CinemaPage::LoadingWorld) return 0;
+            if (!g_ui || g_ui->fading_to_black || g_ui->layered_reveal_active ||
+                g_ui->page == CinemaPage::LoadingWorld || g_ui->page == CinemaPage::BlackSettle) return 0;
             const int mx = static_cast<short>(LOWORD(lp));
             const int my = static_cast<short>(HIWORD(lp));
             if (g_ui->page == CinemaPage::ModeSelect) {
@@ -1303,7 +1417,8 @@ LRESULT CALLBACK cinema_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_LBUTTONDOWN: {
-            if (!g_ui || g_ui->fading_out || g_ui->page == CinemaPage::LoadingWorld) return 0;
+            if (!g_ui || g_ui->fading_to_black || g_ui->layered_reveal_active ||
+                g_ui->page == CinemaPage::LoadingWorld || g_ui->page == CinemaPage::BlackSettle) return 0;
             if ((GetTickCount64() - g_ui->opened_ms) < 350u) return 0;
             const int mx = static_cast<short>(LOWORD(lp));
             const int my = static_cast<short>(HIWORD(lp));
@@ -1334,7 +1449,8 @@ LRESULT CALLBACK cinema_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_KEYDOWN: {
-            if (!g_ui || g_ui->fading_out || g_ui->page == CinemaPage::LoadingWorld) return 0;
+            if (!g_ui || g_ui->fading_to_black || g_ui->layered_reveal_active ||
+                g_ui->page == CinemaPage::LoadingWorld || g_ui->page == CinemaPage::BlackSettle) return 0;
             if ((GetTickCount64() - g_ui->opened_ms) < 350u) return 0;
             if (g_ui->page != CinemaPage::ModeSelect) {
                 if (wp == VK_UP || wp == 'W') {
@@ -1349,12 +1465,8 @@ LRESULT CALLBACK cinema_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case WM_TIMER: {
-            if (g_ui) update_cinema_tick(hwnd, *g_ui);
-            return 0;
-        }
         case WM_DESTROY:
-            KillTimer(hwnd, 1);
+            if (g_ui) g_ui->quit_requested = true;
             PostQuitMessage(0);
             return 0;
         default:
@@ -1364,15 +1476,27 @@ LRESULT CALLBACK cinema_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 void run_boot_cinema_thread() {
     g_cinema_running.store(true, std::memory_order_release);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
-    ULONG_PTR gdip_token = 0;
-    Gdiplus::GdiplusStartupInput gdip_in{};
-    const bool gdip_ok = (Gdiplus::GdiplusStartup(&gdip_token, &gdip_in, nullptr) == Gdiplus::Ok);
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool com_owned = (co_hr == S_OK || co_hr == S_FALSE);
 
     CinemaUiState ui{};
+    QueryPerformanceFrequency(&ui.qpc_freq);
+    QueryPerformanceCounter(&ui.qpc_last);
     ui.opened_ms = GetTickCount64();
-    ui.last_tick_ms = ui.opened_ms;
     ui.game_hwnd = find_game_window_cinema();
+
+    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, ui.d2d_factory.GetAddressOf());
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                        reinterpret_cast<IUnknown**>(ui.dwrite_factory.GetAddressOf()));
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_PPV_ARGS(&ui.wic_factory));
+    if (ui.d2d_factory) {
+        D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND);
+        ui.d2d_factory->CreateStrokeStyle(ssp, nullptr, 0, &ui.round_stroke);
+    }
 
     int x = 0;
     int y = 0;
@@ -1387,11 +1511,8 @@ void run_boot_cinema_thread() {
             h = gr.bottom - gr.top;
         }
     }
-
-    if (gdip_ok) {
-        ui.load_artworks();
-    }
-    ui.create_backbuffer(w, h);
+    ui.width = w;
+    ui.height = h;
     g_ui = &ui;
 
     const wchar_t* cls_name = L"ZombieModeCinemaBootWnd";
@@ -1404,8 +1525,10 @@ void run_boot_cinema_thread() {
     RegisterClassExW(&wc);
 
     ClipCursor(nullptr);
+    // NO WS_EX_LAYERED during GPU Direct2D phase -> full native hardware VSync 60-144 FPS!
+    // WS_EX_LAYERED is turned on ONLY after fading to pure black for the 0.95s black->game reveal!
     HWND hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         cls_name,
         L"GTA VI",
         WS_POPUP | WS_VISIBLE,
@@ -1414,36 +1537,49 @@ void run_boot_cinema_thread() {
 
     if (!hwnd) {
         g_cinema_choice.store(1, std::memory_order_release);
-        ui.release_artworks();
-        ui.destroy_backbuffer();
         g_ui = nullptr;
-        if (gdip_ok) Gdiplus::GdiplusShutdown(gdip_token);
+        ui.release_device_resources();
+        if (com_owned) CoUninitialize();
         g_cinema_running.store(false, std::memory_order_release);
         return;
     }
 
     ui.hwnd = hwnd;
-    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-    SetTimer(hwnd, 1, 16, nullptr); // ~60 FPS silky Ken Burns & hold-ring animation!
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    paint_cinema_frame(hwnd, ui);
+    ui.ensure_device_resources();
+    render_cinema_frame_d2d(ui);
 
+    // Dedicated VSync PeekMessageW loop (zero WM_TIMER jitter, locked monitor refresh rate!)
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    while (!ui.quit_requested) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                ui.quit_requested = true;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (ui.quit_requested) break;
+        step_cinema_frame(ui);
     }
 
+    if (IsWindow(hwnd)) {
+        DestroyWindow(hwnd);
+    }
     if (ui.game_hwnd && IsWindow(ui.game_hwnd)) {
         SetForegroundWindow(ui.game_hwnd);
     }
     UnregisterClassW(cls_name, wc.hInstance);
-    ui.release_artworks();
-    ui.destroy_backbuffer();
+    ui.release_device_resources();
+    ui.round_stroke.Reset();
+    ui.wic_factory.Reset();
+    ui.dwrite_factory.Reset();
+    ui.d2d_factory.Reset();
     g_ui = nullptr;
-    if (gdip_ok) {
-        Gdiplus::GdiplusShutdown(gdip_token);
+    if (com_owned) {
+        CoUninitialize();
     }
     g_cinema_running.store(false, std::memory_order_release);
 }
@@ -1508,47 +1644,53 @@ void boot_cinema_force_close() {
 
 bool boot_cinema_decode_art_rgba(const wchar_t* filename, uint32_t max_w, uint32_t max_h, DecodedRgbaImage& out) {
     if (!filename || !*filename) return false;
-    std::lock_guard<std::mutex> lk(g_gdip_decode_mu);
+    std::lock_guard<std::mutex> lk(g_wic_decode_mu);
     const auto dir = find_art_directory();
     if (dir.empty()) return false;
     const auto full_path = dir / filename;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(full_path, ec)) return false;
 
-    ULONG_PTR token = 0;
-    Gdiplus::GdiplusStartupInput in{};
-    if (Gdiplus::GdiplusStartup(&token, &in, nullptr) != Gdiplus::Ok) return false;
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool com_owned = (co_hr == S_OK || co_hr == S_FALSE);
 
     bool ok = false;
     {
-        auto bmp = load_cached_art_bitmap(full_path, static_cast<int>(max_w), static_cast<int>(max_h));
-        if (bmp) {
-            const uint32_t w = bmp->GetWidth();
-            const uint32_t h = bmp->GetHeight();
-            Gdiplus::BitmapData bd{};
-            Gdiplus::Rect r(0, 0, static_cast<INT>(w), static_cast<INT>(h));
-            if (bmp->LockBits(&r, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
-                out.width = w;
-                out.height = h;
-                out.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-                const uint8_t* src_base = static_cast<const uint8_t*>(bd.Scan0);
-                for (uint32_t y = 0; y < h; ++y) {
-                    const uint8_t* srow = src_base + static_cast<size_t>(y) * static_cast<size_t>(bd.Stride);
-                    uint8_t* drow = out.rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
-                    for (uint32_t x = 0; x < w; ++x) {
-                        // GDI+ ARGB little-endian is B,G,R,A -> convert to RGBA for DX12 canvas!
-                        drow[x * 4u + 0u] = srow[x * 4u + 2u];
-                        drow[x * 4u + 1u] = srow[x * 4u + 1u];
-                        drow[x * 4u + 2u] = srow[x * 4u + 0u];
-                        drow[x * 4u + 3u] = srow[x * 4u + 3u];
+        ComPtr<IWICImagingFactory> wic;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
+            ComPtr<IWICBitmapDecoder> dec;
+            ComPtr<IWICBitmapFrameDecode> frame;
+            if (SUCCEEDED(wic->CreateDecoderFromFilename(full_path.c_str(), nullptr, GENERIC_READ,
+                                                         WICDecodeMetadataCacheOnLoad, &dec)) &&
+                SUCCEEDED(dec->GetFrame(0, &frame))) {
+                UINT src_w = 0, src_h = 0;
+                if (SUCCEEDED(frame->GetSize(&src_w, &src_h)) && src_w > 0 && src_h > 0) {
+                    float scale = 1.0f;
+                    if (src_w > max_w) scale = std::min(scale, static_cast<float>(max_w) / static_cast<float>(src_w));
+                    if (src_h > max_h) scale = std::min(scale, static_cast<float>(max_h) / static_cast<float>(src_h));
+                    const UINT dst_w = std::max<UINT>(1u, static_cast<UINT>(std::lround(src_w * scale)));
+                    const UINT dst_h = std::max<UINT>(1u, static_cast<UINT>(std::lround(src_h * scale)));
+
+                    ComPtr<IWICBitmapScaler> scaler;
+                    ComPtr<IWICFormatConverter> conv;
+                    if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+                        SUCCEEDED(scaler->Initialize(frame.Get(), dst_w, dst_h, WICBitmapInterpolationModeFant)) &&
+                        SUCCEEDED(wic->CreateFormatConverter(&conv)) &&
+                        SUCCEEDED(conv->Initialize(scaler.Get(), GUID_WICPixelFormat32bppRGBA,
+                                                   WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeMedianCut))) {
+                        out.width = dst_w;
+                        out.height = dst_h;
+                        const UINT stride = dst_w * 4u;
+                        out.rgba.resize(static_cast<size_t>(stride) * static_cast<size_t>(dst_h));
+                        if (SUCCEEDED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(out.rgba.size()), out.rgba.data()))) {
+                            ok = true;
+                        }
                     }
                 }
-                bmp->UnlockBits(&bd);
-                ok = true;
             }
         }
     }
-    Gdiplus::GdiplusShutdown(token);
+    if (com_owned) CoUninitialize();
     return ok;
 }
 
