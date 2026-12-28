@@ -196,6 +196,22 @@ private:
     vise_handle_t hook_boot_autoload_e250_{};
     vise_handle_t hook_boot_slot_select_ce60_{};
     vise_handle_t hook_boot_scr_thread_f4f0_{};
+    vise_handle_t hook_cped_apply_damage_{};
+    vise_handle_t hook_gameplay_restricted_{};
+    bool apply_damage_hook_installed_ = false;
+    bool gameplay_restricted_hook_installed_ = false;
+
+    // Native GTA VI GameUI bridge (vise_core_get_gameui_api — notices & native prompt groups, ADR-002!)
+    vise_natives_1021::ViseGameUiApiPrefixV1 gameui_{};
+    bool gameui_ready_ = false;
+    uint32_t active_native_group_id_ = 0;
+    int active_native_group_page_ = 0; // 0=none, 1=Pockets, 2=FoodMeds, 3=Build, 4=InsideBag, 5=Trunk, 6=TrunkPut, 7=Stash
+    std::vector<int> native_group_choice_map_;
+    void ensure_gameui_bridge();
+    void close_native_menu_group();
+    void open_native_menu_group(HeroId active_hero, int page);
+    void poll_native_menu_group(const EntityGuid& player_ped, HeroId active_hero);
+    void show_native_hud_toast(const std::string& title, const std::string& body, float sec = 4.0f);
 
     // Independent capability flags (NEVER coupled to a single test env var!)
     bool dormant_campaign_mode_ = false; // true when ZM_LAUNCH_MODE=campaign -> 100% vanilla GTA VI
@@ -285,7 +301,14 @@ private:
     std::unordered_map<uint64_t, EntityGuid> zombie_guid_map_;
     std::unordered_map<uint64_t, uint64_t> last_task_order_ms_;
     std::unordered_map<uint64_t, uint64_t> last_skin_refresh_ms_;
+    std::unordered_set<uint64_t> silenced_ambient_peds_;
+    std::unordered_set<uint64_t> allied_civilian_peds_;
     std::unordered_set<uint32_t> hostile_rel_groups_;
+    bool live_rel_groups_allied_ = false;
+    bool metaped_bag_logged_ = false;
+    bool meter_block_logged_ = false;
+    float last_synced_inf_meter_ = -1.0f;
+    double meter_sync_accum_sec_ = 0.0;
     std::vector<PendingZombieSpawn> pending_zombie_spawns_;
     uint32_t spawn_model_cursor_ = 0;
     uint32_t player_rel_group_hash_ = 0;
@@ -455,7 +478,7 @@ private:
     std::string inv_status_msg_;
     bool inv_partner_nearby_ = false;
     bool inv_near_safehouse_ = false;
-    bool show_3d_backpack_ = true;
+    bool show_3d_backpack_ = false; // RE-06: default OFF for attached prop hack; MetaPed story bags used natively!
     bool tab_opens_wheel_ = false;
     bool save_guard_warned_once_ = false;
     std::vector<WorldBagProp> bag_props_;
@@ -484,9 +507,21 @@ private:
     NativePromptSlot native_prompt_safehouse_{};
     NativePromptSlot native_prompt_sleep_{};
 
-    // 3D World Key Prompts (refreshed at 15 Hz on script thread — ZERO bottom bars!)
+    // 3D World Key Prompts (refreshed at 10 Hz on script thread — ZERO bottom bars!)
     std::vector<HudRenderSnapshot::WorldKeyPrompt> world_prompts_;
     double prompts_refresh_accum_sec_ = 0.2;
+    EntityGuid cached_prompt_trunk_veh_{};
+    Vec3f cached_prompt_trunk_pos_{};
+    bool cached_prompt_trunk_has_pos_ = false;
+    bool cached_prompt_trunk_open_ = false;
+    EntityGuid cached_prompt_wreck_veh_{};
+    bool cached_prompt_wreck_emergency_ = false;
+    bool cached_prompt_bag_ok_ = false;
+    bool cached_prompt_bag_use_ent_ = false;
+    EntityGuid cached_prompt_bag_ent_{};
+    Vec3f cached_prompt_bag_pos_{};
+    bool get_vehicle_trunk_world_pos(EntityGuid veh, Vec3f& out_pos) const;
+    bool hero_has_metaped_bag(EntityGuid ped) const;
 
     // TASK-01 Jason's House Fortification state (Tier 0..3, 30 props, generator, night lights)
     std::shared_ptr<SafehouseBridgeState> safehouse_;
@@ -500,6 +535,9 @@ private:
     void install_save_guard_hooks();
     void install_fade_guard_hooks();
     void install_boot_gate_hooks();
+    void install_gameplay_re_hooks();
+    void poll_apply_damage_hook(const EntityGuid& player_ped, HeroId active_hero);
+    void sync_native_infection_meter(const EntityGuid& player_ped, HeroId active_hero, double dt_seconds);
     void sync_boot_gate_selection();
     bool clear_all_screen_fades(const char* reason);
     int32_t read_fade_mgr_category3_count() const;

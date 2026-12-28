@@ -301,8 +301,14 @@ void ViseGameAdapter::reset_survival_world_systems() {
     cleanup_day1_wrecks_and_barricades();
     cleanup_bag_props();
     cleanup_native_interaction_prompts();
+    close_native_menu_group();
     close_active_vehicle_trunk();
     reset_safehouse_systems();
+    cached_prompt_trunk_veh_ = {};
+    cached_prompt_trunk_has_pos_ = false;
+    cached_prompt_trunk_open_ = false;
+    cached_prompt_wreck_veh_ = {};
+    cached_prompt_bag_ok_ = false;
     if (notif_soundbank_idx_ >= 0 && natives_capable_) {
         vise_native_ctx_v1 cl{};
         cl.arg_count = 1;
@@ -1855,9 +1861,11 @@ void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, 
     // 6. TASK-01 Jason's House 3-Tier Fortification tick (30 props, generator, night dynamic lights!)
     tick_safehouse_systems(player_ped, dt_seconds);
 
-    // 7. ADR-002 Native GTA VI World Prompts (built-in story-mode interaction engine — ZERO custom HUD!)
+    // 7. ADR-002 Native GTA VI World Prompts (10 Hz entity scan + per-frame completion poll — ZERO perf hitch, ZERO custom HUD!)
+    prompts_refresh_accum_sec_ += dt_seconds;
     collect_world_key_prompts(player_ped, active_hero);
-    inventory_open_ = false; // ADR-002: Custom homemade wheel removed pending RE-2 native TAB-wheel integration
+    poll_native_menu_group(player_ped, active_hero);
+    inventory_open_ = false; // ADR-002: ZERO homemade radial wheel! Native GTA VI GameUI groups handle [I]/[U]/Trunk!
     world_prompts_.clear();
     interact_prompt_text_.clear();
 }
@@ -2039,9 +2047,101 @@ void ViseGameAdapter::cleanup_native_interaction_prompts() {
     rm(native_prompt_sleep_);
 }
 
+bool ViseGameAdapter::hero_has_metaped_bag(EntityGuid ped) const {
+    if (!natives_capable_ || !ped.valid() || !native_does_entity_exist(ped)) return false;
+    static constexpr std::array<uint32_t, 5> kBagCats = {{
+        vise_natives_1021::METAPED_CAT_BACKPACKS,
+        vise_natives_1021::METAPED_CAT_DUFFLEBAGS,
+        vise_natives_1021::METAPED_CAT_SLINGS,
+        vise_natives_1021::METAPED_CAT_HANDBAGS,
+        vise_natives_1021::METAPED_CAT_BAGSTRAPS,
+    }};
+    for (uint32_t cat : kBagCats) {
+        vise_native_ctx_v1 c{};
+        c.arg_count = 3;
+        c.args[0] = ped.lo;
+        c.args[1] = ped.hi;
+        c.args[2] = cat;
+        if (invoke_native_checked(vise_natives_1021::PED_IS_META_PED_USING_COMPONENT, c) &&
+            c.return_count >= 1 && (c.returns[0] & 0xFFULL) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ViseGameAdapter::get_vehicle_trunk_world_pos(EntityGuid veh, Vec3f& out_pos) const {
+    if (!natives_capable_ || !veh.valid() || !native_does_entity_exist(veh)) return false;
+    auto read_vec3 = [](const vise_native_ctx_v1& c, Vec3f& dst) -> bool {
+        if (c.return_count < 2 || (c.returns[0] == 0 && c.returns[1] == 0)) return false;
+        uint32_t x0 = static_cast<uint32_t>(c.returns[0] & 0xFFFFFFFFULL);
+        uint32_t y0 = static_cast<uint32_t>((c.returns[0] >> 32u) & 0xFFFFFFFFULL);
+        uint32_t z0 = static_cast<uint32_t>(c.returns[1] & 0xFFFFFFFFULL);
+        std::memcpy(&dst.x, &x0, 4);
+        std::memcpy(&dst.y, &y0, 4);
+        std::memcpy(&dst.z, &z0, 4);
+        return std::isfinite(dst.x) && std::isfinite(dst.y) && std::isfinite(dst.z) &&
+               (std::fabs(dst.x) > 0.01f || std::fabs(dst.y) > 0.01f || std::fabs(dst.z) > 0.01f);
+    };
+
+    // RE-06 [PROVEN]: Only JOAAT32 "boot" (0xB55E9119) and "bonnet" (0x659DA09B) exist in 1.0.2.1!
+    Vec3f cand[2]{};
+    bool have[2] = {false, false};
+    const uint32_t bones[2] = {vise_natives_1021::BONE_JOAAT_BOOT, vise_natives_1021::BONE_JOAAT_BONNET};
+    for (int i = 0; i < 2; ++i) {
+        vise_native_ctx_v1 bi{};
+        bi.arg_count = 3;
+        bi.args[0] = veh.lo; bi.args[1] = veh.hi; bi.args[2] = bones[i];
+        if (!invoke_native_checked(vise_natives_1021::ENTITY_GET_BONE_INDEX_BY_NAME, bi) || bi.return_count < 1) continue;
+        const int32_t idx = static_cast<int32_t>(bi.returns[0] & 0xFFFFFFFFULL);
+        if (idx < 0) continue;
+        vise_native_ctx_v1 wp{};
+        wp.arg_count = 3;
+        wp.args[0] = veh.lo; wp.args[1] = veh.hi;
+        wp.args[2] = static_cast<uint64_t>(static_cast<uint32_t>(idx));
+        if (invoke_native_checked(vise_natives_1021::ENTITY_GET_WORLD_POS_OF_BONE, wp) && read_vec3(wp, cand[i])) {
+            have[i] = true;
+        }
+    }
+    if (have[0] && have[1]) {
+        Vec3f ref{};
+        bool has_ref = false;
+        for (int b = 1; b >= 0 && !has_ref; --b) {
+            vise_native_ctx_v1 dw{};
+            dw.arg_count = 3;
+            dw.args[0] = veh.lo; dw.args[1] = veh.hi; dw.args[2] = static_cast<uint64_t>(b);
+            if (invoke_native_checked(vise_natives_1021::VEH_GET_DOORWAY_POSITION, dw) && read_vec3(dw, ref)) {
+                has_ref = true;
+            }
+        }
+        if (!has_ref) {
+            vise_native_ctx_v1 off{};
+            off.arg_count = 4;
+            off.args[0] = veh.lo; off.args[1] = veh.hi;
+            off.args[2] = pack_xy_sw(0.0f, -2.3f);
+            off.args[3] = f32_to_cell_sw(0.75f);
+            has_ref = invoke_native_checked(vise_natives_1021::ENTITY_GET_OFFSET_IN_WORLD_COORDS, off) && read_vec3(off, ref);
+        }
+        if (has_ref) {
+            const float d0 = ZombieOutbreakEngine::distance_3d(cand[0], ref);
+            const float d1 = ZombieOutbreakEngine::distance_3d(cand[1], ref);
+            out_pos = (d0 <= d1) ? cand[0] : cand[1];
+            out_pos.z += 0.15f;
+            return true;
+        }
+        out_pos = cand[0];
+        out_pos.z += 0.15f;
+        return true;
+    }
+    if (have[0]) { out_pos = cand[0]; out_pos.z += 0.15f; return true; }
+    if (have[1]) { out_pos = cand[1]; out_pos.z += 0.15f; return true; }
+    return false;
+}
+
 void ViseGameAdapter::collect_world_key_prompts(const EntityGuid& player_ped, HeroId active_hero) {
-    // ADR-002 Native-Only UI: ZERO custom VISE keycaps!
-    // Uses GTA VI's OWN built-in world interaction prompts (PLAYER::_REGISTER_STANDALONE_INTERACTION)!
+    // ADR-002 Native-Only UI + Perf Fix:
+    // Heavy entity/vehicle/bone discovery runs at 10 Hz (0.10s) to eliminate 27-49ms perf hitches,
+    // while PLAYER::_GET_HAS_INTERACTION_BEEN_COMPLETED polls cleanly every frame on active native prompts!
     world_prompts_.clear();
     if (!natives_capable_ || !fsm_ || fsm_->state() != MenuState::InWorld || overlay_open_) {
         cleanup_native_interaction_prompts();
@@ -2052,6 +2152,109 @@ void ViseGameAdapter::collect_world_key_prompts(const EntityGuid& player_ped, He
     if (!native_get_entity_coords(player_ped, px, py, pz)) return;
     const Vec3f ppos{px, py, pz};
     const bool in_veh = native_is_ped_in_any_vehicle(player_ped);
+
+    // 10 Hz throttled discovery pass (fixes vise.log 27-49ms hitch!)
+    if (prompts_refresh_accum_sec_ >= 0.10) {
+        prompts_refresh_accum_sec_ = 0.0;
+
+        cached_prompt_bag_ok_ = false;
+        cached_prompt_bag_use_ent_ = false;
+        cached_prompt_bag_ent_ = {};
+        cached_prompt_bag_pos_ = {};
+        if (!in_veh) {
+            double best_d = 6.5;
+            const uint32_t near_bag = inventory_engine_.find_nearest_dropped_bag(px, py, pz, best_d, &best_d);
+            if (near_bag != 0) {
+                if (const auto* bc = inventory_engine_.find_container(near_bag)) {
+                    cached_prompt_bag_ok_ = true;
+                    cached_prompt_bag_pos_ = {static_cast<float>(bc->world_x), static_cast<float>(bc->world_y),
+                                              static_cast<float>(bc->world_z) + 0.35f};
+                    for (const auto& bp : bag_props_) {
+                        if (bp.container_id == near_bag && !bp.attached_to_hero && bp.obj.valid() &&
+                            native_does_entity_exist(bp.obj)) {
+                            cached_prompt_bag_use_ent_ = true;
+                            cached_prompt_bag_ent_ = bp.obj;
+                            cached_prompt_bag_pos_ = {0.0f, 0.0f, 0.35f};
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        cached_prompt_wreck_veh_ = {};
+        cached_prompt_wreck_emergency_ = false;
+        if (!in_veh) {
+            float best_d = 6.5f;
+            for (const auto& w : owned_wrecks_) {
+                if (w.looted || !native_does_entity_exist(w.veh)) continue;
+                const float d = ZombieOutbreakEngine::distance_3d(ppos, w.pos);
+                if (d < best_d) {
+                    best_d = d;
+                    cached_prompt_wreck_veh_ = w.veh;
+                    cached_prompt_wreck_emergency_ = w.is_emergency;
+                }
+            }
+        }
+
+        if (opened_trunk_veh_.valid()) {
+            float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+            if (!native_does_entity_exist(opened_trunk_veh_) ||
+                !native_get_entity_coords(opened_trunk_veh_, vx, vy, vz) ||
+                ZombieOutbreakEngine::distance_3d(ppos, {vx, vy, vz}) > 14.0f) {
+                opened_trunk_veh_ = {};
+                opened_trunk_container_id_ = 0;
+            }
+        }
+
+        cached_prompt_trunk_veh_ = {};
+        cached_prompt_trunk_has_pos_ = false;
+        cached_prompt_trunk_open_ = false;
+        if (!in_veh) {
+            if (opened_trunk_veh_.valid()) {
+                cached_prompt_trunk_veh_ = opened_trunk_veh_;
+                cached_prompt_trunk_open_ = true;
+                cached_prompt_trunk_has_pos_ = get_vehicle_trunk_world_pos(opened_trunk_veh_, cached_prompt_trunk_pos_);
+            } else {
+                uint64_t out_ptr = 0;
+                vise_native_ctx_v1 gnv{};
+                gnv.arg_count = 3;
+                gnv.args[0] = player_ped.lo; gnv.args[1] = player_ped.hi;
+                gnv.args[2] = reinterpret_cast<uint64_t>(&out_ptr);
+                if (invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) && out_ptr >= 0x10000ULL) {
+                    uint64_t pairs[32]{};
+                    const int cnt = seh_copy_nearby_vehicles_sw(out_ptr, pairs, 16);
+                    float best_d = 5.5f;
+                    for (int i = 0; i < cnt; ++i) {
+                        const EntityGuid cand{pairs[i * 2 + 0], pairs[i * 2 + 1]};
+                        if (!cand.valid() || !native_does_entity_exist(cand)) continue;
+                        bool is_unlooted_wreck = false;
+                        for (const auto& w : owned_wrecks_) {
+                            if (!w.looted && w.veh == cand) { is_unlooted_wreck = true; break; }
+                        }
+                        if (is_unlooted_wreck) continue;
+                        vise_native_ctx_v1 hd{};
+                        hd.arg_count = 3;
+                        hd.args[0] = cand.lo; hd.args[1] = cand.hi; hd.args[2] = 5;
+                        if (!invoke_native_checked(vise_natives_1021::VEH_DOES_VEHICLE_HAVE_DOOR, hd) ||
+                            hd.return_count < 1 || (hd.returns[0] & 0xFFULL) == 0) {
+                            continue;
+                        }
+                        float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+                        if (!native_get_entity_coords(cand, vx, vy, vz)) continue;
+                        const float d = ZombieOutbreakEngine::distance_3d(ppos, {vx, vy, vz});
+                        if (d < best_d) {
+                            best_d = d;
+                            cached_prompt_trunk_veh_ = cand;
+                        }
+                    }
+                    if (cached_prompt_trunk_veh_.valid()) {
+                        cached_prompt_trunk_has_pos_ = get_vehicle_trunk_world_pos(cached_prompt_trunk_veh_, cached_prompt_trunk_pos_);
+                    }
+                }
+            }
+        }
+    }
 
     auto remove_slot = [&](NativePromptSlot& s) {
         if (s.id != 0) {
@@ -2090,7 +2293,6 @@ void ViseGameAdapter::collect_world_key_prompts(const EntityGuid& player_ped, He
             }
         }
         if (need_recreate) {
-            // Exact VISE prompt_helpers.luau ABI (11 cells: i32 def, v3 pos, h ent, v3 off, b offFlag, b false, i32 0, b false -> i32 id)
             vise_native_ctx_v1 reg{};
             reg.arg_count = 11;
             reg.args[0] = vise_natives_1021::INTERACTION_DEF_PRESS;
@@ -2122,7 +2324,6 @@ void ViseGameAdapter::collect_world_key_prompts(const EntityGuid& player_ped, He
             const int32_t new_id = static_cast<int32_t>(reg.returns[0] & 0xFFFFFFFFULL);
             if (new_id == 0) return false;
 
-            // Set native prompt label via VISE::_SET_INTERACTION_PROMPT_TEXT ("" leaves native story-mode button icon only!)
             vise_native_ctx_v1 st{};
             st.arg_count = 2;
             st.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(new_id));
@@ -2159,122 +2360,30 @@ void ViseGameAdapter::collect_world_key_prompts(const EntityGuid& player_ped, He
         return fired;
     };
 
-    // 1. Native GTA VI story-mode prompt directly on nearest dropped 3D physical bag (button icon only, just like story mode!)
-    {
-        bool bag_ok = false;
-        bool bag_use_ent = false;
-        EntityGuid bag_ent{};
-        Vec3f bag_pos{};
-        std::string bag_lbl;
-        if (!in_veh) {
-            double best_d = 6.5;
-            const uint32_t near_bag = inventory_engine_.find_nearest_dropped_bag(px, py, pz, best_d, &best_d);
-            if (near_bag != 0) {
-                if (const auto* bc = inventory_engine_.find_container(near_bag)) {
-                    bag_ok = true;
-                    // ADR-002: Empty string leaves GTA VI's authentic built-in story-mode button icon ONLY!
-                    bag_lbl.clear();
-                    bag_pos = {static_cast<float>(bc->world_x), static_cast<float>(bc->world_y), static_cast<float>(bc->world_z) + 0.35f};
-                    for (const auto& bp : bag_props_) {
-                        if (bp.container_id == near_bag && !bp.attached_to_hero && bp.obj.valid() && native_does_entity_exist(bp.obj)) {
-                            bag_use_ent = true;
-                            bag_ent = bp.obj;
-                            bag_pos = {0.0f, 0.0f, 0.35f};
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if (sync_slot(native_prompt_bag_, bag_ok, bag_use_ent, bag_ent, bag_pos, bag_lbl)) {
-            remove_slot(native_prompt_bag_);
-            (void)try_pickup_nearest_bag(player_ped, active_hero);
-        }
+    // 1. Native GTA VI story-mode prompt on nearest dropped 3D physical bag (icon only, identical to story mode!)
+    if (sync_slot(native_prompt_bag_, !in_veh && cached_prompt_bag_ok_, cached_prompt_bag_use_ent_,
+                  cached_prompt_bag_ent_, cached_prompt_bag_pos_, "")) {
+        remove_slot(native_prompt_bag_);
+        (void)try_pickup_nearest_bag(player_ped, active_hero);
     }
 
     // 2. Native GTA VI prompt on nearest unlooted Day-1 wreck
-    {
-        bool w_ok = false;
-        EntityGuid w_ent{};
-        std::string w_lbl;
-        if (!in_veh) {
-            float best_d = 6.5f;
-            for (const auto& w : owned_wrecks_) {
-                if (w.looted || !native_does_entity_exist(w.veh)) continue;
-                const float d = ZombieOutbreakEngine::distance_3d(ppos, w.pos);
-                if (d < best_d) {
-                    best_d = d;
-                    w_ok = true;
-                    w_ent = w.veh;
-                    w_lbl = w.is_emergency ? "Обыскать спецтранспорт" : "Обыскать";
-                }
-            }
-        }
-        if (sync_slot(native_prompt_wreck_, w_ok, true, w_ent, {0.0f, -2.15f, 0.55f}, w_lbl)) {
-            remove_slot(native_prompt_wreck_);
-            handle_loot_nearby_wreck();
-        }
+    if (sync_slot(native_prompt_wreck_, !in_veh && cached_prompt_wreck_veh_.valid(), true,
+                  cached_prompt_wreck_veh_, {0.0f, -2.15f, 0.55f},
+                  cached_prompt_wreck_emergency_ ? "Обыскать спецтранспорт" : "Обыскать")) {
+        remove_slot(native_prompt_wreck_);
+        handle_loot_nearby_wreck();
     }
 
-    // 3. Native GTA VI prompt on nearest car trunk (open/close boot dynamically)
+    // 3. RE-06 Native GTA VI prompt anchored directly at exact boot/bonnet trunk lid bone!
     {
-        if (opened_trunk_veh_.valid()) {
-            float vx = 0.0f, vy = 0.0f, vz = 0.0f;
-            if (!native_does_entity_exist(opened_trunk_veh_) ||
-                !native_get_entity_coords(opened_trunk_veh_, vx, vy, vz) ||
-                ZombieOutbreakEngine::distance_3d(ppos, {vx, vy, vz}) > 14.0f) {
-                opened_trunk_veh_ = {};
-                opened_trunk_container_id_ = 0;
-            }
-        }
-        bool t_ok = false;
-        EntityGuid t_ent{};
-        std::string t_lbl;
-        if (!in_veh) {
-            if (opened_trunk_veh_.valid()) {
-                t_ok = true;
-                t_ent = opened_trunk_veh_;
-                t_lbl = "Закрыть багажник";
-            } else {
-                uint64_t out_ptr = 0;
-                vise_native_ctx_v1 gnv{};
-                gnv.arg_count = 3;
-                gnv.args[0] = player_ped.lo; gnv.args[1] = player_ped.hi;
-                gnv.args[2] = reinterpret_cast<uint64_t>(&out_ptr);
-                if (invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) && out_ptr >= 0x10000ULL) {
-                    uint64_t pairs[32]{};
-                    const int cnt = seh_copy_nearby_vehicles_sw(out_ptr, pairs, 16);
-                    float best_d = 5.5f;
-                    for (int i = 0; i < cnt; ++i) {
-                        const EntityGuid cand{pairs[i * 2 + 0], pairs[i * 2 + 1]};
-                        if (!cand.valid() || !native_does_entity_exist(cand)) continue;
-                        bool is_unlooted_wreck = false;
-                        for (const auto& w : owned_wrecks_) {
-                            if (!w.looted && w.veh == cand) { is_unlooted_wreck = true; break; }
-                        }
-                        if (is_unlooted_wreck) continue;
-                        vise_native_ctx_v1 hd{};
-                        hd.arg_count = 3;
-                        hd.args[0] = cand.lo; hd.args[1] = cand.hi; hd.args[2] = 5;
-                        if (!invoke_native_checked(vise_natives_1021::VEH_DOES_VEHICLE_HAVE_DOOR, hd) ||
-                            hd.return_count < 1 || (hd.returns[0] & 0xFFULL) == 0) {
-                            continue;
-                        }
-                        float vx = 0.0f, vy = 0.0f, vz = 0.0f;
-                        if (!native_get_entity_coords(cand, vx, vy, vz)) continue;
-                        const float d = ZombieOutbreakEngine::distance_3d(ppos, {vx, vy, vz});
-                        if (d < best_d) {
-                            best_d = d;
-                            t_ok = true;
-                            t_ent = cand;
-                            t_lbl = "Багажник";
-                        }
-                    }
-                }
-            }
-        }
-        if (sync_slot(native_prompt_trunk_, t_ok, true, t_ent, {0.0f, -2.15f, 0.55f}, t_lbl)) {
+        const bool t_ok = (!in_veh && cached_prompt_trunk_veh_.valid());
+        const bool use_ent = !cached_prompt_trunk_has_pos_;
+        const Vec3f pt = cached_prompt_trunk_has_pos_ ? cached_prompt_trunk_pos_ : Vec3f{0.0f, -2.15f, 0.55f};
+        const std::string t_lbl = cached_prompt_trunk_open_ ? "Закрыть багажник ([I] — вещи)" : "Открыть багажник";
+        if (sync_slot(native_prompt_trunk_, t_ok, use_ent, cached_prompt_trunk_veh_, pt, t_lbl)) {
             (void)try_toggle_nearby_vehicle_trunk(player_ped);
+            prompts_refresh_accum_sec_ = 0.2;
         }
     }
 
@@ -2300,6 +2409,237 @@ void ViseGameAdapter::collect_world_key_prompts(const EntityGuid& player_ped, He
             remove_slot(native_prompt_sleep_);
             handle_sleep_in_safehouse();
         }
+    }
+}
+
+void ViseGameAdapter::close_native_menu_group() {
+    if (active_native_group_id_ != 0 && gameui_ready_ && gameui_.group_close && gameui_.ctx) {
+        gameui_.group_close(gameui_.ctx, active_native_group_id_);
+    }
+    active_native_group_id_ = 0;
+    active_native_group_page_ = 0;
+    native_group_choice_map_.clear();
+}
+
+void ViseGameAdapter::open_native_menu_group(HeroId active_hero, int page) {
+    ensure_gameui_bridge();
+    close_native_menu_group();
+    if (!gameui_ready_ || !gameui_.group_show || !gameui_.ctx) {
+        show_zombie_subtitle("Нативный UI-мост GTA VI (GameUI) пока не готов", 2600);
+        return;
+    }
+
+    std::string heading;
+    std::vector<std::string> labels;
+    native_group_choice_map_.clear();
+
+    const uint32_t pock_id = inventory_engine_.pockets_id(active_hero);
+    const uint32_t bag_id = inventory_engine_.equipped_bag_id(active_hero);
+    const InventoryContainer* pock = inventory_engine_.find_container(pock_id);
+    const InventoryContainer* bag = (bag_id != 0) ? inventory_engine_.find_container(bag_id) : nullptr;
+    const int wood = inventory_engine_.count_item_for_hero(active_hero, ItemType::WoodScrap);
+    const int metal = inventory_engine_.count_item_for_hero(active_hero, ItemType::MetalScrap);
+
+    if (page == 1) { // Pockets root
+        heading = "Карманы";
+        if (pock) {
+            for (size_t i = 0; i < pock->items.size() && labels.size() < 2u; ++i) {
+                const auto& st = pock->items[i];
+                const auto sp = InventoryEngine::item_spec(st.type);
+                labels.push_back(std::string(sp.short_ru) + " x" + std::to_string(st.count));
+                native_group_choice_map_.push_back(static_cast<int>(i)); // >=0 = use pocket item i
+            }
+        }
+        if (bag) {
+            labels.push_back("Сумка (" + std::to_string(bag->used_slots()) + "/" + std::to_string(bag->capacity_slots) + ")");
+            native_group_choice_map_.push_back(-10); // open InsideBag
+        }
+        labels.push_back("Пища и мед.");
+        native_group_choice_map_.push_back(-11); // open FoodMeds
+        if (labels.size() < 4u) {
+            labels.push_back("Стройка (" + std::to_string(wood) + "д/" + std::to_string(metal) + "м)");
+            native_group_choice_map_.push_back(-12); // open Build
+        }
+    } else if (page == 2) { // Food & Meds
+        heading = "Пища и медицина";
+        auto add_food = [&](uint32_t cid, int tag_base) {
+            const auto* c = inventory_engine_.find_container(cid);
+            if (!c) return;
+            for (size_t i = 0; i < c->items.size() && labels.size() < 3u; ++i) {
+                const auto sp = InventoryEngine::item_spec(c->items[i].type);
+                if (sp.category == ItemCategory::FoodMed) {
+                    labels.push_back(std::string(sp.short_ru) + " x" + std::to_string(c->items[i].count));
+                    native_group_choice_map_.push_back(tag_base + static_cast<int>(i));
+                }
+            }
+        };
+        add_food(pock_id, 100);
+        if (bag_id != 0) add_food(bag_id, 200);
+        if (labels.empty()) {
+            labels.push_back("Пусто");
+            native_group_choice_map_.push_back(-99);
+        }
+        labels.push_back("Назад");
+        native_group_choice_map_.push_back(-1);
+    } else if (page == 3) { // Build
+        heading = "Строительство (" + std::to_string(wood) + "д/" + std::to_string(metal) + "м)";
+        // Top 3 most useful field builds + Jason's House Fortification upgrade!
+        static constexpr int kQuickRecipes[3] = {0, 1, 4}; // Баррикада, Бетонный блок, Костёр-бочка
+        for (int ri : kQuickRecipes) {
+            const auto& r = kBuildRecipes[static_cast<size_t>(ri)];
+            labels.push_back(r.title_ru);
+            native_group_choice_map_.push_back(300 + ri);
+        }
+        labels.push_back("Дом Джейсона T" + std::to_string(safehouse_tier()) + "/3");
+        native_group_choice_map_.push_back(-30);
+    } else if (page == 4) { // InsideBag
+        heading = bag ? bag->name_ru : "Сумка";
+        if (bag) {
+            for (size_t i = 0; i < bag->items.size() && labels.size() < 2u; ++i) {
+                const auto sp = InventoryEngine::item_spec(bag->items[i].type);
+                labels.push_back(std::string(sp.short_ru) + " x" + std::to_string(bag->items[i].count));
+                native_group_choice_map_.push_back(200 + static_cast<int>(i));
+            }
+            labels.push_back(bag->has_stored_weapon() ? ("Достать " + bag->stored_weapon_name) : "Убрать ствол в сумку");
+            native_group_choice_map_.push_back(-40);
+            labels.push_back("Бросить сумку");
+            native_group_choice_map_.push_back(-41);
+        } else {
+            labels.push_back("Назад");
+            native_group_choice_map_.push_back(-1);
+        }
+    } else if (page == 5) { // Vehicle Trunk
+        const auto* tr = inventory_engine_.find_container(opened_trunk_container_id_);
+        heading = tr ? ("Багажник (" + std::to_string(tr->used_slots()) + "/" + std::to_string(tr->capacity_slots) + ")")
+                     : "Багажник";
+        if (tr) {
+            for (size_t i = 0; i < tr->items.size() && labels.size() < 3u; ++i) {
+                const auto sp = InventoryEngine::item_spec(tr->items[i].type);
+                labels.push_back("Взять: " + std::string(sp.short_ru) + " x" + std::to_string(tr->items[i].count));
+                native_group_choice_map_.push_back(500 + static_cast<int>(i));
+            }
+        }
+        if (labels.empty()) {
+            labels.push_back("Багажник пуст");
+            native_group_choice_map_.push_back(-99);
+        }
+        labels.push_back("Закрыть багажник");
+        native_group_choice_map_.push_back(-50);
+    }
+
+    if (labels.empty()) return;
+    std::vector<const char*> ptrs;
+    ptrs.reserve(labels.size());
+    for (const auto& s : labels) ptrs.push_back(s.c_str());
+
+    uint32_t gid = 0;
+    if (gameui_.group_show(gameui_.ctx, heading.c_str(), ptrs.data(), static_cast<uint32_t>(ptrs.size()), &gid) == VISE_OK && gid != 0) {
+        active_native_group_id_ = gid;
+        active_native_group_page_ = page;
+    }
+}
+
+void ViseGameAdapter::poll_native_menu_group(const EntityGuid& player_ped, HeroId active_hero) {
+    if (active_native_group_id_ == 0 || !gameui_ready_ || !gameui_.group_poll || !gameui_.ctx) return;
+    int32_t choice = 0;
+    if (gameui_.group_poll(gameui_.ctx, active_native_group_id_, &choice) != VISE_OK || choice <= 0) {
+        return;
+    }
+    const size_t idx = static_cast<size_t>(choice - 1);
+    const int action = (idx < native_group_choice_map_.size()) ? native_group_choice_map_[idx] : -99;
+    active_native_group_id_ = 0;
+    active_native_group_page_ = 0;
+    native_group_choice_map_.clear();
+
+    const uint32_t pock_id = inventory_engine_.pockets_id(active_hero);
+    const uint32_t bag_id = inventory_engine_.equipped_bag_id(active_hero);
+
+    auto use_container_item = [&](uint32_t cid, size_t item_i) {
+        const auto* c = inventory_engine_.find_container(cid);
+        if (!c || item_i >= c->items.size()) return;
+        const ItemSpec sp = InventoryEngine::item_spec(c->items[item_i].type);
+        if (sp.is_ammo) {
+            std::string msg;
+            (void)try_apply_ammo_item(player_ped, cid, item_i, msg);
+            show_native_hud_toast("Боеприпасы", msg, 3.2f);
+            return;
+        }
+        if (sp.consumable) {
+            float px = 0.0f, py = 0.0f, pz = 0.0f;
+            native_get_entity_coords(player_ped, px, py, pz);
+            const float cur_hp = static_cast<float>(native_get_entity_health(player_ped));
+            const float max_hp = static_cast<float>(std::max(100, native_get_ped_max_health(player_ped)));
+            const float cur_inf = zombie_engine_.hero_infection_pct(active_hero);
+            std::string msg;
+            const bool started = inventory_engine_.begin_consume(
+                active_hero, cid, item_i, cur_hp, max_hp, cur_inf, px, py, pz, &msg);
+            show_native_hud_toast(sp.name_ru, msg, 3.0f);
+            if (started) {
+                prev_consume_hp_ = native_get_entity_health(player_ped);
+                if (!native_is_ped_in_any_vehicle(player_ped)) {
+                    const uint32_t scen = sp.is_drink ? vise_natives_1021::SCEN_STAND_DRINK
+                                                      : vise_natives_1021::SCEN_STAND_EAT_HANDHELDFOOD;
+                    const float hdg = native_get_entity_heading_rad(player_ped);
+                    vise_native_ctx_v1 sc{};
+                    sc.arg_count = 8;
+                    sc.args[0] = player_ped.lo; sc.args[1] = player_ped.hi;
+                    sc.args[2] = scen;
+                    sc.args[3] = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(sp.consume_duration_sec * 1000.0)));
+                    sc.args[4] = 1; sc.args[5] = 0; sc.args[6] = f32_to_cell_sw(hdg); sc.args[7] = 0;
+                    invoke_native_checked(vise_natives_1021::TASK_START_SCENARIO_IN_PLACE_HASH, sc);
+                }
+            }
+            return;
+        }
+        show_native_hud_toast(sp.name_ru, sp.desc_ru, 3.0f);
+    };
+
+    if (action == -1) {
+        open_native_menu_group(active_hero, 1);
+    } else if (action == -10) {
+        open_native_menu_group(active_hero, 4);
+    } else if (action == -11) {
+        open_native_menu_group(active_hero, 2);
+    } else if (action == -12) {
+        open_native_menu_group(active_hero, 3);
+    } else if (action == -30) {
+        std::string msg;
+        (void)try_upgrade_safehouse_from_wheel(player_ped, active_hero, msg);
+        show_native_hud_toast("Укрепление убежища", msg, 3.8f);
+    } else if (action == -40 && bag_id != 0) {
+        std::string msg;
+        (void)try_toggle_bag_weapon(player_ped, bag_id, msg);
+        show_native_hud_toast("Сумка", msg, 3.2f);
+    } else if (action == -41) {
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        if (native_get_entity_coords(player_ped, px, py, pz)) {
+            const float hdg = native_get_entity_heading_rad(player_ped);
+            uint32_t dropped_id = 0;
+            std::string msg;
+            if (inventory_engine_.drop_equipped_bag(
+                    active_hero, static_cast<double>(px - std::sin(hdg) * 0.95f),
+                    static_cast<double>(py + std::cos(hdg) * 0.95f), static_cast<double>(pz), &dropped_id, &msg)) {
+                inv_bag_sync_accum_sec_ = 2.0;
+                show_native_hud_toast("Сумка", msg, 3.2f);
+            }
+        }
+    } else if (action == -50) {
+        close_active_vehicle_trunk();
+    } else if (action >= 0 && action < 100) {
+        use_container_item(pock_id, static_cast<size_t>(action));
+    } else if (action >= 100 && action < 200) {
+        use_container_item(pock_id, static_cast<size_t>(action - 100));
+    } else if (action >= 200 && action < 300 && bag_id != 0) {
+        use_container_item(bag_id, static_cast<size_t>(action - 200));
+    } else if (action >= 300 && action < 400) {
+        std::string msg;
+        (void)try_spawn_build_recipe(player_ped, active_hero, action - 300, msg);
+        show_native_hud_toast("Строительство", msg, 3.2f);
+    } else if (action >= 500 && action < 600 && opened_trunk_container_id_ != 0) {
+        std::string msg;
+        inventory_engine_.take_one_item_from_trunk_to_hero(opened_trunk_container_id_, static_cast<size_t>(action - 500), active_hero, &msg);
+        play_ui_notification_sound();
+        show_native_hud_toast("Багажник", msg, 3.0f);
     }
 }
 
@@ -2789,40 +3129,36 @@ void ViseGameAdapter::handle_inventory_input(UiInput ev) {
     using WM = HudRenderSnapshot::WheelMode;
 
     if (ev == UiInput::OpenBuildWheel) {
-        inventory_open_ = !(inventory_open_ && wheel_mode_ == WM::Build);
-        if (inventory_open_) {
+        if (active_native_group_id_ != 0 && active_native_group_page_ == 3) {
+            close_native_menu_group();
+        } else {
             test_panel_open_ = false;
-            wheel_mode_ = WM::Build;
-            wheel_selected_ = 0;
-            inv_status_msg_.clear();
-            rebuild_wheel_sectors(active_hero);
+            open_native_menu_group(active_hero, 3);
         }
+        inventory_open_ = false;
         return;
     }
 
     if (ev == UiInput::ToggleInventory) {
-        inventory_open_ = !inventory_open_;
-        if (inventory_open_) {
-            test_panel_open_ = false;
-            inv_status_msg_.clear();
-            wheel_trunk_put_mode_ = false;
-            wheel_selected_ = 0;
-
-            // If standing right next to an OPENED vehicle trunk, open the Vehicle Trunk Radial Wheel directly!
-            bool open_trunk = false;
-            if (!native_is_ped_in_any_vehicle(player_ped) &&
-                opened_trunk_veh_.valid() && native_does_entity_exist(opened_trunk_veh_) &&
-                opened_trunk_container_id_ != 0) {
-                float px = 0, py = 0, pz = 0, vx = 0, vy = 0, vz = 0;
-                if (native_get_entity_coords(player_ped, px, py, pz) &&
-                    native_get_entity_coords(opened_trunk_veh_, vx, vy, vz) &&
-                    ZombieOutbreakEngine::distance_3d({px, py, pz}, {vx, vy, vz}) <= 5.5f) {
-                    open_trunk = true;
-                }
-            }
-            wheel_mode_ = open_trunk ? WM::VehicleTrunk : WM::Pockets;
-            rebuild_wheel_sectors(active_hero);
+        if (active_native_group_id_ != 0) {
+            close_native_menu_group();
+            inventory_open_ = false;
+            return;
         }
+        test_panel_open_ = false;
+        bool open_trunk = false;
+        if (!native_is_ped_in_any_vehicle(player_ped) &&
+            opened_trunk_veh_.valid() && native_does_entity_exist(opened_trunk_veh_) &&
+            opened_trunk_container_id_ != 0) {
+            float px = 0, py = 0, pz = 0, vx = 0, vy = 0, vz = 0;
+            if (native_get_entity_coords(player_ped, px, py, pz) &&
+                native_get_entity_coords(opened_trunk_veh_, vx, vy, vz) &&
+                ZombieOutbreakEngine::distance_3d({px, py, pz}, {vx, vy, vz}) <= 5.5f) {
+                open_trunk = true;
+            }
+        }
+        open_native_menu_group(active_hero, open_trunk ? 5 : 1);
+        inventory_open_ = false;
         return;
     }
     if (!inventory_open_) return;
@@ -3359,8 +3695,17 @@ void ViseGameAdapter::tick_inventory_and_bags(const EntityGuid& player_ped, Hero
         }
     };
 
-    // Ensure active hero's equipped bag is visible in 3D on their back when on foot & enabled!
-    if (show_3d_backpack_ && !in_veh && equipped_id != 0 && !has_prop_for(equipped_id)) {
+    // RE-06 [PROVEN]: Check if hero ALREADY wears a native story-mode MetaPed bag layer!
+    // Never attach a fallback 3D prop on top of a native MetaPed bag!
+    const bool has_native_bag = hero_has_metaped_bag(player_ped);
+    if (!metaped_bag_logged_) {
+        metaped_bag_logged_ = true;
+        write_adapter_log(std::string("RE-06 MetaPed native bag check on hero: ") +
+                          (has_native_bag ? "WEARING NATIVE BAG" : "NONE (prop fallback OFF by default)"));
+    }
+
+    // Ensure active hero's equipped bag is visible ONLY if explicitly toggled ON and hero has no native MetaPed bag!
+    if (show_3d_backpack_ && !has_native_bag && !in_veh && equipped_id != 0 && !has_prop_for(equipped_id)) {
         if (const auto* eq = inventory_engine_.find_container(equipped_id)) {
             spawn_bag_prop(*eq, true, px, py, pz + 0.5f);
         }

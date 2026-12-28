@@ -459,12 +459,20 @@ inline constexpr uint64_t PLAYER_SET_HEALTH_RECHARGE_MULT    = 0x14308F2177663DB
 inline constexpr uint64_t PLAY_ANIMPOSTFX_STACKHASH_TIMED    = 0x5EB9148687FC9B77ULL; // (u32 stackHash, i32 durationMs) -> void
 inline constexpr uint32_t ANIMPOSTFX_PLAYER_IMPACT_FALL      = 0x4C70DCAAu;           // Verified PlayerImpactFall impact jolt
 
-// Verified 1.0.2.1 ragdoll type hashes & relationship constants
+// Verified 1.0.2.1 ragdoll type hashes & relationship constants (RE #X [PROVEN] table 0x06538630!)
+// BREAKING GTA VI CHANGE vs GTA V: 0 = NONE (resets relationship!), 1 = RESPECT (ally), 2 = LIKE, 3 = IGNORE, 4 = DISLIKE, 5 = HATE!
 inline constexpr uint32_t RAGDOLL_TYPE_RELAX                 = 0x4349E22Bu;
 inline constexpr uint32_t RAGDOLL_TYPE_SCRIPT                = 0xE7A8CDF1u;
 inline constexpr uint32_t REL_GROUP_ZOMBIE_HASH              = 0x5A4D4249u; // "ZMBI" custom script rel group
-inline constexpr int32_t  ACQUAINTANCE_COMPANION             = 0;           // Allied comrade (NEVER attacks player!)
-inline constexpr int32_t  ACQUAINTANCE_RESPECT               = 1;
+inline constexpr uint32_t REL_NO_RELATIONSHIP_HASH           = 0x252FF97Du; // Immutable sentinel (0x05E8EC8C)
+inline constexpr uint32_t REL_GROUP_ALLIGATOR                = 0x5F66FD4Bu;
+inline constexpr uint32_t REL_GROUP_DEER                     = 0x31E50E10u;
+inline constexpr uint32_t REL_GROUP_CAT                      = 0x4503A9A9u;
+inline constexpr int32_t  ACQUAINTANCE_NONE                  = 0;           // NONE / clear (NEVER use for allies!)
+inline constexpr int32_t  ACQUAINTANCE_RESPECT               = 1;           // Allied comrade (use BOTH WAYS!)
+inline constexpr int32_t  ACQUAINTANCE_LIKE                  = 2;
+inline constexpr int32_t  ACQUAINTANCE_IGNORE                = 3;
+inline constexpr int32_t  ACQUAINTANCE_DISLIKE               = 4;
 inline constexpr int32_t  ACQUAINTANCE_HATE                  = 5;
 
 // Verified GTA VI 1.0.2.1 SCRIPT thread management natives (vise_game.hpp)
@@ -668,6 +676,84 @@ inline constexpr uint64_t RVA_PED_ECS_AUDIO_GETTER           = 0x04FA1860ULL;
 inline constexpr uint64_t RVA_VEH_ECS_COMPS_PER_ENT          = 0x0ABBDFE4ULL;
 inline constexpr uint64_t RVA_VEH_ECS_INDEX_TABLE            = 0x0ABBDFF0ULL;
 inline constexpr uint64_t RVA_VEH_ECS_POOLS                  = 0x0ABBE000ULL;
+
+// Verified GTA VI 1.0.2.1 RE-01..RE-06 + RE-V/W/X (100% verified vs natives.1.0.2.1.json & Capstone) [PROVEN]
+// RE-01: Key Lento restrictions unlock & neighbor speech suppression
+inline constexpr uint64_t RVA_ACTION_CATEGORIES_MASK         = 0x09E24F51ULL; // Sticky OR byte from _DISABLE_PLAYER_ACTION_CATEGORIES
+inline constexpr uint64_t RVA_SET_GAMEPLAY_RESTRICTED_IMPL   = 0x04512980ULL; // (u8 playerIdx, bool restricted)
+inline constexpr uint64_t VEH_SET_NOT_STEALABLE_AMBIENTLY    = 0xA654094DF6368F51ULL; // (Veh(2), b) -> void
+inline constexpr uint64_t VEH_SET_DONT_ALLOW_ENTER_LOCKED    = 0x36FC48F69C23E0DDULL; // (Veh(2), b) -> void
+inline constexpr uint64_t AUDIO_SET_SPEECH_DISABLED_FOR_PED  = 0xEF70C8D858ADD389ULL; // (Ped(2), b) -> void (NULL-safe)
+inline constexpr uint64_t AUDIO_STOP_CURRENT_AMBIENT_SPEECH  = 0x90F124F047413F35ULL; // (Ped(2), u32 0) -> void
+inline constexpr uint64_t PED_SET_PLAYER_GREET_DISABLED      = 0xEAC984ABE6E8C3C0ULL; // (Ped(2), u32 playerIdx=0, u32 disabled=1) -> void
+inline constexpr uint64_t PED_DISABLE_AMBIENT_INTERACTIONS   = 0x4B82B05DFBDE3A99ULL; // (Ped(2), b) -> void
+inline constexpr uint64_t PED_SET_ALLOW_AMBIENT_REACTIONS    = 0x67530AF895703165ULL; // (Ped(2), b) -> void
+
+// RE-04 / RE-W: CPed::ApplyDamage hook, recent damage, melee target & injured zombie gait
+inline constexpr uint64_t RVA_CPED_APPLY_DAMAGE              = 0x02B836F0ULL; // (victim, attacker, f32 dmg, u32 weap, i32 a5, b a6)
+inline constexpr uint64_t RVA_LOCAL_PLAYER_PED_PTR           = 0x0AB56E38ULL; // CPed* g_LocalPlayerPed
+inline constexpr uint64_t ENTITY_HAS_BEEN_DAMAGED_RECENTLY   = 0xA82B4234B92EEF97ULL; // (Ent1(2), Ent2(2), u32 type, f32 sec) -> b
+inline constexpr uint64_t ENTITY_GET_DAMAGE_FROM_ENTITY      = 0xD13F5B71C9A1B7B0ULL; // (Ent1(2), Ent2(2)) -> f32
+inline constexpr uint64_t ENTITY_GET_MOST_RECENT_DAMAGER     = 0xE956E86716429496ULL; // (Ent(2)) -> Ent(2)
+inline constexpr uint64_t PED_GET_MELEE_TARGET_FOR_PED       = 0xED6802C6E75C1611ULL; // (Ped(2)) -> Ent(2)
+inline constexpr uint64_t PED_FAKE_SET_LOCO_INJURED          = 0xA7167B7E74C34F7EULL; // (Ped(2), b injured, f32 param) -> void
+
+// RE-05 / RE-X / RE-V: Live RelGroup table, Skin dirt preset, LAW/EVENT anti-aggro suppression
+inline constexpr uint64_t RVA_REL_GROUP_ARRAY                = 0x092DAFF0ULL; // GroupEntry* (stride 0x10, u32 hash +0x00)
+inline constexpr uint64_t RVA_REL_GROUP_COUNT                = 0x092DAFF8ULL; // u16 count
+inline constexpr uint64_t PED_SET_MISSION_ENTITY_DIRT_PRESET = 0x895DCFB4698674C9ULL; // (Ped(2), i32 preset) -> b
+inline constexpr uint64_t LAW_SUPPRESS_WITNESS_REPORTS       = 0x69669A8B7D0EE1EDULL; // (Ped(2), b) -> void
+inline constexpr uint64_t LAW_SUPPRESS_WITNESSES             = 0xB59B3DEC8EFBB72BULL; // (Ped(2), b) -> void
+inline constexpr uint64_t LAW_SUPPRESS_LAW_REACTIONS         = 0x7B8DBF7F6AEE79EDULL; // (Ped(2), b) -> void
+inline constexpr uint64_t LAW_SUPPRESS_LAW_DETECTION         = 0xD8FBD72A131C3CB4ULL; // (Ped(2), b) -> void
+inline constexpr uint64_t LAW_SET_ALL_LAW_IGNORE_PED         = 0x3DB4761858FD0535ULL; // (Ped(2), b) -> void
+inline constexpr uint64_t LAW_SET_ALL_POLICE_IGNORE_PED      = 0xCC94A82A03884C23ULL; // (Ped(2), b) -> void
+inline constexpr uint64_t EVENT_SUPPRESS_AGITATION_NEXT_FRAME= 0xAC6DFA7D490B7DAEULL; // () -> void
+inline constexpr uint64_t EVENT_SUPPRESS_SHOCKING_NEXT_FRAME = 0xB1B1B1967B66B052ULL; // () -> void
+
+// RE-03: Native Top-Left HUD Meter
+inline constexpr uint64_t PLAYER_SET_SPECIAL_ABILITY_METER   = 0x74C5D2DAF356C98EULL; // (Ped(2), i32 slot, f32 val) -> void
+inline constexpr uint64_t PLAYER_GET_SPECIAL_ABILITY_METER   = 0xCB46515410D66217ULL; // (Ped(2), i32 slot) -> f32
+inline constexpr uint64_t HUD_NOTIFY_HUD_METER_CHANGED       = 0xAD4B41008393E020ULL; // (i32 meterId) -> void
+inline constexpr uint64_t RVA_GLOBAL_METER_BLOCK_PTR         = 0x09E24E00ULL;
+
+// RE-06: Vehicle Trunk Bones (boot/bonnet ONLY) & Story-Mode MetaPed Bags
+inline constexpr uint64_t ENTITY_GET_WORLD_POS_OF_BONE       = 0xCB97E35A7D305AF1ULL; // (Ent(2), i32 boneIdx) -> Vec3(2)
+inline constexpr uint64_t VEH_GET_DOORWAY_POSITION           = 0x81289C2011ED8A5DULL; // (Veh(2), b) -> Vec3(2)
+inline constexpr uint64_t PED_IS_META_PED_USING_COMPONENT    = 0xB9548C32BD16DC09ULL; // (Ped(2), u32 catHash) -> b
+inline constexpr uint32_t BONE_JOAAT_BOOT                    = 0xB55E9119u;
+inline constexpr uint32_t BONE_JOAAT_BONNET                  = 0x659DA09Bu;
+inline constexpr uint32_t METAPED_CAT_BACKPACKS              = 0xA0D27180u;
+inline constexpr uint32_t METAPED_CAT_DUFFLEBAGS             = 0xB57E3AA1u;
+inline constexpr uint32_t METAPED_CAT_SLINGS                 = 0xBC87A0F7u;
+inline constexpr uint32_t METAPED_CAT_HANDBAGS               = 0x8D150D40u;
+inline constexpr uint32_t METAPED_CAT_BAGSTRAPS              = 0x36F78B53u;
+
+// Prefix of VISE v1.1.0 vise_gameui_api_v1 (core/include/vise/game_ui.hpp) for native GTA VI notices & prompt groups!
+struct ViseGameUiApiPrefixV1 {
+    uint32_t size;
+    uint32_t version;
+    uint32_t available;
+    uint32_t reserved;
+    void*    ctx;
+    vise_status_t (VISE_CALL* status)(void* ctx, const char** out_text);
+    vise_status_t (VISE_CALL* notice_show)(void* ctx, int32_t kind, const char* title, const char* body,
+                                           uint64_t picture_key, float seconds,
+                                           const char* const* answers, uint32_t answer_count, uint32_t* out_id);
+    vise_status_t (VISE_CALL* notice_cancel)(void* ctx, uint32_t id);
+    vise_status_t (VISE_CALL* hud_show)(void* ctx, int32_t type, const char* title, const char* body,
+                                        uint64_t picture_key, float seconds,
+                                        const char* const* answers, uint32_t answer_count, uint32_t* out_id);
+    vise_status_t (VISE_CALL* hud_poll)(void* ctx, uint32_t id, int32_t* out_answer);
+    vise_status_t (VISE_CALL* prompt_show)(void* ctx, const char* desc, uint32_t* out_id);
+    vise_status_t (VISE_CALL* prompt_pressed)(void* ctx, uint32_t id, int32_t* out_pressed);
+    vise_status_t (VISE_CALL* prompt_hide)(void* ctx, uint32_t id);
+    vise_status_t (VISE_CALL* group_show)(void* ctx, const char* heading, const char* const* choices,
+                                          uint32_t choice_count, uint32_t* out_id);
+    vise_status_t (VISE_CALL* group_poll)(void* ctx, uint32_t id, int32_t* out_choice);
+    vise_status_t (VISE_CALL* group_close)(void* ctx, uint32_t id);
+};
+static_assert(sizeof(ViseGameUiApiPrefixV1) == 112u, "ViseGameUiApiPrefixV1 must match game_ui.hpp ABI");
 
 // Verified Chapter 1 Starting House: Jason's Keys House (world_poi_catalog.hpp 0x4FDF20E8)
 inline constexpr float kChapter1HouseJasonX      = -2350.00f;

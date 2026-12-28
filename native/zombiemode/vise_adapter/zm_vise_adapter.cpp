@@ -118,6 +118,14 @@ std::atomic<uint64_t> g_blocked_engine_fades{0};
 std::atomic<uint64_t> g_blocked_story_threads{0};
 std::atomic<uint64_t> g_early_image_base{0};
 std::atomic<uint64_t> g_early_timestamp_ms{0};
+std::atomic<bool> g_zombie_world_active{false};
+std::atomic<uint64_t> g_gameplay_image_base{0};
+std::atomic<uint64_t> g_hook_hit_seq{0};
+std::atomic<uint64_t> g_hook_hit_attacker{0};
+std::atomic<uint32_t> g_hook_hit_damage_bits{0};
+std::atomic<uint32_t> g_hook_hit_weapon{0};
+std::atomic<uint64_t> g_hook_hit_ms{0};
+std::atomic<uint64_t> g_hook_restricted_blocked{0};
 
 struct Gta6NativeCallCtx {
     uint64_t* result;
@@ -144,6 +152,8 @@ using SlotSelectFn = int32_t (*)(int32_t* out, int32_t count);
 using CreateScrThreadFn = uint64_t (*)(uint32_t script_hash, void* arg_obj, uint32_t entry_or_flags);
 using AlertPushFn = uint64_t (*)(void* mgr, uint32_t heading, const char* body, const void* buttons, uint8_t priority, uint32_t bg);
 using AlertRemoveFn = void (*)(void* mgr, uint64_t handle);
+using CpedApplyDamageFn = void (__fastcall*)(void* victim, void* attacker, float damage, uint32_t weapon_hash, int32_t arg5, bool arg6);
+using SetGameplayRestrictedFn = void (__fastcall*)(uint32_t player_idx, bool on);
 
 NativeHandlerFn g_orig_plm_save = nullptr;
 NativeHandlerFn g_orig_script_save = nullptr;
@@ -153,6 +163,47 @@ EngineFadeToggleFn g_orig_engine_fade_toggle = nullptr;
 StateMachineTickFn g_orig_boot_autoload_e250 = nullptr;
 SlotSelectFn g_orig_boot_slot_select_ce60 = nullptr;
 CreateScrThreadFn g_orig_boot_scr_thread_f4f0 = nullptr;
+CpedApplyDamageFn g_orig_cped_apply_damage = nullptr;
+SetGameplayRestrictedFn g_orig_set_gameplay_restricted = nullptr;
+
+__declspec(noinline)
+void* seh_read_local_player_ped_ptr(uint64_t base) noexcept {
+    if (base < 0x10000ULL) return nullptr;
+    __try {
+        return *reinterpret_cast<void* const*>(static_cast<uintptr_t>(base + vise_natives_1021::RVA_LOCAL_PLAYER_PED_PTR));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void __fastcall detour_cped_apply_damage(void* victim, void* attacker, float damage, uint32_t weapon_hash, int32_t arg5, bool arg6) {
+    if (victim && attacker && attacker != victim && g_zombie_world_active.load(std::memory_order_relaxed)) {
+        const uint64_t base = g_gameplay_image_base.load(std::memory_order_relaxed);
+        void* local_ped = seh_read_local_player_ped_ptr(base);
+        if (local_ped && victim == local_ped) {
+            uint32_t dbits = 0;
+            std::memcpy(&dbits, &damage, sizeof(dbits));
+            g_hook_hit_attacker.store(reinterpret_cast<uint64_t>(attacker), std::memory_order_relaxed);
+            g_hook_hit_damage_bits.store(dbits, std::memory_order_relaxed);
+            g_hook_hit_weapon.store(weapon_hash, std::memory_order_relaxed);
+            g_hook_hit_ms.store(GetTickCount64(), std::memory_order_relaxed);
+            g_hook_hit_seq.fetch_add(1u, std::memory_order_release);
+        }
+    }
+    if (g_orig_cped_apply_damage) {
+        g_orig_cped_apply_damage(victim, attacker, damage, weapon_hash, arg5, arg6);
+    }
+}
+
+void __fastcall detour_set_gameplay_restricted(uint32_t player_idx, bool on) {
+    if (on && g_zombie_world_active.load(std::memory_order_relaxed)) {
+        g_hook_restricted_blocked.fetch_add(1u, std::memory_order_relaxed);
+        on = false;
+    }
+    if (g_orig_set_gameplay_restricted) {
+        g_orig_set_gameplay_restricted(player_idx, on);
+    }
+}
 
 // Native In-Game Boot Mode Selector state (active when launched from normal vodka-launcher.exe)
 enum class BootGateState : int32_t {
@@ -1383,6 +1434,139 @@ void ViseGameAdapter::install_boot_gate_hooks() {
         " scrThread=" + std::to_string(static_cast<int>(s_st)));
 }
 
+namespace {
+
+struct RawGuidPod2 {
+    uint64_t lo;
+    uint64_t hi;
+};
+
+__declspec(noinline)
+void* seh_resolve_ped_ptr_1021(uint64_t image_base, uint64_t lo, uint64_t hi) noexcept {
+    if (image_base < 0x10000ULL || (lo == 0 && hi == 0)) return nullptr;
+    __try {
+        using ResolvePedFn = void* (__fastcall*)(const RawGuidPod2*);
+        alignas(16) const RawGuidPod2 g{lo, hi};
+        auto fn = reinterpret_cast<ResolvePedFn>(static_cast<uintptr_t>(image_base + vise_natives_1021::RVA_RESOLVE_PED_FROM_GUID));
+        return fn(&g);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+} // namespace
+
+void ViseGameAdapter::install_gameplay_re_hooks() {
+    if (!host_ || !host_->register_hook || !build_1021_matched_ || image_base_ == 0) {
+        return;
+    }
+    g_gameplay_image_base.store(image_base_, std::memory_order_release);
+
+    // 1. RE-04 [PROVEN]: CPed::ApplyDamage hook (RVA 0x02B836F0, 22-byte prologue verified by Capstone)
+    static constexpr std::array<uint8_t, 22> kApplyDamagePrologue{
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF0, 0x01,
+        0x00, 0x00, 0xC5, 0xF8, 0x29, 0xB4, 0x24, 0xE0, 0x01, 0x00, 0x00};
+    vise_hook_desc_v1 dmg_desc{};
+    dmg_desc.size = sizeof(dmg_desc);
+    dmg_desc.target_rva = vise_natives_1021::RVA_CPED_APPLY_DAMAGE;
+    dmg_desc.detour = reinterpret_cast<void*>(&detour_cped_apply_damage);
+    dmg_desc.original = reinterpret_cast<void**>(&g_orig_cped_apply_damage);
+    dmg_desc.expected = kApplyDamagePrologue.data();
+    dmg_desc.expected_len = static_cast<uint32_t>(kApplyDamagePrologue.size());
+    const auto s_dmg = host_->register_hook(host_->ctx, &dmg_desc, &hook_cped_apply_damage_);
+    apply_damage_hook_installed_ = (s_dmg == VISE_OK);
+
+    // 2. RE-01 [PROVEN]: PLAYER::_SET_GAMEPLAY_RESTRICTED_MODE impl hook (RVA 0x04512980, 17-byte prologue)
+    static constexpr std::array<uint8_t, 17> kRestrictedPrologue{
+        0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD3, 0xE8, 0xA4, 0xD9, 0xF9, 0xFB, 0x48, 0x85, 0xC0, 0x74, 0x1F};
+    vise_hook_desc_v1 rst_desc{};
+    rst_desc.size = sizeof(rst_desc);
+    rst_desc.target_rva = vise_natives_1021::RVA_SET_GAMEPLAY_RESTRICTED_IMPL;
+    rst_desc.detour = reinterpret_cast<void*>(&detour_set_gameplay_restricted);
+    rst_desc.original = reinterpret_cast<void**>(&g_orig_set_gameplay_restricted);
+    rst_desc.expected = kRestrictedPrologue.data();
+    rst_desc.expected_len = static_cast<uint32_t>(kRestrictedPrologue.size());
+    const auto s_rst = host_->register_hook(host_->ctx, &rst_desc, &hook_gameplay_restricted_);
+    gameplay_restricted_hook_installed_ = (s_rst == VISE_OK);
+
+    write_adapter_log(
+        "GameplayREHooks (v0.5.0): apply_damage=" + std::to_string(static_cast<int>(s_dmg)) +
+        " restricted_mode=" + std::to_string(static_cast<int>(s_rst)));
+}
+
+void ViseGameAdapter::ensure_gameui_bridge() {
+    if (gameui_ready_) return;
+    HMODULE core = GetModuleHandleW(L"vise_core.dll");
+    if (!core) return;
+    using GetGameUiFn = int (VISE_CALL*)(void*, uint32_t);
+    auto fn = reinterpret_cast<GetGameUiFn>(GetProcAddress(core, "vise_core_get_gameui_api"));
+    if (!fn) return;
+    vise_natives_1021::ViseGameUiApiPrefixV1 tmp{};
+    if (fn(&tmp, static_cast<uint32_t>(sizeof(tmp))) != 0 &&
+        tmp.size >= sizeof(tmp) && tmp.version == 1u && tmp.available != 0u && tmp.ctx != nullptr) {
+        gameui_ = tmp;
+        gameui_ready_ = true;
+        write_adapter_log("Native GameUI bridge connected (vise_core_get_gameui_api v1, ADR-002 native notices & groups ready).");
+    }
+}
+
+void ViseGameAdapter::show_native_hud_toast(const std::string& title, const std::string& body, float sec) {
+    ensure_gameui_bridge();
+    if (gameui_ready_ && gameui_.notice_show && gameui_.ctx) {
+        uint32_t out_id = 0;
+        const std::string t = title.size() > 250u ? title.substr(0, 250u) : title;
+        const std::string b = body.size() > 250u ? body.substr(0, 250u) : body;
+        // kind 1 = VISE_GAMEUI_NOTICE_TOAST (GTA VI's own native HUD toast!)
+        gameui_.notice_show(gameui_.ctx, 1, t.c_str(), b.c_str(), 0ULL, sec, nullptr, 0u, &out_id);
+        return;
+    }
+    show_zombie_subtitle(title.empty() ? body : (title + ": " + body), static_cast<int32_t>(sec * 1000.0f));
+}
+
+void ViseGameAdapter::poll_apply_damage_hook(const EntityGuid& player_ped, HeroId active_hero) {
+    static uint64_t s_seen_seq = 0;
+    const uint64_t seq = g_hook_hit_seq.load(std::memory_order_acquire);
+    if (seq == s_seen_seq) return;
+    s_seen_seq = seq;
+
+    const uint64_t atk_addr = g_hook_hit_attacker.load(std::memory_order_relaxed);
+    const uint32_t dmg_bits = g_hook_hit_damage_bits.load(std::memory_order_relaxed);
+    const uint32_t weap = g_hook_hit_weapon.load(std::memory_order_relaxed);
+    const uint64_t hit_ms = g_hook_hit_ms.load(std::memory_order_relaxed);
+    float dmg = 0.0f;
+    std::memcpy(&dmg, &dmg_bits, sizeof(dmg));
+    if (atk_addr == 0 || (GetTickCount64() - hit_ms) > 500u) return;
+
+    float hx = 0.0f, hy = 0.0f, hz = 0.0f;
+    const bool have_h = native_get_entity_coords(player_ped, hx, hy, hz);
+    const Vec3f hpos{hx, hy, hz};
+
+    uint64_t matched_zid = 0;
+    for (const auto& kv : zombie_engine_.records()) {
+        const auto& rec = kv.second;
+        if (rec.stage != PedInfectionStage::TurnedZombie) continue;
+        if (have_h && ZombieOutbreakEngine::distance_3d(hpos, rec.last_pos) > 12.0f) continue;
+        auto git = zombie_guid_map_.find(rec.entity_id);
+        if (git == zombie_guid_map_.end()) continue;
+        void* zptr = seh_resolve_ped_ptr_1021(image_base_, git->second.lo, git->second.hi);
+        if (zptr && reinterpret_cast<uint64_t>(zptr) == atk_addr) {
+            matched_zid = rec.entity_id;
+            break;
+        }
+    }
+
+    if (matched_zid != 0) {
+        std::vector<ZombieCommand> bite_cmds;
+        if (zombie_engine_.register_zombie_bite_on_hero(matched_zid, active_hero, bite_cmds)) {
+            execute_zombie_commands(bite_cmds, player_ped, active_hero);
+            write_adapter_log(
+                "Hero BITTEN via CPed::ApplyDamage hook! dmg=" + std::to_string(dmg) +
+                " weap=0x" + [&]() { char b[16]{}; std::snprintf(b, sizeof(b), "%08X", weap); return std::string(b); }() +
+                " inf=" + std::to_string(zombie_engine_.hero_infection_pct(active_hero)) + "%");
+        }
+    }
+}
+
 void ViseGameAdapter::sync_boot_gate_selection() {
     if (g_boot_choice_logged.load(std::memory_order_acquire)) return;
     const auto gs = static_cast<BootGateState>(g_boot_gate_state.load(std::memory_order_acquire));
@@ -1600,6 +1784,7 @@ bool ViseGameAdapter::initialize() {
     install_save_guard_hooks();
     install_fade_guard_hooks();
     install_boot_gate_hooks();
+    install_gameplay_re_hooks();
 
     fsm_ = std::make_unique<ZombieMenuFsm>(*saves_, *this);
     if (dedicated_zombie_launch_ && save_hooks_installed_) {
@@ -1700,6 +1885,8 @@ void ViseGameAdapter::shutdown() {
     g_block_story_threads.store(false, std::memory_order_release);
     g_fade_guard_armed.store(false, std::memory_order_release);
     g_save_guard_armed.store(false, std::memory_order_release);
+    g_zombie_world_active.store(false, std::memory_order_release);
+    close_native_menu_group();
     if (!host_) return;
     auto unreg = [&](vise_handle_t& h) {
         if (h.id && host_->unregister_hook) {
@@ -1707,6 +1894,8 @@ void ViseGameAdapter::shutdown() {
             h = {};
         }
     };
+    unreg(hook_gameplay_restricted_);
+    unreg(hook_cped_apply_damage_);
     unreg(hook_boot_scr_thread_f4f0_);
     unreg(hook_boot_slot_select_ce60_);
     unreg(hook_boot_autoload_e250_);
@@ -3262,6 +3451,7 @@ void ViseGameAdapter::monitor_in_world_events() {
 void ViseGameAdapter::on_tick(double dt_seconds) {
     std::lock_guard<std::recursive_mutex> fsm_lk(fsm_mu_);
     ++tick_count_;
+    g_zombie_world_active.store(fsm_ && fsm_->state() == MenuState::InWorld, std::memory_order_release);
     sync_boot_gate_selection();
     if (tick_count_ == 1) {
         write_adapter_log(
