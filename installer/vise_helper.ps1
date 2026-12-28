@@ -46,12 +46,14 @@ function Get-VodkaVersion {
             }
         } catch {}
     }
-    $exe = Join-Path $Dir 'vodka.exe'
-    if (Test-Path -LiteralPath $exe) {
-        try {
-            $fv = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
-            if (-not [string]::IsNullOrWhiteSpace($fv)) { return $fv.Trim() }
-        } catch {}
+    foreach ($exeName in @('vodka-continued.exe', 'vodka.exe')) {
+        $exe = Join-Path $Dir $exeName
+        if (Test-Path -LiteralPath $exe) {
+            try {
+                $fv = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
+                if (-not [string]::IsNullOrWhiteSpace($fv)) { return $fv.Trim() }
+            } catch {}
+        }
     }
     return 'unknown'
 }
@@ -92,15 +94,7 @@ function Invoke-DetectVodka {
         } catch {}
     }
 
-    # 1. Previously remembered path from ZombieMode installer
-    try {
-        $regDir = (Get-ItemProperty -Path 'HKCU:\Software\ZombieMode' -Name 'VodkaDir' -ErrorAction SilentlyContinue).VodkaDir
-        if (-not [string]::IsNullOrWhiteSpace($regDir)) {
-            & $addCandidate (Join-Path $regDir 'vodka.exe')
-        }
-    } catch {}
-
-    # 2. Official VODKA launcher-config.json -> paths.larpExe
+    # 1. Official VODKA / VODKA Continued launcher-config.json -> paths.larpExe (highest priority: active runner!)
     try {
         $cfgPath = Join-Path $env:APPDATA 'app.skuza.vodka\launcher-config.json'
         if (Test-Path -LiteralPath $cfgPath) {
@@ -111,9 +105,22 @@ function Invoke-DetectVodka {
         }
     } catch {}
 
-    # 3. Standard user-local VODKA path
+    # 2. Previously remembered path from ZombieMode installer
+    try {
+        $regDir = (Get-ItemProperty -Path 'HKCU:\Software\ZombieMode' -Name 'VodkaDir' -ErrorAction SilentlyContinue).VodkaDir
+        if (-not [string]::IsNullOrWhiteSpace($regDir)) {
+            & $addCandidate (Join-Path $regDir 'vodka-continued.exe')
+            & $addCandidate (Join-Path $regDir 'vodka.exe')
+        }
+    } catch {}
+
+    # 3. Standard user-local VODKA Continued and classic VODKA paths
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        & $addCandidate (Join-Path $env:LOCALAPPDATA 'vodka-continued-win64\vodka-continued.exe')
         & $addCandidate (Join-Path $env:LOCALAPPDATA 'VODKA\vodka.exe')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        & $addCandidate (Join-Path $env:USERPROFILE 'Downloads\vodka-continued-win64\vodka-continued.exe')
     }
 
     $primary = if ($candidates.Count -ge 1) { $candidates[0] } else { '' }
@@ -273,8 +280,8 @@ function Invoke-InstallVise {
         return
     }
 
-    # Guard: ensure VODKA and GTA VI are closed
-    foreach ($procName in @('vodka', 'vodka-launcher', 'game_scarlett_master')) {
+    # Guard: ensure VODKA / VODKA Continued and GTA VI are closed
+    foreach ($procName in @('vodka', 'vodka-launcher', 'vodka-continued', 'vodka-continued-launcher', 'game_scarlett_master')) {
         if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
             Write-Result @{
                 STATUS = 'PROCESS_RUNNING'

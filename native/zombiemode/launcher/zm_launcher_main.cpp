@@ -228,25 +228,59 @@ VodkaEnvironment detect_vodka_env() {
         }
     }
 
-    const std::wstring reg_vodka = read_reg_string(L"Software\\ZombieMode", L"VodkaDir");
-    if (!reg_vodka.empty() && std::filesystem::is_regular_file(std::filesystem::path(reg_vodka) / L"vodka.exe")) {
-        env.vodka_dir = reg_vodka;
-    }
-    if (env.vodka_dir.empty()) {
+    auto find_exe_in_dir = [](const std::filesystem::path& dir) -> std::filesystem::path {
+        if (std::filesystem::is_regular_file(dir / L"vodka-continued.exe")) return dir / L"vodka-continued.exe";
+        if (std::filesystem::is_regular_file(dir / L"vodka.exe")) return dir / L"vodka.exe";
+        return {};
+    };
+
+    // Priority 1: Active VODKA / VODKA Continued path from launcher-config.json -> paths.larpExe
+    {
         const std::string larp_exe = extract_json_string(cfg_text, "larpExe");
         if (!larp_exe.empty()) {
             const auto p = std::filesystem::path(utf8_to_wide(larp_exe));
-            if (std::filesystem::is_regular_file(p)) env.vodka_dir = p.parent_path();
+            if (std::filesystem::is_regular_file(p)) {
+                env.vodka_dir = p.parent_path();
+                env.vodka_exe = p;
+            }
+        }
+    }
+    // Priority 2: Remembered path from ZombieMode installer
+    if (env.vodka_dir.empty()) {
+        const std::wstring reg_vodka = read_reg_string(L"Software\\ZombieMode", L"VodkaDir");
+        if (!reg_vodka.empty()) {
+            const auto found = find_exe_in_dir(reg_vodka);
+            if (!found.empty()) {
+                env.vodka_dir = reg_vodka;
+                env.vodka_exe = found;
+            }
+        }
+    }
+    // Priority 3: Standard user-local VODKA Continued / classic VODKA directories
+    if (env.vodka_dir.empty()) {
+        const auto def_c = get_local_appdata() / L"vodka-continued-win64";
+        const auto found_c = find_exe_in_dir(def_c);
+        if (!found_c.empty()) {
+            env.vodka_dir = def_c;
+            env.vodka_exe = found_c;
         }
     }
     if (env.vodka_dir.empty()) {
         const auto def = get_local_appdata() / L"VODKA";
-        if (std::filesystem::is_regular_file(def / L"vodka.exe")) env.vodka_dir = def;
+        const auto found = find_exe_in_dir(def);
+        if (!found.empty()) {
+            env.vodka_dir = def;
+            env.vodka_exe = found;
+        }
     }
 
     if (!env.vodka_dir.empty()) {
-        env.vodka_exe = env.vodka_dir / L"vodka.exe";
-        env.vodka_launcher_exe = env.vodka_dir / L"vodka-launcher.exe";
+        if (env.vodka_exe.empty()) env.vodka_exe = find_exe_in_dir(env.vodka_dir);
+        if (std::filesystem::is_regular_file(env.vodka_dir / L"vodka-continued-launcher.exe")) {
+            env.vodka_launcher_exe = env.vodka_dir / L"vodka-continued-launcher.exe";
+        } else {
+            env.vodka_launcher_exe = env.vodka_dir / L"vodka-launcher.exe";
+        }
         env.vise_installed =
             std::filesystem::is_regular_file(env.vodka_dir / L"vise-bundle.json") &&
             std::filesystem::is_regular_file(env.vodka_dir / L"vise_core.dll") &&
@@ -445,13 +479,14 @@ struct LauncherApp {
     }
 
     bool verify_ready_to_launch(bool need_zombie_env) {
-        if (is_process_running_w(L"vodka.exe") || is_process_running_w(L"game_scarlett_master.exe")) {
-            MessageBoxW(hwnd, L"Закройте запущенную игру (vodka.exe / game_scarlett_master.exe) перед новым запуском.",
+        if (is_process_running_w(L"vodka.exe") || is_process_running_w(L"vodka-continued.exe") ||
+            is_process_running_w(L"game_scarlett_master.exe")) {
+            MessageBoxW(hwnd, L"Закройте запущенную игру (vodka / vodka-continued / game_scarlett_master) перед новым запуском.",
                         L"GTA VI — Зомби-режим", MB_OK | MB_ICONWARNING);
             return false;
         }
         if (env.vodka_exe.empty() || !std::filesystem::is_regular_file(env.vodka_exe)) {
-            MessageBoxW(hwnd, L"Не найден vodka.exe. Запустите ZombieMode-Setup.exe для настройки пути VODKA.",
+            MessageBoxW(hwnd, L"Не найден vodka-continued.exe / vodka.exe. Запустите ZombieMode-Setup.exe для настройки пути VODKA.",
                         L"GTA VI — Зомби-режим", MB_OK | MB_ICONERROR);
             return false;
         }

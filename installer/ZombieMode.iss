@@ -112,7 +112,9 @@ begin
   begin
     RunningList := '';
     if IsProcessRunning('vodka.exe') then RunningList := RunningList + 'vodka.exe ';
+    if IsProcessRunning('vodka-continued.exe') then RunningList := RunningList + 'vodka-continued.exe ';
     if (not WizardSilent()) and IsProcessRunning('vodka-launcher.exe') then RunningList := RunningList + 'vodka-launcher.exe ';
+    if (not WizardSilent()) and IsProcessRunning('vodka-continued-launcher.exe') then RunningList := RunningList + 'vodka-continued-launcher.exe ';
     if IsProcessRunning('game_scarlett_master.exe') then RunningList := RunningList + 'game_scarlett_master.exe ';
     RunningList := Trim(RunningList);
     if RunningList = '' then
@@ -209,7 +211,7 @@ begin
 
   if Trim(SelectedPath) = '' then
   begin
-    ErrMsg := 'Укажите путь к файлу vodka.exe (или vodka-launcher.exe рядом с vodka.exe).';
+    ErrMsg := 'Укажите путь к файлу vodka.exe или vodka-continued.exe (либо лаунчеру рядом с ним).';
     Exit;
   end;
 
@@ -222,21 +224,23 @@ begin
   FileNameLower := LowerCase(ExtractFileName(SelectedPath));
   DirPath := RemoveBackslashUnlessRoot(ExtractFileDir(SelectedPath));
 
-  if FileNameLower = 'vodka.exe' then
+  if (FileNameLower = 'vodka.exe') or (FileNameLower = 'vodka-continued.exe') then
     VodkaDir := DirPath
-  else if FileNameLower = 'vodka-launcher.exe' then
+  else if (FileNameLower = 'vodka-launcher.exe') or (FileNameLower = 'vodka-continued-launcher.exe') then
   begin
-    CandidateVodkaExe := AddBackslash(DirPath) + 'vodka.exe';
+    CandidateVodkaExe := AddBackslash(DirPath) + 'vodka-continued.exe';
+    if not FileExists(CandidateVodkaExe) then
+      CandidateVodkaExe := AddBackslash(DirPath) + 'vodka.exe';
     if not FileExists(CandidateVodkaExe) then
     begin
-      ErrMsg := 'Рядом с vodka-launcher.exe не найден файл vodka.exe. Выберите каталог, содержащий vodka.exe.';
+      ErrMsg := 'Рядом с лаунчером не найден vodka-continued.exe или vodka.exe. Выберите корневой каталог VODKA.';
       Exit;
     end;
     VodkaDir := DirPath;
   end
   else
   begin
-    ErrMsg := 'Неверный файл: «' + ExtractFileName(SelectedPath) + '». Требуется vodka.exe (либо vodka-launcher.exe рядом с vodka.exe).';
+    ErrMsg := 'Неверный файл: «' + ExtractFileName(SelectedPath) + '». Требуется vodka-continued.exe или vodka.exe (либо их лаунчер).';
     Exit;
   end;
 
@@ -496,7 +500,9 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   Result := True;
-  if IsProcessRunning('vodka.exe') or ((not UninstallSilent()) and IsProcessRunning('vodka-launcher.exe')) or IsProcessRunning('game_scarlett_master.exe') then
+  if IsProcessRunning('vodka.exe') or IsProcessRunning('vodka-continued.exe') or
+     ((not UninstallSilent()) and (IsProcessRunning('vodka-launcher.exe') or IsProcessRunning('vodka-continued-launcher.exe'))) or
+     IsProcessRunning('game_scarlett_master.exe') then
   begin
     if not UninstallSilent() then
       MsgBox('Закройте VODKA и GTA VI перед удалением ZombieMode.', mbError, MB_OK);
@@ -519,7 +525,12 @@ begin
   FoundCount := 0;
 
   if ResolvedVodkaDir <> '' then
-    PrimaryExe := AddBackslash(ResolvedVodkaDir) + 'vodka.exe'
+  begin
+    if FileExists(AddBackslash(ResolvedVodkaDir) + 'vodka-continued.exe') then
+      PrimaryExe := AddBackslash(ResolvedVodkaDir) + 'vodka-continued.exe'
+    else
+      PrimaryExe := AddBackslash(ResolvedVodkaDir) + 'vodka.exe';
+  end
   else if RunViseHelper('detect', '', '', ResFile) then
   begin
     FoundCount := StrToIntDef(ReadKeyFromResultFile(ResFile, 'COUNT'), 0);
@@ -544,8 +555,8 @@ begin
     SubText
   );
   VodkaPage.Add(
-    'Путь к vodka.exe:',
-    'VODKA (vodka.exe; vodka-launcher.exe)|vodka.exe;vodka-launcher.exe|Все файлы (*.*)|*.*',
+    'Путь к vodka-continued.exe или vodka.exe:',
+    'VODKA / VODKA Continued|vodka-continued.exe;vodka-continued-launcher.exe;vodka.exe;vodka-launcher.exe|Все файлы (*.*)|*.*',
     '.exe'
   );
   if PrimaryExe <> '' then
