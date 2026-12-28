@@ -2104,13 +2104,31 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
             // GTA VI Save / Load Tab
             if (cursor_index_ == 0) {
                 deferred_pause_action_.store(1, std::memory_order_release);
-                instant_notice = "Быстрое сохранение выполнится сразу после выхода из паузы";
+                instant_notice = pause_page_owned_
+                                     ? "Быстрое сохранение выполнится сразу после выхода из паузы (нажмите Esc)"
+                                     : "Выполняется быстрое сохранение...";
+                if (!pause_page_owned_) {
+                    fsm_->press_back();
+                    overlay_open_ = false;
+                }
             } else if (cursor_index_ == 1) {
                 deferred_pause_action_.store(11, std::memory_order_release);
-                instant_notice = "Сохранение в Слот 1 поставлено в очередь (закройте паузу для записи)";
+                instant_notice = pause_page_owned_
+                                     ? "Сохранение в Слот 1 поставлено в очередь (нажмите Esc для возврата)"
+                                     : "Сохранение в Слот 1...";
+                if (!pause_page_owned_) {
+                    fsm_->press_back();
+                    overlay_open_ = false;
+                }
             } else if (cursor_index_ == 2) {
                 deferred_pause_action_.store(12, std::memory_order_release);
-                instant_notice = "Сохранение в Слот 2 поставлено в очередь (закройте паузу для записи)";
+                instant_notice = pause_page_owned_
+                                     ? "Сохранение в Слот 2 поставлено в очередь (нажмите Esc для возврата)"
+                                     : "Сохранение в Слот 2...";
+                if (!pause_page_owned_) {
+                    fsm_->press_back();
+                    overlay_open_ = false;
+                }
             } else if (cursor_index_ == 3) {
                 deferred_pause_action_.store(21, std::memory_order_release);
                 instant_notice = "Загрузка Слота 1 начнётся сразу после закрытия паузы";
@@ -3068,12 +3086,24 @@ void ViseGameAdapter::on_tick(double dt_seconds) {
             ", ped_valid=" + std::to_string(native_player_ped().valid() ? 1 : 0) + ").");
     }
 
-    // Continuous Condition A integrity watch while save guard is armed
+    // Continuous Condition A integrity watch + warn user if they hit GTA VI's vanilla Save / Bed Save
     if (g_save_guard_armed.load(std::memory_order_acquire)) {
         const uint64_t writes_now = query_story_save_write_count();
         if (writes_now > save_write_baseline_) {
             save_guard_compromised_ = true;
             write_adapter_log("CRITICAL: campaign save write counter increased while SaveGuard armed! Halting writes.");
+        }
+        static uint64_t s_prev_blocked_saves = 0;
+        const uint64_t blocked_now = g_blocked_plm_saves.load(std::memory_order_relaxed) +
+                                     g_blocked_script_saves.load(std::memory_order_relaxed) +
+                                     g_blocked_lowlevel_saves.load(std::memory_order_relaxed);
+        if (blocked_now > s_prev_blocked_saves) {
+            s_prev_blocked_saves = blocked_now;
+            if (fsm_ && fsm_->state() == MenuState::InWorld) {
+                write_adapter_log("SaveGuard intercepted vanilla GTA VI save attempt (total_blocked=" +
+                                  std::to_string(blocked_now) + ") -> reminded user to save via [F6].");
+                show_zombie_subtitle("Ванильное сохранение GTA VI заблокировано SaveGuard — сохраняйте Зомби-DLC через [F6]!", 4200);
+            }
         }
     }
 
@@ -3690,31 +3720,54 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
         const float right_x = pad_x + left_w + gap_x;
         const float right_w = cw - left_w - gap_x;
 
-        // Lazy-decode DX12 preview art canvas for the right-side GTA VI card!
+        // Background-decoded DX12 preview art canvas (ZERO synchronous disk I/O or COM/WIC on DX12 Present thread!)
         uint32_t preview_canvas_id = 0;
         const bool has_canvas_api =
             (draw->size >= offsetof(vise_draw_api_v1, destroy_canvas) + sizeof(void*)) &&
             draw->create_canvas && draw->update_canvas && draw->draw_canvas;
         if (has_canvas_api) {
-            static bool s_p_inited = false;
-            static uint32_t s_p_cids[3] = {0, 0, 0};
-            if (!s_p_inited) {
-                s_p_inited = true;
-                const wchar_t* pnames[3] = {L"mode_zombie.jpg", L"load_slide_1.jpg", L"load_slide_2.jpg"};
+            struct AsyncPreviewCache {
+                std::atomic<bool> started{false};
+                std::atomic<bool> ready{false};
+                std::mutex mu;
+                DecodedRgbaImage imgs[3];
+                uint32_t cids[3] = {0, 0, 0};
+                bool uploaded = false;
+            };
+            static AsyncPreviewCache s_pc;
+            if (!s_pc.started.exchange(true, std::memory_order_acq_rel)) {
+                std::thread([]() {
+                    const wchar_t* pnames[3] = {L"mode_zombie.jpg", L"load_slide_1.jpg", L"load_slide_2.jpg"};
+                    DecodedRgbaImage tmp[3];
+                    for (int i = 0; i < 3; ++i) {
+                        boot_cinema_decode_art_rgba(pnames[i], 640, 360, tmp[i]);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(s_pc.mu);
+                        for (int i = 0; i < 3; ++i) s_pc.imgs[i] = std::move(tmp[i]);
+                    }
+                    s_pc.ready.store(true, std::memory_order_release);
+                }).detach();
+            }
+            if (!s_pc.uploaded && s_pc.ready.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(s_pc.mu);
+                s_pc.uploaded = true;
                 for (int i = 0; i < 3; ++i) {
-                    DecodedRgbaImage img{};
-                    if (boot_cinema_decode_art_rgba(pnames[i], 960, 540, img) && !img.rgba.empty()) {
+                    auto& img = s_pc.imgs[i];
+                    if (!img.rgba.empty() && img.width > 0 && img.height > 0) {
                         const uint32_t cid = draw->create_canvas(draw->ctx, img.width, img.height);
                         if (cid != 0 && draw->update_canvas(draw->ctx, cid, img.rgba.data(), img.rgba.size(), img.width * 4u) == 0) {
-                            s_p_cids[i] = cid;
+                            s_pc.cids[i] = cid;
                         }
+                        img.rgba.clear();
+                        img.rgba.shrink_to_fit();
                     }
                 }
             }
             const int art_pick = (snap.pause_tab == 0 && (snap.cursor_index == 2 || snap.cursor_index == 4 || snap.cursor_index == 6))
                                      ? 2
                                      : (snap.pause_tab == 0 ? 1 : 0);
-            preview_canvas_id = s_p_cids[art_pick] ? s_p_cids[art_pick] : s_p_cids[0];
+            preview_canvas_id = s_pc.cids[art_pick] ? s_pc.cids[art_pick] : s_pc.cids[0];
         }
 
         auto find_slot = [&](int num) -> const SlotInspection* {

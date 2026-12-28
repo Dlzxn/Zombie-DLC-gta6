@@ -683,12 +683,18 @@ void ViseGameAdapter::handle_sleep_in_safehouse() {
     rs.args[2] = f32_to_cell_sw(1.0f);
     invoke_native_checked(vise_natives_1021::PED_RESTORE_STAMINA, rs);
 
-    // Trigger safe isolated ZombieMode save after waking up!
-    if (fsm_->state() == MenuState::InWorld) {
-        fsm_->open_pause();
-        if (fsm_->state() == MenuState::PauseMenu) {
-            fsm_->pause_save();
-            fsm_->press_back();
+    // Trigger safe isolated ZombieMode save directly without flipping FSM into PauseMenu!
+    if (saves_ && fsm_) {
+        const std::string pid = fsm_->active_profile_id();
+        const int target_slot = fsm_->active_slot().value_or(1);
+        const std::string wid = fsm_->active_world_id().empty()
+                                    ? SaveEngine::generate_world_id(pid, target_slot)
+                                    : fsm_->active_world_id();
+        const auto live = capture_live_world_state(wid);
+        if (live.has_value() && SaveEngine::is_valid_profile_id(pid)) {
+            std::string err_det;
+            (void)saves_->save_slot(pid, target_slot, *live, &err_det, true);
+            fsm_->sync_runtime_state();
         }
     }
 
