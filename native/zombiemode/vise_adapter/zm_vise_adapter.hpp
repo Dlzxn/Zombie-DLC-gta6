@@ -284,9 +284,11 @@ private:
     ZombieOutbreakEngine zombie_engine_{};
     std::unordered_map<uint64_t, EntityGuid> zombie_guid_map_;
     std::unordered_map<uint64_t, uint64_t> last_task_order_ms_;
+    std::unordered_map<uint64_t, uint64_t> last_skin_refresh_ms_;
     std::unordered_set<uint32_t> hostile_rel_groups_;
     std::vector<PendingZombieSpawn> pending_zombie_spawns_;
     uint32_t spawn_model_cursor_ = 0;
+    uint32_t player_rel_group_hash_ = 0;
     uint32_t zombie_rel_group_hash_ = 0;
     uint32_t survivor_rel_group_hash_ = 0;
     bool zombie_rel_group_ready_ = false;
@@ -299,7 +301,7 @@ private:
     float zombie_alert_timer_sec_ = 0.0f;
     bool test_panel_open_ = false;
     int test_panel_cursor_ = 0;
-    bool show_world_markers_ = true;
+    bool show_world_markers_ = false; // Native GTA VI clean HUD by default (toggle ON in [F6] -> Settings for debug)
     bool show_infection_hud_ = true;
     bool scorched_zombies_ = false;
     bool city_blackout_ = false;

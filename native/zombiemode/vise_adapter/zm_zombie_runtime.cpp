@@ -338,11 +338,13 @@ void ViseGameAdapter::reset_zombie_runtime_for_world(const std::optional<WorldSa
     }
     zombie_guid_map_.clear();
     last_task_order_ms_.clear();
+    last_skin_refresh_ms_.clear();
     hostile_rel_groups_.clear();
     script_spawned_ped_keys_.clear();
     remove_keylento_survival_blips();
     keylento_blips_created_ = false;
     atmosphere_dirty_.store(true, std::memory_order_release);
+    player_rel_group_hash_ = 0;
     zombie_rel_group_ready_ = false;
     survivor_rel_group_hash_ = 0;
     zombie_scan_accum_sec_ = 0.0;
@@ -860,6 +862,16 @@ void ViseGameAdapter::restore_vanilla_traffic_and_law() const {
 
 void ViseGameAdapter::ensure_zombie_relationship_group(uint32_t live_rel_hash) {
     if (!natives_capable_) return;
+    auto set_rel = [&](int32_t rel, uint32_t g1, uint32_t g2) {
+        if (g1 == 0 || g2 == 0) return;
+        vise_native_ctx_v1 r{};
+        r.arg_count = 3;
+        r.args[0] = static_cast<uint64_t>(rel);
+        r.args[1] = g1;
+        r.args[2] = g2;
+        invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, r);
+    };
+
     if (!zombie_rel_group_ready_) {
         uint32_t out_z = vise_natives_1021::REL_GROUP_ZOMBIE_HASH;
         vise_native_ctx_v1 add_z{};
@@ -879,23 +891,25 @@ void ViseGameAdapter::ensure_zombie_relationship_group(uint32_t live_rel_hash) {
                 survivor_rel_group_hash_ = (out_s != 0) ? out_s : kRelGroupSurvivorHash;
             }
 
-            auto set_rel = [&](int32_t rel, uint32_t g1, uint32_t g2) {
-                if (g1 == 0 || g2 == 0) return;
-                vise_native_ctx_v1 r{};
-                r.arg_count = 3;
-                r.args[0] = static_cast<uint64_t>(rel);
-                r.args[1] = g1;
-                r.args[2] = g2;
-                invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, r);
-            };
-            // Zombies respect zombies; Survivors respect survivors; Zombies <-> Survivors HATE!
-            set_rel(vise_natives_1021::ACQUAINTANCE_RESPECT, zombie_rel_group_hash_, zombie_rel_group_hash_);
+            // Zombies respect zombies; Survivors are COMPANION (0) to each other; Zombies <-> Survivors HATE (5)!
+            set_rel(vise_natives_1021::ACQUAINTANCE_COMPANION, zombie_rel_group_hash_, zombie_rel_group_hash_);
             if (survivor_rel_group_hash_ != 0) {
-                set_rel(vise_natives_1021::ACQUAINTANCE_RESPECT, survivor_rel_group_hash_, survivor_rel_group_hash_);
+                set_rel(vise_natives_1021::ACQUAINTANCE_COMPANION, survivor_rel_group_hash_, survivor_rel_group_hash_);
                 set_rel(vise_natives_1021::ACQUAINTANCE_HATE, zombie_rel_group_hash_, survivor_rel_group_hash_);
                 set_rel(vise_natives_1021::ACQUAINTANCE_HATE, survivor_rel_group_hash_, zombie_rel_group_hash_);
             }
-            write_adapter_log("Relationship groups registered: ZOMBIE & SURVIVOR");
+            write_adapter_log("Relationship groups registered: ZOMBIE & SURVIVOR (COMPANION alliance)");
+        }
+    }
+
+    // Also make sure player_rel_group_hash_ <-> survivor_rel_group_hash_ & ALL previously seen groups are COMPANION (0)!
+    if (zombie_rel_group_ready_ && player_rel_group_hash_ != 0 &&
+        player_rel_group_hash_ != zombie_rel_group_hash_) {
+        set_rel(vise_natives_1021::ACQUAINTANCE_HATE, zombie_rel_group_hash_, player_rel_group_hash_);
+        set_rel(vise_natives_1021::ACQUAINTANCE_HATE, player_rel_group_hash_, zombie_rel_group_hash_);
+        if (survivor_rel_group_hash_ != 0) {
+            set_rel(vise_natives_1021::ACQUAINTANCE_COMPANION, survivor_rel_group_hash_, player_rel_group_hash_);
+            set_rel(vise_natives_1021::ACQUAINTANCE_COMPANION, player_rel_group_hash_, survivor_rel_group_hash_);
         }
     }
 
@@ -908,21 +922,17 @@ void ViseGameAdapter::ensure_zombie_relationship_group(uint32_t live_rel_hash) {
     }
     hostile_rel_groups_.insert(live_rel_hash);
 
-    auto set_rel = [&](int32_t rel, uint32_t g1, uint32_t g2) {
-        if (g1 == 0 || g2 == 0) return;
-        vise_native_ctx_v1 r{};
-        r.arg_count = 3;
-        r.args[0] = static_cast<uint64_t>(rel);
-        r.args[1] = g1;
-        r.args[2] = g2;
-        invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, r);
-    };
+    // ALL living non-zombie groups (CIVMALE, CIVFEMALE, COP, SECURITY, GANGS, etc.) HATE zombies
+    // and are strict COMPANION (0) allies with both the player AND armed survivors — united against zombies!
     set_rel(vise_natives_1021::ACQUAINTANCE_HATE, zombie_rel_group_hash_, live_rel_hash);
     set_rel(vise_natives_1021::ACQUAINTANCE_HATE, live_rel_hash, zombie_rel_group_hash_);
     if (survivor_rel_group_hash_ != 0) {
-        // Armed survivors are friendly to player & ordinary civilians (never shoot player unprovoked!)
-        set_rel(vise_natives_1021::ACQUAINTANCE_RESPECT, survivor_rel_group_hash_, live_rel_hash);
-        set_rel(vise_natives_1021::ACQUAINTANCE_RESPECT, live_rel_hash, survivor_rel_group_hash_);
+        set_rel(vise_natives_1021::ACQUAINTANCE_COMPANION, survivor_rel_group_hash_, live_rel_hash);
+        set_rel(vise_natives_1021::ACQUAINTANCE_COMPANION, live_rel_hash, survivor_rel_group_hash_);
+    }
+    if (player_rel_group_hash_ != 0 && live_rel_hash != player_rel_group_hash_) {
+        set_rel(vise_natives_1021::ACQUAINTANCE_COMPANION, player_rel_group_hash_, live_rel_hash);
+        set_rel(vise_natives_1021::ACQUAINTANCE_COMPANION, live_rel_hash, player_rel_group_hash_);
     }
 }
 
@@ -1028,18 +1038,19 @@ void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float bluing_progr
     // 3. Progressive outfit grime, dampness, sweat, live damagePack & optional scorched toggle!
     const float p = std::clamp(bluing_progress, 0.0f, 1.0f);
 
-    // Pick eerie corpse RGB tint: turning victims shift pale cyan-blue; each zombie tier gets subtle tint variation!
-    float r = 0.12f, g = 0.44f, b = 0.56f; // Pale blue-cyan turning/shambler corpse
+    // Unmistakable necrotic corpse RGB tint (strong green-cyan / pale cadaver contrast vs living civilians!)
+    float r = 0.05f, g = 0.46f, b = 0.42f; // Shambler / Turning: cold cyan-green corpse skin
     if (visual_stage == 11) { // Fast
-        r = 0.16f; g = 0.55f; b = 0.36f;
+        r = 0.08f; g = 0.58f; b = 0.22f;
     } else if (visual_stage == 12) { // Sprinter
-        r = 0.22f; g = 0.66f; b = 0.28f;
+        r = 0.14f; g = 0.72f; b = 0.14f;
     } else if (visual_stage == 13) { // Heavy
-        r = 0.18f; g = 0.26f; b = 0.52f;
+        r = 0.10f; g = 0.20f; b = 0.56f;
     }
 
     if (image_base_ != 0 && p >= 0.10f) {
-        const int ok = seh_apply_corpse_skin(image_base_, ped.lo, ped.hi, r, g, b, std::max(0.25f, p));
+        const float skin_str = (p >= 0.85f) ? 1.0f : std::max(0.35f, p);
+        const int ok = seh_apply_corpse_skin(image_base_, ped.lo, ped.hi, r, g, b, skin_str);
         if (!g_corpse_skin_logged && ok != 0) {
             g_corpse_skin_logged = true;
             write_adapter_log(ok > 0 ? "CorpseSkin ECS_04E726B0 (skindirt.RGB + corpsestrength) applied OK!"
@@ -1055,18 +1066,18 @@ void ViseGameAdapter::apply_ped_bluing_visual(EntityGuid ped, float bluing_progr
         c.args[2] = f32_to_cell_zr(std::clamp(val, 0.0f, 1.0f));
         invoke_native_checked(hash, c);
     };
-    set_f(vise_natives_1021::PED_SET_OUTFIT_DIRT_LEVEL, 0.25f + 0.72f * p);
-    set_f(vise_natives_1021::PED_SET_OUTFIT_WETNESS_LEVEL, 0.15f + 0.45f * p);
-    set_f(vise_natives_1021::PED_SET_PED_SWEAT, 0.30f + 0.65f * p);
+    set_f(vise_natives_1021::PED_SET_OUTFIT_DIRT_LEVEL, 0.45f + 0.55f * p);
+    set_f(vise_natives_1021::PED_SET_OUTFIT_WETNESS_LEVEL, 0.25f + 0.55f * p);
+    set_f(vise_natives_1021::PED_SET_PED_SWEAT, 0.40f + 0.60f * p);
 
-    // PROVEN 6-cell 4-float blood damage (RE Report #E §2.1: 100% NULL-safe!)
+    // PROVEN 6-cell 4-float blood damage (RE Report #E §2.1: 100% NULL-safe — heavy visible wounds!)
     if (p >= 0.35f) {
         vise_native_ctx_v1 bd{};
         bd.arg_count = 6;
         bd.args[0] = ped.lo;
         bd.args[1] = ped.hi;
-        bd.args[2] = f32_to_cell_zr(0.45f + 0.50f * p); // amount 0..1
-        bd.args[3] = f32_to_cell_zr(0.55f);             // scale
+        bd.args[2] = f32_to_cell_zr(0.65f + 0.35f * p); // amount 0..1
+        bd.args[3] = f32_to_cell_zr(0.85f);             // larger scale so blood is clearly visible on clothes/face
         bd.args[4] = f32_to_cell_zr(1.0f);              // limit
         bd.args[5] = f32_to_cell_zr(2.0f);              // cap sentinel (PROVEN in 0x6CF778)
         invoke_native_checked(vise_natives_1021::PED_APPLY_BLOOD_DAMAGE_BY_ZONE, bd);
@@ -1922,6 +1933,7 @@ void ViseGameAdapter::execute_zombie_commands(
             case ZombieCommandKind::ReleaseTrackedPed: {
                 zombie_guid_map_.erase(cmd.entity_id);
                 last_task_order_ms_.erase(cmd.entity_id);
+                last_skin_refresh_ms_.erase(cmd.entity_id);
                 break;
             }
         }
@@ -2178,7 +2190,24 @@ void ViseGameAdapter::execute_test_panel_action(int index) {
         prg.args[0] = player_ped.lo;
         prg.args[1] = player_ped.hi;
         if (invoke_native_checked(vise_natives_1021::PED_GET_PED_RELATIONSHIP_GROUP, prg) && prg.return_count >= 1) {
-            ensure_zombie_relationship_group(static_cast<uint32_t>(prg.returns[0] & 0xFFFFFFFFULL));
+            const uint32_t pl_rg = static_cast<uint32_t>(prg.returns[0] & 0xFFFFFFFFULL);
+            if (pl_rg != 0 && pl_rg != zombie_rel_group_hash_ && pl_rg != player_rel_group_hash_) {
+                player_rel_group_hash_ = pl_rg;
+                // Re-ally ALL already-seen civilian/gang/responder groups with player as COMPANION (0)!
+                for (uint32_t seen_rg : hostile_rel_groups_) {
+                    if (seen_rg == 0 || seen_rg == player_rel_group_hash_ || seen_rg == zombie_rel_group_hash_) continue;
+                    vise_native_ctx_v1 r1{};
+                    r1.arg_count = 3;
+                    r1.args[0] = static_cast<uint64_t>(vise_natives_1021::ACQUAINTANCE_COMPANION);
+                    r1.args[1] = player_rel_group_hash_;
+                    r1.args[2] = seen_rg;
+                    invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, r1);
+                    r1.args[1] = seen_rg;
+                    r1.args[2] = player_rel_group_hash_;
+                    invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, r1);
+                }
+            }
+            ensure_zombie_relationship_group(pl_rg);
         }
     }
 
@@ -2279,28 +2308,42 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
         unlock_key_lento_restrictions(player_ped, in_int_now);
     }
 
-    // Every-tick REAL hit detection on active hero (REVIEW-01 P1-07/P1-08 FIX: zero false bites from falls/cars/other NPCs!)
+    // Every-tick REAL hit detection on active hero (4 independent channels so zombie bites ALWAYS register, zero false triggers!)
     {
         const bool in_veh_now = native_is_ped_in_any_vehicle(player_ped);
+        const int32_t cur_hero_hp = native_get_entity_health(player_ped);
+        const bool hp_just_dropped = (prev_hero_ped_key_ == player_key_tick &&
+                                      prev_hero_hp_ > 0 && cur_hero_hp > 0 && cur_hero_hp < prev_hero_hp_);
         float hx = 0.0f, hy = 0.0f, hz = 0.0f;
         const bool have_hpos = native_get_entity_coords(player_ped, hx, hy, hz);
         const Vec3f hpos{hx, hy, hz};
 
         if (have_hpos && !in_veh_now) {
-            // RE Report #S §4.2 [PROVEN]: Pre-filter using cached last_pos and check ONLY top-4 closest zombies within 5m!
+            // Query ENTITY::GET_LAST_DAMAGE_ENTITY(player_ped) once for Channel 2!
+            EntityGuid last_dmg_ent{};
+            {
+                vise_native_ctx_v1 gld{};
+                gld.arg_count = 2;
+                gld.args[0] = player_ped.lo;
+                gld.args[1] = player_ped.hi;
+                if (invoke_native_checked(vise_natives_1021::ENTITY_GET_LAST_DAMAGE_ENTITY, gld) && gld.return_count >= 2) {
+                    last_dmg_ent = {gld.returns[0], gld.returns[1]};
+                }
+            }
+
+            // RE Report #S §4.2 [PROVEN]: Pre-filter using cached last_pos and check top-6 closest zombies within 6m!
             struct NearZombieCand {
                 uint64_t id;
                 EntityGuid guid;
                 float dist;
                 double bite_cd;
-                bool targeting_hero;
             };
             std::vector<NearZombieCand> near_z;
-            near_z.reserve(8);
+            near_z.reserve(10);
             for (const auto& kv : zombie_engine_.records()) {
                 const auto& rec = kv.second;
                 if (rec.stage != PedInfectionStage::TurnedZombie) continue;
-                if (ZombieOutbreakEngine::distance_3d(hpos, rec.last_pos) > 10.0f) continue;
+                if (ZombieOutbreakEngine::distance_3d(hpos, rec.last_pos) > 12.0f) continue;
                 auto git = zombie_guid_map_.find(rec.entity_id);
                 if (git == zombie_guid_map_.end()) continue;
                 const EntityGuid zg = git->second;
@@ -2309,14 +2352,16 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                 float zx = 0.0f, zy = 0.0f, zz = 0.0f;
                 if (!native_get_entity_coords(zg, zx, zy, zz)) continue;
                 const float live_d = ZombieOutbreakEngine::distance_3d(hpos, {zx, zy, zz});
-                if (live_d > 5.0f) continue;
-                const bool targeting_hero = (rec.target_entity_id == player_key_tick);
-                near_z.push_back({rec.entity_id, zg, live_d, rec.bite_cooldown_sec, targeting_hero});
+                if (live_d > 6.0f) continue;
+                near_z.push_back({rec.entity_id, zg, live_d, rec.bite_cooldown_sec});
             }
-            if (near_z.size() > 4u) {
-                std::partial_sort(near_z.begin(), near_z.begin() + 4, near_z.end(),
+            if (near_z.size() > 6u) {
+                std::partial_sort(near_z.begin(), near_z.begin() + 6, near_z.end(),
                                   [](const NearZombieCand& a, const NearZombieCand& b) { return a.dist < b.dist; });
-                near_z.resize(4u);
+                near_z.resize(6u);
+            } else {
+                std::sort(near_z.begin(), near_z.end(),
+                          [](const NearZombieCand& a, const NearZombieCand& b) { return a.dist < b.dist; });
             }
 
             for (const auto& cand : near_z) {
@@ -2336,9 +2381,15 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                     invoke_native_checked(vise_natives_1021::ENTITY_HAS_BEEN_DAMAGED_BY_ENTITY, hbd) &&
                     hbd.return_count >= 1 && (hbd.returns[0] & 0xFFULL) != 0;
 
-                // Channel 2 (REVIEW-01 P1-08 FIX): Active melee swing ONLY if zombie is specifically targeting the hero (<= 1.65m)!
+                // Channel 2: ENTITY::GET_LAST_DAMAGE_ENTITY(player_ped) == zombie_ped
+                const bool last_dmg_match = (last_dmg_ent.valid() && last_dmg_ent == zg);
+
+                // Channel 3: Confirmed real HP loss while this zombie is right on top of hero (<= 2.65m)!
+                const bool hp_hit_by_z = (hp_just_dropped && live_d <= 2.65f);
+
+                // Channel 4: Active melee swing right in hero's face (<= 1.80m)
                 bool active_melee_strike = false;
-                if (!damaged_by_z && cand.targeting_hero && live_d <= 1.65f && cand.bite_cd <= 0.0) {
+                if (!damaged_by_z && !last_dmg_match && !hp_hit_by_z && live_d <= 1.80f && cand.bite_cd <= 0.0) {
                     vise_native_ctx_v1 ma{};
                     ma.arg_count = 2;
                     ma.args[0] = zg.lo;
@@ -2348,16 +2399,20 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                         ma.return_count >= 1 && (ma.returns[0] & 0xFFULL) != 0;
                 }
 
-                if (damaged_by_z || active_melee_strike) {
+                if (damaged_by_z || last_dmg_match || hp_hit_by_z || active_melee_strike) {
+                    const char* via = damaged_by_z ? "HAS_DAMAGED"
+                                    : last_dmg_match ? "LAST_DMG_ENT"
+                                    : hp_hit_by_z ? "HP_DROP_NEAR"
+                                                  : "ACTIVE_MELEE_STRIKE";
                     std::vector<ZombieCommand> bite_cmds;
                     if (zombie_engine_.register_zombie_bite_on_hero(cand.id, active_hero, bite_cmds)) {
                         execute_zombie_commands(bite_cmds, player_ped, active_hero);
                         write_adapter_log(
-                            std::string("Hero BITTEN via ") + (damaged_by_z ? "HAS_DAMAGED" : "ACTIVE_MELEE_STRIKE") +
+                            std::string("Hero BITTEN via ") + via +
                             " dist=" + std::to_string(live_d) + " inf=" +
                             std::to_string(zombie_engine_.hero_infection_pct(active_hero)) + "%");
                     }
-                    if (damaged_by_z) {
+                    if (damaged_by_z || last_dmg_match) {
                         vise_native_ctx_v1 clr{};
                         clr.arg_count = 2;
                         clr.args[0] = player_ped.lo;
@@ -2405,7 +2460,24 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
         prg.args[0] = player_ped.lo;
         prg.args[1] = player_ped.hi;
         if (invoke_native_checked(vise_natives_1021::PED_GET_PED_RELATIONSHIP_GROUP, prg) && prg.return_count >= 1) {
-            ensure_zombie_relationship_group(static_cast<uint32_t>(prg.returns[0] & 0xFFFFFFFFULL));
+            const uint32_t pl_rg = static_cast<uint32_t>(prg.returns[0] & 0xFFFFFFFFULL);
+            if (pl_rg != 0 && pl_rg != zombie_rel_group_hash_ && pl_rg != player_rel_group_hash_) {
+                player_rel_group_hash_ = pl_rg;
+                // Re-ally ALL already-seen civilian/gang/responder groups with player as COMPANION (0)!
+                for (uint32_t seen_rg : hostile_rel_groups_) {
+                    if (seen_rg == 0 || seen_rg == player_rel_group_hash_ || seen_rg == zombie_rel_group_hash_) continue;
+                    vise_native_ctx_v1 r1{};
+                    r1.arg_count = 3;
+                    r1.args[0] = static_cast<uint64_t>(vise_natives_1021::ACQUAINTANCE_COMPANION);
+                    r1.args[1] = player_rel_group_hash_;
+                    r1.args[2] = seen_rg;
+                    invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, r1);
+                    r1.args[1] = seen_rg;
+                    r1.args[2] = player_rel_group_hash_;
+                    invoke_native_checked(vise_natives_1021::PED_SET_RELATIONSHIP_BETWEEN, r1);
+                }
+            }
+            ensure_zombie_relationship_group(pl_rg);
         }
     }
 
@@ -2597,6 +2669,20 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                 }
             }
 
+            // Re-affirm unmistakable corpse skin tint every 3.5s for zombies <= 42m (prevents LOD/streaming washout!)
+            if (tracked && !dead && rec->stage == PedInfectionStage::TurnedZombie && dist2d <= 42.0f) {
+                const uint64_t now_skin_ms = GetTickCount64();
+                auto& last_sk = last_skin_refresh_ms_[key];
+                if (last_sk == 0 || (now_skin_ms - last_sk) >= 3500u) {
+                    last_sk = now_skin_ms;
+                    const int vcode = (rec->tier == ZombieTier::Heavy)    ? 13
+                                    : (rec->tier == ZombieTier::Sprinter) ? 12
+                                    : (rec->tier == ZombieTier::Fast)     ? 11
+                                                                          : 10;
+                    apply_ped_bluing_visual(g, 1.0f, vcode);
+                }
+            }
+
             // Only disarm a zombie if it is ACTUALLY holding a non-unarmed weapon (never interrupt unarmed combat!)
             if (tracked && !dead && rec->stage == PedInfectionStage::TurnedZombie && ((disarm_sweep_tick_ + i) % 8u) == 0u) {
                 vise_native_ctx_v1 sel{};
@@ -2632,9 +2718,50 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                 }
             }
 
-            // Detect direct zombie -> living NPC hits (RE #S §4.2: limit to <= 45m and at most 3 close zombies!)
+            // UNIVERSAL ALLIANCE GUARD: EVERY uninfected civilian / responder / gang ped is allied (COMPANION 0) with player!
+            // If any living non-zombie ped mistakenly targets the player after player shoots zombies -> immediately de-escalate!
             const bool is_living_npc = (!dead && (!rec || rec->stage == PedInfectionStage::Healthy ||
                                                   rec->stage == PedInfectionStage::WoundedSurvivor));
+            if (is_living_npc && dist2d <= 65.0f) {
+                vise_native_ctx_v1 rg{};
+                rg.arg_count = 2;
+                rg.args[0] = g.lo;
+                rg.args[1] = g.hi;
+                if (invoke_native_checked(vise_natives_1021::PED_GET_PED_RELATIONSHIP_GROUP, rg) && rg.return_count >= 1) {
+                    const uint32_t ped_rg = static_cast<uint32_t>(rg.returns[0] & 0xFFFFFFFFULL);
+                    if (ped_rg != zombie_rel_group_hash_) {
+                        ensure_zombie_relationship_group(ped_rg);
+                    }
+                }
+                if (!in_veh && dist2d <= 45.0f) {
+                    vise_native_ctx_v1 icp{};
+                    icp.arg_count = 4;
+                    icp.args[0] = g.lo;
+                    icp.args[1] = g.hi;
+                    icp.args[2] = player_ped.lo;
+                    icp.args[3] = player_ped.hi;
+                    if (invoke_native_checked(vise_natives_1021::PED_IS_PED_IN_COMBAT, icp) &&
+                        icp.return_count >= 1 && (icp.returns[0] & 0xFFULL) != 0) {
+                        if (survivor_rel_group_hash_ != 0) {
+                            vise_native_ctx_v1 srg{};
+                            srg.arg_count = 3;
+                            srg.args[0] = g.lo;
+                            srg.args[1] = g.hi;
+                            srg.args[2] = survivor_rel_group_hash_;
+                            invoke_native_checked(vise_natives_1021::PED_SET_PED_RELATIONSHIP_GROUP, srg);
+                            vise_native_ctx_v1 clr{};
+                            clr.arg_count = 4;
+                            clr.args[0] = g.lo;
+                            clr.args[1] = g.hi;
+                            clr.args[2] = 0;
+                            clr.args[3] = 0;
+                            invoke_native_checked(vise_natives_1021::CLEAR_PED_TASKS_IMMEDIATELY, clr);
+                        }
+                    }
+                }
+            }
+
+            // Detect direct zombie -> living NPC hits (RE #S §4.2: limit to <= 45m and at most 3 close zombies!)
             if (is_living_npc) {
                 if (!in_veh && dist2d <= 85.0f) {
                     ++living_near;

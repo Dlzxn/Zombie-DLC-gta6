@@ -454,6 +454,7 @@ inline constexpr uint32_t ANIMPOSTFX_PLAYER_IMPACT_FALL      = 0x4C70DCAAu;     
 inline constexpr uint32_t RAGDOLL_TYPE_RELAX                 = 0x4349E22Bu;
 inline constexpr uint32_t RAGDOLL_TYPE_SCRIPT                = 0xE7A8CDF1u;
 inline constexpr uint32_t REL_GROUP_ZOMBIE_HASH              = 0x5A4D4249u; // "ZMBI" custom script rel group
+inline constexpr int32_t  ACQUAINTANCE_COMPANION             = 0;           // Allied comrade (NEVER attacks player!)
 inline constexpr int32_t  ACQUAINTANCE_RESPECT               = 1;
 inline constexpr int32_t  ACQUAINTANCE_HATE                  = 5;
 

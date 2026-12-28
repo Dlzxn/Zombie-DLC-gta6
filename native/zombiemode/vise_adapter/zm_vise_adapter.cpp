@@ -3285,12 +3285,9 @@ void ViseGameAdapter::on_tick(double dt_seconds) {
         if (blocked_now > s_prev_blocked_saves) {
             s_prev_blocked_saves = blocked_now;
             if (fsm_ && fsm_->state() == MenuState::InWorld) {
-                write_adapter_log("SaveGuard intercepted vanilla GTA VI save attempt (total_blocked=" +
+                // Silent protection: log only, ZERO noisy on-screen popup during normal gameplay!
+                write_adapter_log("SaveGuard silently intercepted vanilla GTA VI save attempt (total_blocked=" +
                                   std::to_string(blocked_now) + ").");
-                if (!save_guard_warned_once_) {
-                    save_guard_warned_once_ = true;
-                    show_zombie_subtitle("SaveGuard активен — сюжетка защищена. Сохраняйте Зомби-DLC через [F6].", 3600);
-                }
             }
         }
     }
@@ -3654,120 +3651,43 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             draw->draw_rect(draw->ctx, vw - t, 0.0f, t, vh, 0.18f, 0.85f, 0.30f, a, 0.0f);
         }
 
-        // Green Bite Meter (appears whenever hero is infected > 0% and Infection HUD is enabled)
+        // Native GTA VI Top-Left Green Bite/Infection Bar (styled cleanly like GTA VI's native top-left health bar!)
+        // Zero custom bulky boxes or noisy text labels — pure native-style DLC HUD!
         const float inf_pct = std::clamp(snap.zombie_stats.active_hero_bite_pct, 0.0f, 100.0f);
         if (snap.show_infection_hud && inf_pct > 0.01f) {
-            const float bx = 32.0f * sc;
-            const float bw = 310.0f * sc;
-            const float bh = 66.0f * sc;
-            const float by = vh - 295.0f * sc;
-            draw->draw_rect(draw->ctx, bx, by, bw, bh, 0.06f, 0.09f, 0.07f, 0.88f, 6.0f * sc);
-            if (draw->draw_rect_outline) {
-                const bool critical = (inf_pct >= 70.0f);
-                draw->draw_rect_outline(draw->ctx, bx, by, bw, bh,
-                                        critical ? 0.95f : 0.22f, critical ? 0.32f : 0.86f,
-                                        critical ? 0.20f : 0.34f, 0.95f, 6.0f * sc, 1.8f * sc);
-            }
-            char lbl[64]{};
-            std::snprintf(lbl, sizeof(lbl), "ЗАРАЖЕНИЕ (УКУСЫ): %.0f%%", inf_pct);
-            draw_str(bx + 14.0f * sc, by + 10.0f * sc, lbl, 16.0f * sc, VISE_TEXT_WEIGHT_BOLD,
-                     0.42f, 0.96f, 0.48f, 1.0f);
+            const float bx = 36.0f * sc;
+            const float by = 82.0f * sc;
+            const float bw = 212.0f * sc;
+            const float bh = 9.0f * sc;
+            const bool critical = (inf_pct >= 70.0f);
 
-            const float bar_x = bx + 14.0f * sc;
-            const float bar_y = by + 35.0f * sc;
-            const float bar_w = bw - 28.0f * sc;
-            const float bar_h = 10.0f * sc;
-            draw->draw_rect(draw->ctx, bar_x, bar_y, bar_w, bar_h, 0.15f, 0.22f, 0.17f, 0.90f, 3.0f * sc);
-            draw->draw_rect(draw->ctx, bar_x, bar_y, bar_w * (inf_pct / 100.0f), bar_h,
-                            0.18f, 0.88f, 0.32f, 0.98f, 3.0f * sc);
-            draw_str(bx + 14.0f * sc, by + 48.0f * sc,
-                     "[H] Аптечка — полностью обнуляет шкалу (" + std::to_string(snap.zombie_stats.medkits) + ")",
-                     12.5f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.82f, 0.90f, 0.84f, 0.92f);
+            // Subtle Rockstar dark track + vivid toxic green fill bar
+            draw->draw_rect(draw->ctx, bx - 2.0f * sc, by - 2.0f * sc, bw + 4.0f * sc, bh + 4.0f * sc,
+                            0.02f, 0.03f, 0.03f, 0.72f, 2.0f * sc);
+            draw->draw_rect(draw->ctx, bx, by, bw, bh, 0.14f, 0.24f, 0.16f, 0.55f, 1.5f * sc);
+            draw->draw_rect(draw->ctx, bx, by, bw * (inf_pct / 100.0f), bh,
+                            critical ? 0.92f : 0.22f,
+                            critical ? 0.36f : 0.90f,
+                            critical ? 0.18f : 0.34f,
+                            0.96f, 1.5f * sc);
+            char pct_txt[24]{};
+            std::snprintf(pct_txt, sizeof(pct_txt), "%.0f%%", inf_pct);
+            draw_str(bx + bw + 8.0f * sc, by - 3.5f * sc, pct_txt, 12.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                     critical ? 0.98f : 0.42f, critical ? 0.42f : 0.96f, critical ? 0.26f : 0.48f, 0.96f);
         }
 
-        // Compact survival status pill (bottom-right: Medkits, Cans, Day/Night Clock, Armour, Noise, Partner & GPS)
-        if (snap.show_infection_hud) {
-            const float pw = 356.0f * sc;
-            const float ph = snap.gps_target_label.empty() ? (74.0f * sc) : (94.0f * sc);
-            const float px = vw - pw - 28.0f * sc;
-            const float py = vh - ph - 28.0f * sc;
-            draw->draw_rect(draw->ctx, px, py, pw, ph, 0.07f, 0.09f, 0.12f, 0.85f, 6.0f * sc);
-            if (snap.is_night_time && draw->draw_rect_outline) {
-                draw->draw_rect_outline(draw->ctx, px, py, pw, ph, 0.92f, 0.24f, 0.28f, 0.78f, 6.0f * sc, 1.3f * sc);
-            }
-            char day_hdr[128]{};
-            if (snap.safehouse_tier > 0) {
-                std::snprintf(day_hdr, sizeof(day_hdr), "%s %d • %02d:%02d • Дом:T%d • %s",
-                              snap.is_night_time ? "НОЧЬ" : "ДЕНЬ",
-                              snap.survival_day, snap.clock_hour, snap.clock_min, snap.safehouse_tier,
-                              snap.active_district.empty() ? "Key Lento" : snap.active_district.c_str());
-            } else {
-                std::snprintf(day_hdr, sizeof(day_hdr), "%s %d  •  %02d:%02d  •  %s",
-                              snap.is_night_time ? "НОЧЬ (ОПАСНО)" : "ДЕНЬ",
-                              snap.survival_day, snap.clock_hour, snap.clock_min,
-                              snap.active_district.empty() ? "Key Lento" : snap.active_district.c_str());
-            }
-            draw_str(px + 12.0f * sc, py + 7.0f * sc, day_hdr, 12.5f * sc, VISE_TEXT_WEIGHT_BOLD,
-                     snap.is_night_time ? 0.98f : 0.94f,
-                     snap.is_night_time ? 0.36f : 0.86f,
-                     snap.is_night_time ? 0.36f : 0.56f, 0.98f);
-
-            char stbuf[128]{};
-            if (snap.hero_armour_total > 1.0f) {
-                std::snprintf(stbuf, sizeof(stbuf), "Апт:%d [H] • Кан:%d [R] • Броня:%.0f • З:%d",
-                              snap.zombie_stats.medkits, snap.fuel_cans, snap.hero_armour_total, snap.zombie_stats.active_zombies);
-            } else {
-                std::snprintf(stbuf, sizeof(stbuf), "Аптечки:%d [H] • Канистры:%d [R] • Зомби:%d",
-                              snap.zombie_stats.medkits, snap.fuel_cans, snap.zombie_stats.active_zombies);
-            }
-            draw_str(px + 12.0f * sc, py + 26.0f * sc, stbuf, 14.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
-                     0.92f, 0.95f, 0.98f, 0.96f);
-
-            // Subtle noise bar + partner/controls hint
-            const float nx = px + 12.0f * sc;
-            const float ny = py + 52.0f * sc;
-            const float nw = 78.0f * sc;
-            const float nh = 6.0f * sc;
-            draw->draw_rect(draw->ctx, nx, ny, nw, nh, 1.0f, 1.0f, 1.0f, 0.16f, 2.0f * sc);
-            const float nl = std::clamp(snap.zombie_stats.player_noise_level, 0.05f, 1.0f);
-            draw->draw_rect(draw->ctx, nx, ny, nw * nl, nh,
-                            nl > 0.7f ? 0.95f : 0.85f, nl > 0.7f ? 0.35f : 0.78f, 0.30f, 0.92f, 2.0f * sc);
-            draw_str(nx + nw + 10.0f * sc, py + 47.0f * sc,
-                     snap.partner_status.empty()
-                         ? std::string("[I] Колесо • [U] Стройка • [F6]")
-                         : (snap.partner_status + " • [I] • [U]"),
-                     12.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.82f, 0.78f, 0.92f);
-
-            if (!snap.gps_target_label.empty()) {
-                draw_str(px + 12.0f * sc, py + 69.0f * sc, "GPS [G]: " + snap.gps_target_label,
-                         12.5f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.42f, 0.96f, 0.62f, 0.96f);
-            }
-
-            // Live Vehicle Fuel & Engine Health bar (RE #J [PROVEN]) when inside a car!
-            if (snap.in_vehicle && snap.veh_fuel_pct >= 0.0f) {
-                const float fw = 248.0f * sc;
-                const float fh = 54.0f * sc;
-                const float fx = px - fw - 14.0f * sc;
-                const float fy = vh - fh - 28.0f * sc;
-                const bool low_f = (snap.veh_fuel_pct <= 20.0f);
-                draw->draw_rect(draw->ctx, fx, fy, fw, fh, 0.07f, 0.09f, 0.12f, 0.86f, 6.0f * sc);
-                if (low_f && draw->draw_rect_outline) {
-                    draw->draw_rect_outline(draw->ctx, fx, fy, fw, fh, 0.96f, 0.34f, 0.22f, 0.95f, 6.0f * sc, 1.5f * sc);
-                }
-                char ftxt[80]{};
-                std::snprintf(ftxt, sizeof(ftxt), "БАК: %.0f%%   •   ДВИГ: %.0f%%",
-                              snap.veh_fuel_pct, snap.veh_engine_pct);
-                draw_str(fx + 12.0f * sc, fy + 8.0f * sc, ftxt, 13.5f * sc, VISE_TEXT_WEIGHT_BOLD,
-                         low_f ? 0.98f : 0.92f, low_f ? 0.42f : 0.94f, low_f ? 0.30f : 0.96f, 1.0f);
-                const float bbx = fx + 12.0f * sc;
-                const float bby = fy + 31.0f * sc;
-                const float bbw = fw - 24.0f * sc;
-                draw->draw_rect(draw->ctx, bbx, bby, bbw, 7.0f * sc, 1.0f, 1.0f, 1.0f, 0.16f, 3.0f * sc);
-                draw->draw_rect(draw->ctx, bbx, bby, bbw * std::clamp(snap.veh_fuel_pct / 100.0f, 0.0f, 1.0f), 7.0f * sc,
-                                low_f ? 0.95f : 0.96f, low_f ? 0.28f : 0.74f, low_f ? 0.20f : 0.22f, 0.98f, 3.0f * sc);
-                draw_str(fx + 12.0f * sc, fy + 40.0f * sc, "[R] Заправить и починить", 11.0f * sc,
-                         VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.76f, 0.84f, 0.90f);
-            }
+        // Minimal Native-Style Vehicle Fuel Bar (ONLY shown while driving a car — zero cluttered boxes!)
+        if (snap.show_infection_hud && snap.in_vehicle && snap.veh_fuel_pct >= 0.0f) {
+            const float bw = 212.0f * sc;
+            const float bh = 7.0f * sc;
+            const float bx = 36.0f * sc;
+            const float by = (inf_pct > 0.01f) ? (99.0f * sc) : (82.0f * sc);
+            const bool low_f = (snap.veh_fuel_pct <= 20.0f);
+            draw->draw_rect(draw->ctx, bx - 2.0f * sc, by - 2.0f * sc, bw + 4.0f * sc, bh + 4.0f * sc,
+                            0.02f, 0.03f, 0.04f, 0.68f, 2.0f * sc);
+            draw->draw_rect(draw->ctx, bx, by, bw, bh, 1.0f, 1.0f, 1.0f, 0.16f, 1.5f * sc);
+            draw->draw_rect(draw->ctx, bx, by, bw * std::clamp(snap.veh_fuel_pct / 100.0f, 0.0f, 1.0f), bh,
+                            low_f ? 0.96f : 0.96f, low_f ? 0.28f : 0.74f, low_f ? 0.20f : 0.22f, 0.95f, 1.5f * sc);
         }
 
         // R04 Interruptible Food / Meds consumption progress bar (bottom-center)
@@ -4046,17 +3966,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                      13.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.64f, 0.70f, 0.78f, 0.92f);
         }
 
-        // Top-center subtle alert banner (mirrors VISE subtitle for guaranteed visibility)
-        if (snap.zombie_alert_alpha > 0.02f && !snap.zombie_alert_text.empty()) {
-            const float a = snap.zombie_alert_alpha;
-            const float aw = 560.0f * sc;
-            const float ah = 40.0f * sc;
-            const float ax = (vw - aw) * 0.5f;
-            const float ay = 34.0f * sc;
-            draw->draw_rect(draw->ctx, ax, ay, aw, ah, 0.06f, 0.08f, 0.10f, 0.84f * a, 6.0f * sc);
-            draw_str(vw * 0.5f, ay + 10.0f * sc, snap.zombie_alert_text, 16.5f * sc,
-                     VISE_TEXT_WEIGHT_SEMIBOLD, 0.95f, 0.97f, 0.98f, a, VISE_TEXT_ALIGN_CENTER);
-        }
+        // Note: Custom top-center alert banner removed so gameplay stays 100% native GTA VI style (uses native subtitles only!)
     }
 
     // 2. Compact diagnostic panel toggled ONLY by F8
