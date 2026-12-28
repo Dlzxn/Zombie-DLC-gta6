@@ -573,17 +573,33 @@ void test_17_inventory_bags_and_interruptible_food(const fs::path& dir) {
     CHECK(inv.pickup_world_bag(zm::HeroId::Jason, duffle, 102.0, 200.0, 7.0, &msg));
     CHECK(inv.equipped_bag_id(zm::HeroId::Jason) == duffle);
 
-    // 5b) RE-Q Vehicle Trunk container test (eVehicleClass -> slots, transfer to trunk!)
+    // 5b) RE-Q + v0.3.0 Vehicle Trunk container test (seeded loot, take-one-to-hero, eVehicleClass -> slots!)
     CHECK(zm::InventoryEngine::trunk_slots_for_vehicle_class(8) == 0);  // Motorcycle = 0
     CHECK(zm::InventoryEngine::trunk_slots_for_vehicle_class(2) == 8);  // SUV = 8
-    const uint32_t trunk_id = inv.get_or_create_vehicle_trunk(0xABCDEF1234ULL, 8, "Багажник SUV");
+    const uint32_t trunk_id = inv.get_or_create_vehicle_trunk(0xABCDEF1234ULL, 8, "Багажник SUV", true);
     CHECK(trunk_id != 0);
+    const int seeded_slots = inv.find_container(trunk_id)->used_slots();
+    CHECK(seeded_slots >= 2); // deterministic apocalypse trunk loot seeded automatically!
     const auto acc_with_trunk = inv.accessible_containers_for_hero(zm::HeroId::Jason, false, trunk_id);
     CHECK(acc_with_trunk.size() == 3u); // Pockets + Duffle + VehicleTrunk
+    CHECK(inv.take_one_item_from_trunk_to_hero(trunk_id, 0, zm::HeroId::Jason, &msg));
     CHECK(inv.transfer_one_item(duffle, 0, trunk_id, &msg));
-    CHECK(inv.find_container(trunk_id)->used_slots() == 1);
 
-    // 6) Full SaveEngine roundtrip of inventory_blob, fuel_cans, survival_day & safehouse_kv
+    // 5c) v0.3.0 1-Weapon Storage inside Bag (max 1 gun enforced!) + Scattered Ammo & Wood/Metal spending!
+    CHECK(!inv.find_container(duffle)->has_stored_weapon());
+    CHECK(inv.store_weapon_in_bag(duffle, 0x63701876u, 0x11223344u, 24, "Пистолет 9мм", &msg));
+    CHECK(inv.find_container(duffle)->has_stored_weapon());
+    // Attempting to store a 2nd gun MUST fail (strict 1-weapon limit per bag!)
+    CHECK(!inv.store_weapon_in_bag(duffle, 0x298D4E30u, 0x55667788u, 30, "Карабин", &msg));
+    // Add scattered ammo & building materials
+    CHECK(inv.add_item_to_hero(zm::HeroId::Jason, zm::ItemType::AmmoPistol, 2));
+    CHECK(inv.add_item_to_hero(zm::HeroId::Jason, zm::ItemType::WoodScrap, 3));
+    CHECK(inv.add_item_to_hero(zm::HeroId::Jason, zm::ItemType::MetalScrap, 2));
+    CHECK(zm::InventoryEngine::item_spec(zm::ItemType::AmmoPistol).is_ammo);
+    CHECK(zm::InventoryEngine::item_spec(zm::ItemType::AmmoPistol).ammo_rounds == 12);
+    CHECK(inv.spend_hero_materials(zm::HeroId::Jason, 2, 1));
+
+    // 6) Full SaveEngine roundtrip of v2| inventory_blob (including 1 stored gun in bag!), fuel_cans, survival_day & safehouse_kv
     zm::SaveEngine saves(dir);
     zm::WorldSaveData wd{};
     wd.world_id = "zm-inv-test";
@@ -591,7 +607,7 @@ void test_17_inventory_bags_and_interruptible_food(const fs::path& dir) {
     wd.survival_day = 7;
     wd.safehouse_kv = "v=1;tier=2;wood=5;metal=4;fuel=1;med=1;gfuel=50.00";
     wd.inventory_blob = inv.serialize_blob();
-    CHECK(!wd.inventory_blob.empty());
+    CHECK(wd.inventory_blob.rfind("v2|", 0) == 0);
     CHECK(saves.save_slot("prof_inv", 1, wd) == zm::SaveError::Ok);
 
     auto lr = saves.load_slot("prof_inv", 1);
@@ -601,10 +617,15 @@ void test_17_inventory_bags_and_interruptible_food(const fs::path& dir) {
     zm::InventoryEngine restored;
     CHECK(restored.deserialize_blob(lr.data->inventory_blob));
     CHECK(restored.equipped_bag_id(zm::HeroId::Jason) == duffle);
+    CHECK(restored.find_container(duffle)->has_stored_weapon());
+    uint32_t rw = 0, ra = 0; int32_t rammo = 0; std::string rname;
+    CHECK(restored.take_weapon_from_bag(duffle, rw, ra, rammo, rname, &msg));
+    CHECK(rw == 0x63701876u && ra == 0x11223344u && rammo == 24 && !restored.find_container(duffle)->has_stored_weapon());
     CHECK(restored.find_nearest_dropped_bag(100.5, 200.0, 7.0, 3.0) == dropped_id);
     CHECK(restored.count_item_for_hero(zm::HeroId::Jason, zm::ItemType::RationBread) >= 2);
+    CHECK(restored.count_item_for_hero(zm::HeroId::Jason, zm::ItemType::AmmoPistol) >= 2);
 
-    std::cout << "[PASS] Test 17: InventoryEngine containers, 3D bags, RE-Q vehicle trunk, R04 interruptible food & save roundtrip\n";
+    std::cout << "[PASS] Test 17: InventoryEngine v0.3.0 radial bags, 1-gun storage, ammo, seeded vehicle trunk, R04 food & v2 save\n";
 }
 
 } // namespace

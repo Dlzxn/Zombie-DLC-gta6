@@ -6,6 +6,7 @@
 #include "zm_menu_fsm.hpp"
 #include "zm_zombie_engine.hpp"
 
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <memory>
@@ -98,14 +99,46 @@ struct HudRenderSnapshot {
     int survival_day = 1;
     std::string gps_target_label;
 
-    // v0.2.0 Container Inventory, 3D Bags & Interruptible Food MVP snapshot (RE #N, R03, R04)
-    bool inventory_open = false;
-    int inv_container_cursor = 0;
-    int inv_item_cursor = 0;
-    bool inv_partner_nearby = false;
-    bool inv_near_safehouse = false;
-    std::string inv_status_msg;
-    std::vector<InventoryContainer> inv_containers;
+    // v0.3.0 Native-Style 3D World Prompts (projected onto objects/trunks/bags via WORLD_TO_SCREEN — ZERO bottom bars!)
+    struct WorldKeyPrompt {
+        float sx = 0.5f;
+        float sy = 0.5f;
+        std::string key_cap; // "E", "I", "N", "R"
+        std::string label;
+        float dist_m = 0.0f;
+        bool ready = true;
+    };
+    std::vector<WorldKeyPrompt> world_prompts;
+
+    // v0.3.0 GTA VI Radial TAB Wheel (Pockets / InsideBag / Food&Meds / Build / VehicleTrunk / Stash)
+    enum class WheelMode : int {
+        Pockets      = 0,
+        FoodMeds     = 1,
+        Build        = 2,
+        InsideBag    = 3,
+        VehicleTrunk = 4,
+        Stash        = 5,
+    };
+    struct WheelSector {
+        std::string title;
+        std::string count_str;
+        std::string full_name;
+        std::string desc;
+        bool filled = false;
+        bool accent = false;
+        bool available = true;
+    };
+    bool wheel_open = false;
+    WheelMode wheel_mode = WheelMode::Pockets;
+    int wheel_selected = 0;
+    bool wheel_trunk_put_mode = false;
+    std::string wheel_title;
+    std::string wheel_subtitle;
+    std::string wheel_status;
+    std::array<WheelSector, 8> wheel_sectors{};
+    bool show_3d_backpack = true;
+    bool tab_opens_wheel = false;
+
     bool consume_active = false;
     float consume_progress = 0.0f;
     std::string consume_label;
@@ -230,7 +263,7 @@ private:
     bool has_last_known_lucia_ = false;
 
     // Key/gamepad pending input queue (written by key callback & XInput, drained on script tick)
-    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, ToggleInventory, Up, Down, Left, Right, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade, RefuelOrRepairVehicle, SleepInSafehouse, CycleGpsPoi, InvTransfer, InvGivePartner, InvDropBag };
+    enum class UiInput { None, OpenEntry, ToggleDiagnostic, ToggleTestPanel, ToggleInventory, OpenBuildWheel, Up, Down, Left, Right, Accept, Back, CleanExitGame, UseMedkit, TriggerTestOutbreak, ToggleNearestDoor, SwapHero, TogglePartnerGuard, LootNearbyWreck, PlaceBarricade, RefuelOrRepairVehicle, SleepInSafehouse, CycleGpsPoi, InvTransfer, InvGivePartner, InvDropBag, WheelSlot1, WheelSlot2, WheelSlot3, WheelSlot4, WheelSlot5, WheelSlot6, WheelSlot7, WheelSlot8 };
     std::recursive_mutex fsm_mu_;
     std::mutex input_mu_;
     std::vector<UiInput> pending_inputs_;
@@ -350,6 +383,9 @@ private:
         EntityGuid obj{};
         Vec3f pos{};
         uint32_t navmesh_handle = 0xFFFFFFFFu;
+        bool emits_fire = false;
+        bool emits_light = false;
+        int32_t ptfx_handle = 0;
     };
     std::vector<PendingTrackedSpawn> pending_day1_spawns_;
     std::vector<OwnedWreck> owned_wrecks_;
@@ -386,32 +422,53 @@ private:
     bool is_veh_c12_ready_safe(EntityGuid veh) const;
     void remove_barricade_navmesh_safe(uint32_t& navmesh_handle) const;
 
-    // v0.2.0 Container Inventory, 3D Physical Bags & Interruptible Food MVP (RE #N, R03, R04)
+    // v0.3.0 Radial Wheel, Calibrated 3D Bags, Dynamic Trunks & 3D World Prompts
     struct WorldBagProp {
         uint32_t container_id = 0;
         EntityGuid obj{};
         uint32_t spawn_req_id = 0;
         bool attached_to_hero = false;
+        bool bone_calibrated = false;
+        int32_t attached_bone_idx = 0;
         EntityGuid attached_ped{};
         BagTier tier = BagTier::Backpack;
         double elapsed_sec = 0.0;
     };
+    struct WheelSlotAction {
+        enum class Kind : int { None = 0, ContainerItem, OpenBag, OpenStash, BagWeaponSlot, ReturnToPockets, BuildItem, UpgradeSafehouse };
+        Kind kind = Kind::None;
+        uint32_t container_id = 0;
+        size_t item_index = 0;
+        int build_recipe = 0;
+    };
     InventoryEngine inventory_engine_{};
     bool inventory_open_ = false;
-    int inv_container_cursor_ = 0;
-    int inv_item_cursor_ = 0;
+    HudRenderSnapshot::WheelMode wheel_mode_ = HudRenderSnapshot::WheelMode::Pockets;
+    int wheel_selected_ = 0;
+    bool wheel_trunk_put_mode_ = false;
+    std::array<HudRenderSnapshot::WheelSector, 8> wheel_sectors_{};
+    std::array<WheelSlotAction, 8> wheel_actions_{};
+    std::string wheel_title_;
+    std::string wheel_subtitle_;
     std::string inv_status_msg_;
     bool inv_partner_nearby_ = false;
     bool inv_near_safehouse_ = false;
+    bool show_3d_backpack_ = true;
+    bool tab_opens_wheel_ = false;
+    bool save_guard_warned_once_ = false;
     std::vector<WorldBagProp> bag_props_;
     double inv_bag_sync_accum_sec_ = 1.0;
     int32_t prev_consume_hp_ = -1;
     int wreck_loot_counter_ = 0;
 
-    // RE #Q Physical Vehicle Trunk state & RE #P Live-Verified Audio SoundBank state
-    EntityGuid active_trunk_veh_{};
-    uint32_t active_trunk_container_id_ = 0;
+    // RE #Q Dynamic Vehicle Trunk state (opened by [E] on trunk -> shows 3D [I] on trunk!)
+    EntityGuid opened_trunk_veh_{};
+    uint32_t opened_trunk_container_id_ = 0;
     int32_t notif_soundbank_idx_ = -1;
+
+    // 3D World Key Prompts (refreshed at 15 Hz on script thread — ZERO bottom bars!)
+    std::vector<HudRenderSnapshot::WorldKeyPrompt> world_prompts_;
+    double prompts_refresh_accum_sec_ = 0.2;
 
     // TASK-01 Jason's House Fortification state (Tier 0..3, 30 props, generator, night lights)
     std::shared_ptr<SafehouseBridgeState> safehouse_;
@@ -517,8 +574,15 @@ private:
     void cleanup_bag_props();
     void tick_inventory_and_bags(const EntityGuid& player_ped, HeroId active_hero, double dt_seconds);
     void handle_inventory_input(UiInput ev);
+    void rebuild_wheel_sectors(HeroId active_hero);
+    void poll_wheel_mouse_selection();
+    bool try_spawn_build_recipe(const EntityGuid& player_ped, HeroId active_hero, int recipe_idx, std::string& msg_out);
+    bool try_apply_ammo_item(const EntityGuid& player_ped, uint32_t container_id, size_t item_idx, std::string& msg_out);
+    bool try_toggle_bag_weapon(const EntityGuid& player_ped, uint32_t bag_id, std::string& msg_out);
+    bool try_toggle_nearby_vehicle_trunk(const EntityGuid& player_ped);
     bool try_pickup_nearest_bag(const EntityGuid& player_ped, HeroId active_hero);
     void close_active_vehicle_trunk();
+    void collect_world_key_prompts(const EntityGuid& player_ped, HeroId active_hero);
     void play_ui_notification_sound();
     void reset_safehouse_systems();
     void tick_safehouse_systems(const EntityGuid& player_ped, double dt_seconds);
@@ -526,6 +590,8 @@ private:
     bool load_safehouse_kv(const std::string& kv);
     std::string serialize_safehouse_kv() const;
     std::string safehouse_interact_prompt() const;
+    bool get_safehouse_prompt_anchor_3d(Vec3f& out_pos, std::string& out_label) const;
+    bool try_upgrade_safehouse_from_wheel(const EntityGuid& player_ped, HeroId hero, std::string& msg_out);
     void add_safehouse_scavenged_materials(int wood, int metal, int fuel, int medkits);
     int safehouse_tier() const;
     void mirror_pause_ui_to_hud_snapshot_no_natives(const std::string& instant_notice);

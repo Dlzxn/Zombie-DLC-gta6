@@ -2110,6 +2110,8 @@ void ViseGameAdapter::mirror_pause_ui_to_hud_snapshot_no_natives(const std::stri
     hud_snap_.scorched_zombies = scorched_zombies_;
     hud_snap_.city_blackout = city_blackout_;
     hud_snap_.weather_preset = weather_preset_;
+    hud_snap_.show_3d_backpack = show_3d_backpack_;
+    hud_snap_.tab_opens_wheel = tab_opens_wheel_;
     hud_snap_.test_panel_open = test_panel_open_ && !overlay_open_ && (hud_snap_.state == MenuState::InWorld);
     if (!show_world_markers_) {
         hud_snap_.zombie_markers.clear();
@@ -2143,7 +2145,7 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
 
     auto max_idx_for_tab = [](int tab) -> int {
         if (tab == 0) return 7; // QuickSave, Save1, Save2, Load1, Load2, New1, New2, Save&Exit
-        if (tab == 1) return 5; // Markers, HUD, Scorched, Weather, Blackout, TestPanel
+        if (tab == 1) return 7; // Markers, HUD, Scorched, Weather, Blackout, TestPanel, 3D Backpack, Tab Wheel
         return 0;               // Controls reference tab
     };
 
@@ -2247,6 +2249,13 @@ void ViseGameAdapter::handle_pause_menu_key_immediate(UiInput ev, bool allow_ret
                 fsm_->press_back();
                 overlay_open_ = false;
                 release_pause_ownership();
+            } else if (cursor_index_ == 6) {
+                show_3d_backpack_ = !show_3d_backpack_;
+                inv_bag_sync_accum_sec_ = 2.0; // apply immediately on next script tick
+                instant_notice = show_3d_backpack_ ? "3D-рюкзак на спине: ВКЛ" : "3D-рюкзак на спине: ВЫКЛ";
+            } else if (cursor_index_ == 7) {
+                tab_opens_wheel_ = !tab_opens_wheel_;
+                instant_notice = tab_opens_wheel_ ? "Колесо выживания по Tab: ВКЛ" : "Колесо выживания по Tab: ВЫКЛ ([I] / [U])";
             }
         }
     }
@@ -2277,14 +2286,25 @@ void ViseGameAdapter::on_key(uint32_t vk_code, int32_t down, uint32_t modifiers)
         return;
     }
 
-    // I toggles the v0.2.0 Container Inventory & Physical Bags MVP UI in-world
-    if (!overlay_open_ && vk_code == 'I') {
+    // I (or Tab when enabled in Settings) toggles the v0.3.0 GTA VI Radial Survival Wheel
+    if (!overlay_open_ && (vk_code == 'I' || (tab_opens_wheel_ && vk_code == VK_TAB))) {
         pending_inputs_.push_back(UiInput::ToggleInventory);
         return;
     }
 
-    // Inventory MVP navigation keys (when [I] overlay is open)
+    // U opens/closes the Build Radial Wheel directly in-world
+    if (!overlay_open_ && !test_panel_open_ && vk_code == 'U') {
+        pending_inputs_.push_back(UiInput::OpenBuildWheel);
+        return;
+    }
+
+    // v0.3.0 Radial Wheel navigation keys (Mouse angle + 1..8 + Q/E tabs + Enter/T/P/X)
     if (!overlay_open_ && inventory_open_) {
+        if (vk_code >= '1' && vk_code <= '8') {
+            pending_inputs_.push_back(static_cast<UiInput>(
+                static_cast<int>(UiInput::WheelSlot1) + static_cast<int>(vk_code - '1')));
+            return;
+        }
         if (vk_code == VK_LEFT || vk_code == 'A' || vk_code == 'Q') { pending_inputs_.push_back(UiInput::Left); return; }
         if (vk_code == VK_RIGHT || vk_code == 'D' || vk_code == 'E') { pending_inputs_.push_back(UiInput::Right); return; }
         if (vk_code == VK_UP || vk_code == 'W') { pending_inputs_.push_back(UiInput::Up); return; }
@@ -2545,7 +2565,7 @@ void ViseGameAdapter::process_ui_inputs() {
             diagnostic_open_ = !diagnostic_open_;
             continue;
         }
-        if (ev == UiInput::ToggleInventory) {
+        if (ev == UiInput::ToggleInventory || ev == UiInput::OpenBuildWheel) {
             handle_inventory_input(ev);
             continue;
         }
@@ -3266,8 +3286,11 @@ void ViseGameAdapter::on_tick(double dt_seconds) {
             s_prev_blocked_saves = blocked_now;
             if (fsm_ && fsm_->state() == MenuState::InWorld) {
                 write_adapter_log("SaveGuard intercepted vanilla GTA VI save attempt (total_blocked=" +
-                                  std::to_string(blocked_now) + ") -> reminded user to save via [F6].");
-                show_zombie_subtitle("Ванильное сохранение GTA VI заблокировано SaveGuard — сохраняйте Зомби-DLC через [F6]!", 4200);
+                                  std::to_string(blocked_now) + ").");
+                if (!save_guard_warned_once_) {
+                    save_guard_warned_once_ = true;
+                    show_zombie_subtitle("SaveGuard активен — сюжетка защищена. Сохраняйте Зомби-DLC через [F6].", 3600);
+                }
             }
         }
     }
@@ -3387,20 +3410,17 @@ void ViseGameAdapter::publish_hud_snapshot() {
     s.survival_day = survival_day_;
     s.gps_target_label = gps_target_label_;
     s.safehouse_tier = safehouse_tier();
-    s.inventory_open = inventory_open_ && !overlay_open_ && (s.state == MenuState::InWorld);
-    s.inv_container_cursor = inv_container_cursor_;
-    s.inv_item_cursor = inv_item_cursor_;
-    s.inv_partner_nearby = inv_partner_nearby_;
-    s.inv_near_safehouse = inv_near_safehouse_;
-    s.inv_status_msg = inv_status_msg_;
-    if (s.inventory_open) {
-        const auto cids = inventory_engine_.accessible_containers_for_hero(cur_hero, inv_near_safehouse_, active_trunk_container_id_);
-        for (uint32_t cid : cids) {
-            if (const auto* c = inventory_engine_.find_container(cid)) {
-                s.inv_containers.push_back(*c);
-            }
-        }
-    }
+    s.world_prompts = world_prompts_;
+    s.wheel_open = inventory_open_ && !overlay_open_ && (s.state == MenuState::InWorld);
+    s.wheel_mode = wheel_mode_;
+    s.wheel_selected = wheel_selected_;
+    s.wheel_trunk_put_mode = wheel_trunk_put_mode_;
+    s.wheel_title = wheel_title_;
+    s.wheel_subtitle = wheel_subtitle_;
+    s.wheel_status = inv_status_msg_;
+    s.wheel_sectors = wheel_sectors_;
+    s.show_3d_backpack = show_3d_backpack_;
+    s.tab_opens_wheel = tab_opens_wheel_;
     const auto& ac = inventory_engine_.active_consumption();
     s.consume_active = ac.active;
     s.consume_progress = ac.progress();
@@ -3714,8 +3734,8 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                             nl > 0.7f ? 0.95f : 0.85f, nl > 0.7f ? 0.35f : 0.78f, 0.30f, 0.92f, 2.0f * sc);
             draw_str(nx + nw + 10.0f * sc, py + 47.0f * sc,
                      snap.partner_status.empty()
-                         ? std::string("[I] Сумка • [G] GPS • [F6] Меню")
-                         : (snap.partner_status + " • [I] • [F6]"),
+                         ? std::string("[I] Колесо • [U] Стройка • [F6]")
+                         : (snap.partner_status + " • [I] • [U]"),
                      12.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.82f, 0.78f, 0.92f);
 
             if (!snap.gps_target_label.empty()) {
@@ -3775,143 +3795,196 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                      11.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.72f, 0.84f, 0.78f, 0.92f, VISE_TEXT_ALIGN_CENTER);
         }
 
-        // v0.2.0 3-Column Container Inventory & Physical 3D Bags MVP Overlay ([I])
-        if (snap.inventory_open) {
-            const float iw = std::min(vw - 120.0f * sc, 940.0f * sc);
-            const float ih = std::min(vh - 140.0f * sc, 540.0f * sc);
-            const float ix = (vw - iw) * 0.5f;
-            const float iy = (vh - ih) * 0.5f;
-            draw->draw_rect(draw->ctx, ix, iy, iw, ih, 0.05f, 0.07f, 0.10f, 0.94f, 10.0f * sc);
-            if (draw->draw_rect_outline) {
-                draw->draw_rect_outline(draw->ctx, ix, iy, iw, ih, 0.28f, 0.92f, 0.54f, 0.90f, 10.0f * sc, 1.8f * sc);
-            }
-            draw_str(ix + 24.0f * sc, iy + 18.0f * sc,
-                     "ИНВЕНТАРЬ И СУМКИ  •  " + snap.active_hero_name + "  (MVP v0.2.0)",
-                     21.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.42f, 0.98f, 0.60f, 1.0f);
-            draw_str(ix + iw - 24.0f * sc, iy + 22.0f * sc,
-                     snap.inv_near_safehouse ? "Убежище рядом: Склад доступен" : "Полевой режим (склад — дома)",
-                     13.5f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.72f, 0.82f, 0.88f, 0.95f, VISE_TEXT_ALIGN_RIGHT);
-            draw->draw_rect(draw->ctx, ix + 24.0f * sc, iy + 52.0f * sc, iw - 48.0f * sc, 1.5f * sc,
-                            1.0f, 1.0f, 1.0f, 0.16f, 0.0f);
+        // v0.3.0 Native GTA VI 3D On-Object Key Icons ([E] / [I] / [N] projected directly onto objects — ZERO bottom bars!)
+        if (!snap.wheel_open && !snap.world_prompts.empty()) {
+            for (const auto& wp : snap.world_prompts) {
+                const float px = std::clamp(wp.sx * vw, 86.0f * sc, vw - 220.0f * sc);
+                const float py = std::clamp(wp.sy * vh, 64.0f * sc, vh - 86.0f * sc);
+                const float cap = 28.0f * sc;
+                const float bx = px - cap * 0.5f;
+                const float by = py - cap * 0.5f;
 
-            const float col_y = iy + 66.0f * sc;
-            const float col_h = ih - 134.0f * sc;
-            const float c1_w = 240.0f * sc;
-            const float c2_w = 340.0f * sc;
-            const float c3_w = iw - 48.0f * sc - c1_w - c2_w - 28.0f * sc;
-            const float c1_x = ix + 24.0f * sc;
-            const float c2_x = c1_x + c1_w + 14.0f * sc;
-            const float c3_x = c2_x + c2_w + 14.0f * sc;
-
-            // Column 1: Containers (Pockets, Equipped 3D Bag, Safehouse Stash)
-            draw->draw_rect(draw->ctx, c1_x, col_y, c1_w, col_h, 0.08f, 0.10f, 0.14f, 0.86f, 6.0f * sc);
-            draw_str(c1_x + 12.0f * sc, col_y + 10.0f * sc, "КОНТЕЙНЕРЫ [← / →]",
-                     12.5f * sc, VISE_TEXT_WEIGHT_BOLD, 0.62f, 0.74f, 0.82f, 0.95f);
-            const int c_sel = snap.inv_containers.empty()
-                                  ? 0
-                                  : std::clamp(snap.inv_container_cursor, 0, static_cast<int>(snap.inv_containers.size()) - 1);
-            float cy = col_y + 36.0f * sc;
-            for (int i = 0; i < static_cast<int>(snap.inv_containers.size()); ++i) {
-                const auto& c = snap.inv_containers[static_cast<size_t>(i)];
-                const bool sel = (i == c_sel);
-                draw->draw_rect(draw->ctx, c1_x + 8.0f * sc, cy, c1_w - 16.0f * sc, 56.0f * sc,
-                                sel ? 0.95f : 0.11f, sel ? 0.98f : 0.13f, sel ? 0.96f : 0.18f,
-                                sel ? 0.96f : 0.80f, 5.0f * sc);
-                draw_str(c1_x + 18.0f * sc, cy + 8.0f * sc, c.name_ru, 15.0f * sc,
-                         VISE_TEXT_WEIGHT_BOLD, sel ? 0.06f : 0.93f, sel ? 0.08f : 0.95f, sel ? 0.08f : 0.98f, 1.0f);
-                char slb[64]{};
-                std::snprintf(slb, sizeof(slb), "Слоты: %d / %d%s", c.used_slots(), c.capacity_slots,
-                              c.is_bag() ? "  •  3D Сумка" : "");
-                draw_str(c1_x + 18.0f * sc, cy + 31.0f * sc, slb, 12.5f * sc,
-                         VISE_TEXT_WEIGHT_REGULAR, sel ? 0.18f : 0.58f, sel ? 0.42f : 0.84f, sel ? 0.28f : 0.68f, 1.0f);
-                cy += 64.0f * sc;
-            }
-
-            // Column 2: Items inside selected container
-            draw->draw_rect(draw->ctx, c2_x, col_y, c2_w, col_h, 0.08f, 0.10f, 0.14f, 0.86f, 6.0f * sc);
-            draw_str(c2_x + 12.0f * sc, col_y + 10.0f * sc, "ПРЕДМЕТЫ [↑ / ↓]",
-                     12.5f * sc, VISE_TEXT_WEIGHT_BOLD, 0.62f, 0.74f, 0.82f, 0.95f);
-            const InventoryContainer* sel_c =
-                snap.inv_containers.empty() ? nullptr : &snap.inv_containers[static_cast<size_t>(c_sel)];
-            const int i_sel = (sel_c && !sel_c->items.empty())
-                                  ? std::clamp(snap.inv_item_cursor, 0, static_cast<int>(sel_c->items.size()) - 1)
-                                  : 0;
-            float iy_row = col_y + 36.0f * sc;
-            if (!sel_c || sel_c->items.empty()) {
-                draw_str(c2_x + 16.0f * sc, iy_row + 12.0f * sc, "Контейнер пуст",
-                         15.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.56f, 0.62f, 0.70f, 0.90f);
-            } else {
-                const int max_vis = std::min<int>(static_cast<int>(sel_c->items.size()), 9);
-                for (int i = 0; i < max_vis; ++i) {
-                    const auto& st = sel_c->items[static_cast<size_t>(i)];
-                    const ItemSpec sp = InventoryEngine::item_spec(st.type);
-                    const bool sel = (i == i_sel);
-                    draw->draw_rect(draw->ctx, c2_x + 8.0f * sc, iy_row, c2_w - 16.0f * sc, 36.0f * sc,
-                                    sel ? 0.20f : 0.11f, sel ? 0.52f : 0.13f, sel ? 0.34f : 0.18f,
-                                    sel ? 0.96f : 0.78f, 4.0f * sc);
-                    draw_str(c2_x + 18.0f * sc, iy_row + 9.0f * sc, sp.name_ru, 14.5f * sc,
-                             sel ? VISE_TEXT_WEIGHT_BOLD : VISE_TEXT_WEIGHT_REGULAR,
-                             0.95f, 0.97f, 0.99f, 1.0f);
-                    draw_str(c2_x + c2_w - 20.0f * sc, iy_row + 9.0f * sc, "x" + std::to_string(st.count),
-                             14.5f * sc, VISE_TEXT_WEIGHT_BOLD, 0.48f, 0.98f, 0.66f, 1.0f, VISE_TEXT_ALIGN_RIGHT);
-                    iy_row += 40.0f * sc;
+                // Crisp GTA VI keycap square directly on the 3D world object
+                draw->draw_rect(draw->ctx, bx, by, cap, cap,
+                                wp.ready ? 0.96f : 0.14f, wp.ready ? 0.98f : 0.16f, wp.ready ? 0.97f : 0.20f,
+                                wp.ready ? 0.96f : 0.82f, 5.0f * sc);
+                if (draw->draw_rect_outline) {
+                    draw->draw_rect_outline(draw->ctx, bx, by, cap, cap,
+                                            wp.ready ? 0.22f : 0.55f, wp.ready ? 0.92f : 0.60f, wp.ready ? 0.50f : 0.66f,
+                                            wp.ready ? 0.98f : 0.60f, 5.0f * sc, 1.8f * sc);
                 }
-            }
+                draw_str(px, by + 5.0f * sc, wp.key_cap, 15.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         wp.ready ? 0.05f : 0.88f, wp.ready ? 0.07f : 0.90f, wp.ready ? 0.07f : 0.94f,
+                         1.0f, VISE_TEXT_ALIGN_CENTER);
 
-            // Column 3: Item details & physical bag actions
-            draw->draw_rect(draw->ctx, c3_x, col_y, c3_w, col_h, 0.08f, 0.10f, 0.14f, 0.86f, 6.0f * sc);
-            draw_str(c3_x + 14.0f * sc, col_y + 10.0f * sc, "ДЕЙСТВИЯ",
-                     12.5f * sc, VISE_TEXT_WEIGHT_BOLD, 0.62f, 0.74f, 0.82f, 0.95f);
-            float dy = col_y + 38.0f * sc;
-            if (sel_c && !sel_c->items.empty()) {
-                const ItemSpec sp = InventoryEngine::item_spec(sel_c->items[static_cast<size_t>(i_sel)].type);
-                draw_str(c3_x + 14.0f * sc, dy, sp.name_ru, 18.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.96f, 0.99f, 1.0f, 1.0f);
-                dy += 30.0f * sc;
-                draw_str(c3_x + 14.0f * sc, dy, sp.desc_ru, 13.5f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.76f, 0.84f, 0.88f, 0.96f);
-                dy += 52.0f * sc;
-                draw_str(c3_x + 14.0f * sc, dy, "[Enter]  Использовать / Съесть", 14.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
-                         sp.consumable ? 0.44f : 0.48f, sp.consumable ? 0.98f : 0.52f, sp.consumable ? 0.62f : 0.58f, 1.0f);
-                dy += 28.0f * sc;
-                draw_str(c3_x + 14.0f * sc, dy, "[T]  Переложить в другой контейнер", 14.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
-                         0.88f, 0.92f, 0.96f, 1.0f);
-                dy += 28.0f * sc;
-                draw_str(c3_x + 14.0f * sc, dy,
-                         snap.inv_partner_nearby ? "[P]  Передать напарнику (рядом)" : "[P]  Напарник далеко (>4.5 м)",
-                         14.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
-                         snap.inv_partner_nearby ? 0.46f : 0.52f, snap.inv_partner_nearby ? 0.94f : 0.56f,
-                         snap.inv_partner_nearby ? 0.82f : 0.62f, 1.0f);
-                dy += 36.0f * sc;
-            }
-            draw_str(c3_x + 14.0f * sc, dy, "[X]  Бросить надетую сумку на землю",
-                     14.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.98f, 0.76f, 0.36f, 1.0f);
-            draw_str(c3_x + 14.0f * sc, dy + 22.0f * sc, "(Все вещи останутся внутри, подбор [E])",
-                     12.0f * sc, VISE_TEXT_WEIGHT_REGULAR, 0.68f, 0.74f, 0.80f, 0.92f);
-
-            // Footer bar
-            const float fy = iy + ih - 44.0f * sc;
-            draw->draw_rect(draw->ctx, ix + 24.0f * sc, fy - 10.0f * sc, iw - 48.0f * sc, 1.5f * sc,
-                            1.0f, 1.0f, 1.0f, 0.16f, 0.0f);
-            draw_str(ix + 24.0f * sc, fy + 2.0f * sc,
-                     "[←/→] Контейнер  •  [↑/↓] Предмет  •  [Enter] Исп.  •  [T] Перелож.  •  [P] Напарнику  •  [X] Бросить  •  [I/Esc] Закрыть",
-                     12.5f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.72f, 0.78f, 0.86f, 0.95f);
-            if (!snap.inv_status_msg.empty()) {
-                draw_str(ix + 24.0f * sc, fy - 28.0f * sc, snap.inv_status_msg, 13.5f * sc, VISE_TEXT_WEIGHT_BOLD,
-                         0.44f, 0.98f, 0.62f, 1.0f);
+                // Compact translucent label pill docked tightly beside the keycap
+                if (!wp.label.empty()) {
+                    const float lbl_w = std::clamp(static_cast<float>(wp.label.size()) * 6.8f * sc + 18.0f * sc,
+                                                   84.0f * sc, 236.0f * sc);
+                    const float lx = bx + cap + 5.0f * sc;
+                    const float ly = by + 1.0f * sc;
+                    const float lh = cap - 2.0f * sc;
+                    draw->draw_rect(draw->ctx, lx, ly, lbl_w, lh, 0.05f, 0.07f, 0.09f, wp.ready ? 0.86f : 0.68f, 4.0f * sc);
+                    if (wp.ready) {
+                        draw->draw_rect(draw->ctx, lx, ly + 3.0f * sc, 3.0f * sc, lh - 6.0f * sc,
+                                        0.24f, 0.94f, 0.52f, 0.96f, 1.5f * sc);
+                    }
+                    draw_str(lx + 9.0f * sc, ly + 5.0f * sc, wp.label, 12.5f * sc, VISE_TEXT_WEIGHT_SEMIBOLD,
+                             wp.ready ? 0.94f : 0.72f, wp.ready ? 0.97f : 0.76f, wp.ready ? 0.96f : 0.82f, 0.98f);
+                }
             }
         }
 
-        // Contextual [E] Day-1 Wreck Looting / Bag Pickup prompt (bottom-center)
-        if (!snap.interact_prompt.empty()) {
-            const float iw = 430.0f * sc;
-            const float ih = 38.0f * sc;
-            const float ix = (vw - iw) * 0.5f;
-            const float iy = vh - 132.0f * sc;
-            draw->draw_rect(draw->ctx, ix, iy, iw, ih, 0.06f, 0.11f, 0.08f, 0.90f, 6.0f * sc);
-            if (draw->draw_rect_outline) {
-                draw->draw_rect_outline(draw->ctx, ix, iy, iw, ih, 0.30f, 0.94f, 0.54f, 0.95f, 6.0f * sc, 1.5f * sc);
+        // v0.3.0 GTA VI Radial TAB Wheel (КАРМАНЫ / СУМКА / ПИЩА И МЕД / СТРОИТЕЛЬСТВО / БАГАЖНИК / СКЛАД)
+        if (snap.wheel_open) {
+            const float cx = vw * 0.5f;
+            const float cy = vh * 0.52f;
+            const float radius = 248.0f * sc;
+            const float sec_w = 156.0f * sc;
+            const float sec_h = 68.0f * sc;
+            const float hub_w = 278.0f * sc;
+            const float hub_h = 158.0f * sc;
+
+            // Subtle dark radial dim across viewport
+            draw->draw_rect(draw->ctx, 0.0f, 0.0f, vw, vh, 0.02f, 0.03f, 0.04f, 0.44f, 0.0f);
+
+            // Top Wheel Tab Strip (for main 3 tabs) OR contextual sub-wheel pill (InsideBag / VehicleTrunk / Stash)
+            const float tab_y = cy - radius - 96.0f * sc;
+            const bool is_main_tabs = (snap.wheel_mode == HudRenderSnapshot::WheelMode::Pockets ||
+                                       snap.wheel_mode == HudRenderSnapshot::WheelMode::FoodMeds ||
+                                       snap.wheel_mode == HudRenderSnapshot::WheelMode::Build);
+            if (is_main_tabs) {
+                static constexpr const char* kWheelTabs[3] = {"КАРМАНЫ", "ПИЩА И МЕД", "СТРОИТЕЛЬСТВО"};
+                const float tw = 178.0f * sc;
+                const float th = 34.0f * sc;
+                const float gap = 8.0f * sc;
+                const float total_w = 3.0f * tw + 2.0f * gap;
+                const float tx0 = cx - total_w * 0.5f;
+                const int active_tab = static_cast<int>(snap.wheel_mode);
+                for (int ti = 0; ti < 3; ++ti) {
+                    const float tx = tx0 + static_cast<float>(ti) * (tw + gap);
+                    const bool act = (ti == active_tab);
+                    draw->draw_rect(draw->ctx, tx, tab_y, tw, th,
+                                    act ? 0.96f : 0.08f, act ? 0.99f : 0.10f, act ? 0.97f : 0.14f,
+                                    act ? 0.96f : 0.84f, 5.0f * sc);
+                    if (act) {
+                        draw->draw_rect(draw->ctx, tx, tab_y + th - 3.5f * sc, tw, 3.5f * sc,
+                                        0.22f, 0.94f, 0.50f, 1.0f, 0.0f);
+                    }
+                    draw_str(tx + tw * 0.5f, tab_y + 8.0f * sc, kWheelTabs[ti], 14.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                             act ? 0.06f : 0.80f, act ? 0.08f : 0.84f, act ? 0.08f : 0.88f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+                }
+                draw_str(tx0 - 14.0f * sc, tab_y + 9.0f * sc, "[Q]", 13.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         0.62f, 0.72f, 0.78f, 0.92f, VISE_TEXT_ALIGN_RIGHT);
+                draw_str(tx0 + total_w + 14.0f * sc, tab_y + 9.0f * sc, "[E]", 13.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         0.62f, 0.72f, 0.78f, 0.92f, VISE_TEXT_ALIGN_LEFT);
+            } else {
+                const float pw = 420.0f * sc;
+                const float ph = 36.0f * sc;
+                draw->draw_rect(draw->ctx, cx - pw * 0.5f, tab_y, pw, ph, 0.07f, 0.12f, 0.10f, 0.92f, 6.0f * sc);
+                if (draw->draw_rect_outline) {
+                    draw->draw_rect_outline(draw->ctx, cx - pw * 0.5f, tab_y, pw, ph,
+                                            0.26f, 0.94f, 0.54f, 0.90f, 6.0f * sc, 1.5f * sc);
+                }
+                std::string hdr = snap.wheel_title;
+                if (snap.wheel_mode == HudRenderSnapshot::WheelMode::VehicleTrunk) {
+                    hdr += snap.wheel_trunk_put_mode ? "  •  [T] Положить в багажник" : "  •  [T] Забрать из багажника";
+                } else {
+                    hdr += "  •  [Esc] Назад в карманы";
+                }
+                draw_str(cx, tab_y + 9.0f * sc, hdr, 14.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         0.46f, 0.98f, 0.64f, 1.0f, VISE_TEXT_ALIGN_CENTER);
             }
-            draw_str(vw * 0.5f, iy + 10.0f * sc, snap.interact_prompt, 15.5f * sc, VISE_TEXT_WEIGHT_BOLD,
-                     0.88f, 0.98f, 0.91f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+
+            // Radial pointer line from center hub to currently selected sector
+            const int sel_idx = std::clamp(snap.wheel_selected, 0, 7);
+            if (draw->draw_line) {
+                const float sel_ang = static_cast<float>(sel_idx) * (2.0f * kPi / 8.0f);
+                const float lx = cx + std::sin(sel_ang) * (radius - 36.0f * sc);
+                const float ly = cy - std::cos(sel_ang) * (radius - 36.0f * sc);
+                draw->draw_line(draw->ctx, cx, cy, lx, ly, 0.30f, 0.96f, 0.56f, 0.55f, 2.5f * sc);
+            }
+
+            // 8 Radial Sectors arranged clockwise starting at 12 o'clock
+            for (int i = 0; i < 8; ++i) {
+                const auto& sec = snap.wheel_sectors[static_cast<size_t>(i)];
+                const float ang = static_cast<float>(i) * (2.0f * kPi / 8.0f);
+                const float sx = cx + std::sin(ang) * radius - sec_w * 0.5f;
+                const float sy = cy - std::cos(ang) * radius - sec_h * 0.5f;
+                const bool sel = (i == sel_idx);
+
+                const float bg_r = sel ? 0.95f : (sec.accent ? 0.08f : 0.07f);
+                const float bg_g = sel ? 0.98f : (sec.accent ? 0.16f : 0.09f);
+                const float bg_b = sel ? 0.97f : (sec.accent ? 0.13f : 0.13f);
+                const float bg_a = sel ? 0.97f : (sec.filled ? 0.90f : 0.62f);
+                draw->draw_rect(draw->ctx, sx, sy, sec_w, sec_h, bg_r, bg_g, bg_b, bg_a, 8.0f * sc);
+                if (draw->draw_rect_outline) {
+                    const float or_ = sel ? 0.22f : (sec.accent ? 0.30f : 0.42f);
+                    const float og_ = sel ? 0.94f : (sec.accent ? 0.88f : 0.48f);
+                    const float ob_ = sel ? 0.52f : (sec.accent ? 0.56f : 0.58f);
+                    const float oa_ = sel ? 1.00f : (sec.filled ? 0.65f : 0.26f);
+                    draw->draw_rect_outline(draw->ctx, sx, sy, sec_w, sec_h, or_, og_, ob_, oa_,
+                                            8.0f * sc, sel ? 2.4f * sc : 1.2f * sc);
+                }
+
+                // Slot index badge (1..8)
+                char idx_buf[4]{};
+                std::snprintf(idx_buf, sizeof(idx_buf), "%d", i + 1);
+                draw->draw_rect(draw->ctx, sx + 7.0f * sc, sy + 7.0f * sc, 20.0f * sc, 20.0f * sc,
+                                sel ? 0.08f : 0.15f, sel ? 0.14f : 0.18f, sel ? 0.11f : 0.24f, 0.92f, 4.0f * sc);
+                draw_str(sx + 17.0f * sc, sy + 9.0f * sc, idx_buf, 11.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         sel ? 0.44f : 0.72f, sel ? 0.98f : 0.80f, sel ? 0.62f : 0.88f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+
+                // Count / Cost pill on top-right
+                if (!sec.count_str.empty()) {
+                    draw_str(sx + sec_w - 9.0f * sc, sy + 9.0f * sc, sec.count_str, 12.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                             sec.available ? (sel ? 0.08f : 0.42f) : (sel ? 0.72f : 0.94f),
+                             sec.available ? (sel ? 0.48f : 0.96f) : (sel ? 0.20f : 0.44f),
+                             sec.available ? (sel ? 0.26f : 0.60f) : (sel ? 0.18f : 0.36f),
+                             1.0f, VISE_TEXT_ALIGN_RIGHT);
+                }
+
+                // Sector title
+                const float txt_a = sec.filled ? (sec.available ? 1.0f : 0.62f) : 0.42f;
+                draw_str(sx + sec_w * 0.5f, sy + 35.0f * sc, sec.filled ? sec.title : "—", 14.5f * sc,
+                         (sel || sec.accent) ? VISE_TEXT_WEIGHT_BOLD : VISE_TEXT_WEIGHT_SEMIBOLD,
+                         sel ? 0.05f : 0.94f, sel ? 0.08f : 0.96f, sel ? 0.08f : 0.98f, txt_a, VISE_TEXT_ALIGN_CENTER);
+            }
+
+            // Center Hub Info Panel
+            const float hx = cx - hub_w * 0.5f;
+            const float hy = cy - hub_h * 0.5f;
+            draw->draw_rect(draw->ctx, hx, hy, hub_w, hub_h, 0.05f, 0.07f, 0.10f, 0.94f, 12.0f * sc);
+            if (draw->draw_rect_outline) {
+                draw->draw_rect_outline(draw->ctx, hx, hy, hub_w, hub_h, 0.26f, 0.92f, 0.54f, 0.85f, 12.0f * sc, 1.8f * sc);
+            }
+            const auto& cur = snap.wheel_sectors[static_cast<size_t>(sel_idx)];
+            draw_str(cx, hy + 12.0f * sc, snap.wheel_title, 12.5f * sc, VISE_TEXT_WEIGHT_BOLD,
+                     0.44f, 0.96f, 0.62f, 0.96f, VISE_TEXT_ALIGN_CENTER);
+            draw_str(cx, hy + 30.0f * sc, snap.wheel_subtitle, 11.5f * sc, VISE_TEXT_WEIGHT_REGULAR,
+                     0.66f, 0.76f, 0.84f, 0.90f, VISE_TEXT_ALIGN_CENTER);
+            draw->draw_rect(draw->ctx, hx + 18.0f * sc, hy + 50.0f * sc, hub_w - 36.0f * sc, 1.2f * sc,
+                            1.0f, 1.0f, 1.0f, 0.16f, 0.0f);
+            draw_str(cx, hy + 59.0f * sc, cur.filled ? cur.full_name : "Свободная ячейка", 16.0f * sc,
+                     VISE_TEXT_WEIGHT_BOLD, 0.96f, 0.98f, 1.0f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+            if (!cur.desc.empty()) {
+                draw_str(cx, hy + 84.0f * sc, cur.desc, 12.0f * sc, VISE_TEXT_WEIGHT_REGULAR,
+                         0.76f, 0.84f, 0.90f, 0.94f, VISE_TEXT_ALIGN_CENTER);
+            }
+            if (!snap.wheel_status.empty()) {
+                draw_str(cx, hy + 114.0f * sc, snap.wheel_status, 12.0f * sc, VISE_TEXT_WEIGHT_BOLD,
+                         0.44f, 0.98f, 0.62f, 0.98f, VISE_TEXT_ALIGN_CENTER);
+            } else {
+                draw_str(cx, hy + 118.0f * sc,
+                         "[Enter] Выбрать  •  [T] Переложить  •  [X] Бросить сумку",
+                         11.0f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.62f, 0.70f, 0.78f, 0.92f, VISE_TEXT_ALIGN_CENTER);
+            }
+
+            // Compact bottom legend strip beneath the wheel
+            const float leg_y = cy + radius + 54.0f * sc;
+            draw_str(cx, leg_y,
+                     "Мышь / [1-8] Сектор  •  [Q / E] Вкладка  •  [Enter] Исп. / Открыть  •  [T] Сумка<->Карманы  •  [P] Напарнику  •  [I / Esc] Закрыть",
+                     12.5f * sc, VISE_TEXT_WEIGHT_SEMIBOLD, 0.78f, 0.84f, 0.90f, 0.94f, VISE_TEXT_ALIGN_CENTER);
         }
 
         // Interactive [F5] Zombie Test Panel (right side — keeps street view completely clear!)
@@ -4255,7 +4328,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                 std::string desc;
                 bool on;
             };
-            const SetRow srows[6] = {
+            const SetRow srows[8] = {
                 {"3D-маркеры над людьми", snap.show_world_markers ? "ВКЛ" : "ВЫКЛ",
                  "Показывает классы зомби (Обычный, Быстрый, Бегунок, Тяжёлый), таймер превращения и вооружённых выживших.",
                  snap.show_world_markers},
@@ -4274,23 +4347,29 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
                 {"Панель тестов зомби [F5]", "ОТКРЫТЬ",
                  "Закрывает меню и открывает компактную правую панель спавна зомби, тестов укуса и шума.",
                  true},
+                {"3D-рюкзак на спине", snap.show_3d_backpack ? "ВКЛ" : "ВЫКЛ",
+                 "Отображает 3D-рюкзак за спиной героя (автокалибровка в радианах). Отключите, если хотите скрыть модель.",
+                 snap.show_3d_backpack},
+                {"Колесо выживания по Tab", snap.tab_opens_wheel ? "ВКЛ" : "ВЫКЛ",
+                 "Позволяет открывать радиальное колесо карманов/сумки/стройки клавишей Tab (кроме [I] и [U]).",
+                 snap.tab_opens_wheel},
             };
 
             float ry = body_y;
-            const float rh = 62.0f * sc;
-            for (int i = 0; i < 6; ++i) {
+            const float rh = 52.0f * sc;
+            for (int i = 0; i < 8; ++i) {
                 const bool sel = (snap.cursor_index == i);
-                draw->draw_rect(draw->ctx, pad_x, ry, left_w, rh - 6.0f * sc,
+                draw->draw_rect(draw->ctx, pad_x, ry, left_w, rh - 5.0f * sc,
                                 sel ? 0.96f : 0.09f, sel ? 0.98f : 0.11f, sel ? 0.97f : 0.15f,
                                 sel ? 0.96f : 0.80f, 4.0f * sc);
                 if (sel) {
-                    draw->draw_rect(draw->ctx, pad_x, ry + 5.0f * sc, 5.0f * sc, rh - 16.0f * sc,
+                    draw->draw_rect(draw->ctx, pad_x, ry + 5.0f * sc, 5.0f * sc, rh - 15.0f * sc,
                                     0.22f, 0.92f, 0.50f, 1.0f, 0.0f);
                 }
-                draw_str(pad_x + 20.0f * sc, ry + 16.0f * sc, srows[i].label, 19.0f * sc,
+                draw_str(pad_x + 20.0f * sc, ry + 13.0f * sc, srows[i].label, 17.5f * sc,
                          sel ? VISE_TEXT_WEIGHT_BOLD : VISE_TEXT_WEIGHT_SEMIBOLD,
                          sel ? 0.06f : 0.94f, sel ? 0.08f : 0.96f, sel ? 0.08f : 0.98f, 1.0f);
-                draw_str(pad_x + left_w - 18.0f * sc, ry + 17.0f * sc, srows[i].val, 16.0f * sc,
+                draw_str(pad_x + left_w - 18.0f * sc, ry + 14.0f * sc, srows[i].val, 15.0f * sc,
                          VISE_TEXT_WEIGHT_BOLD,
                          srows[i].on ? (sel ? 0.08f : 0.34f) : (sel ? 0.45f : 0.60f),
                          srows[i].on ? (sel ? 0.52f : 0.95f) : (sel ? 0.45f : 0.64f),
@@ -4300,7 +4379,7 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             }
 
             // Right preview card for active setting
-            const int si = std::clamp(snap.cursor_index, 0, 5);
+            const int si = std::clamp(snap.cursor_index, 0, 7);
             draw->draw_rect(draw->ctx, right_x, body_y, right_w, body_h, 0.07f, 0.09f, 0.12f, 0.88f, 6.0f * sc);
             const float ban_h = std::min(240.0f * sc, body_h * 0.42f);
             if (preview_canvas_id != 0) {
@@ -4316,19 +4395,19 @@ void ViseGameAdapter::on_hud(const vise_draw_api_v1* draw) {
             draw_str(pad_x + 32.0f * sc, body_y + 24.0f * sc, "УПРАВЛЕНИЕ ЗОМБИ-DLC",
                      26.0f * sc, VISE_TEXT_WEIGHT_BOLD, 0.42f, 0.96f, 0.58f, 1.0f);
             static constexpr const char* kKeys[13][2] = {
-                {"[I]", "Инвентарь и 3D-сумки MVP: карманы, рюкзак, склад убежища, прерываемая еда, передача [P], сброс [X]"},
-                {"[H]", "Использовать аптечку — обнуляет зелёную шкалу укусов, лечит HP и выносливость"},
-                {"[E]", "Подобрать брошенную 3D-сумку или обыскать машину Дня 1 (еда, аптечка, канистра, броня, сумки)"},
+                {"[I]", "Радиальное колесо выживания: Карманы -> Сумка (с 1 слотом оружия!) -> Пища и Мед -> Стройка"},
+                {"[U]", "Сразу открыть радиальное колесо СТРОИТЕЛЬСТВА (баррикады, костёр, фонарь, апгрейд Дома Джейсона)"},
+                {"[E]", "3D-взаимодействие на объектах: открыть багажник, укрепить Дом Джейсона, подобрать сумку, обыскать авто"},
+                {"[I] у авто", "После [E] на багажнике на нём появится 3D [I] — колесо предметов багажника ([Enter] забрать, [T] положить)"},
+                {"[Enter]", "В колесе: применить патроны к стволу в руках, съесть/выпить, открыть сумку, убрать/достать 1 оружие, построить"},
+                {"[H]", "Быстро использовать аптечку — обнуляет зелёную шкалу укусов, лечит HP и выносливость"},
                 {"[R]", "В машине: заправить бак (+45%) и починить двигатель и шины из канистры/ремкомплекта"},
                 {"[G]", "GPS-маршрут к ближайшему POI Леониды (Убежище -> Больница -> 24/7 -> Полиция/Оружие)"},
-                {"[N]", "Внутри убежища: поспать 8 часов (восстановить силы, переждать ночь и сохранить мир)"},
-                {"[F7]", "Переключить активного героя (Джейсон <-> Люсия); прошлый герой становится напарником"},
-                {"[B]", "Команда напарнику: «Охранять позицию» <-> «Следовать за мной»"},
-                {"[K]", "Поставить 3D-баррикаду с блокировкой навмеша (до 6 штук)"},
+                {"[N]", "У дома Джейсона (3D [N]): поспать 8 часов, восстановить силы, переждать ночь и сохранить мир"},
+                {"[F7] / [B]", "[F7] Переключить героя (Джейсон <-> Люсия) • [B] Напарник: «Охранять позицию» <-> «Следовать»"},
                 {"[L]", "Запереть или отпереть ближайшую дверь убежища / магазина 24/7"},
                 {"[F5]", "Открыть / закрыть интерактивную панель тестов зомби"},
-                {"[F6]", "Открыть / закрыть это меню сохранений и настроек Зомби-DLC"},
-                {"[F8]", "Диагностическая телеметрия и дамп клипсетов в vise.log"},
+                {"[F6] / [F8]", "[F6] Меню сохранений, настроек (Tab-колесо, 3D-рюкзак) • [F8] Диагностика"},
             };
             float ky = body_y + 62.0f * sc;
             for (int i = 0; i < 13; ++i) {

@@ -279,6 +279,8 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
 
     if (!safehouse_) {
         safehouse_ = std::make_shared<SafehouseBridgeState>();
+        // Give starter materials matching InventoryEngine (4 wood, 2 metal total) so Tier 0->1 is immediately buildable at Jason's House!
+        safehouse_->engine.add_scavenged_materials(2, 1, 0, 0);
     }
     SafehouseBridgeState& st = *safehouse_;
     SafehouseFortificationEngine& eng = st.engine;
@@ -951,12 +953,98 @@ void ViseGameAdapter::tick_safehouse_systems(const EntityGuid& player_ped, doubl
 void ViseGameAdapter::add_safehouse_scavenged_materials(int wood, int metal, int fuel, int medkits) {
     if (!safehouse_) {
         safehouse_ = std::make_shared<SafehouseBridgeState>();
+        // Give starter materials matching InventoryEngine (4 wood, 2 metal total) so Tier 0->1 is immediately buildable at Jason's House!
+        safehouse_->engine.add_scavenged_materials(2, 1, 0, 0);
     }
     safehouse_->engine.add_scavenged_materials(wood, metal, fuel, medkits);
 }
 
 int ViseGameAdapter::safehouse_tier() const {
     return safehouse_ ? static_cast<int>(safehouse_->engine.state().tier) : 0;
+}
+
+bool ViseGameAdapter::get_safehouse_prompt_anchor_3d(Vec3f& out_pos, std::string& out_label) const {
+    if (!safehouse_) return false;
+    const SafehouseFortificationEngine& eng = safehouse_->engine;
+    // Prefer active StorageCrate position on Tier 1+, or yard anchor on Tier 0
+    SafehouseVec3 anchor = eng.config().anchor;
+    if (eng.state().tier >= SafehouseTier::Tier1) {
+        for (uint32_t i = 0; i < eng.segment_count(); ++i) {
+            const SafehouseSegmentState& seg = eng.segments()[i];
+            if (seg.role == SafehousePropRole::StorageCrate && safehouse_->props[i].entity_live) {
+                anchor = safehouse_->props[i].resolved_pos;
+                break;
+            }
+        }
+    }
+    out_pos = {anchor.x, anchor.y, anchor.z + 1.05f};
+    const int t = static_cast<int>(eng.state().tier);
+    if (!safehouse_->last_prompt.empty()) {
+        out_label = safehouse_->last_prompt;
+    } else if (t < 3) {
+        const auto c = SafehouseFortificationEngine::upgrade_cost(static_cast<SafehouseTier>(t + 1));
+        char buf[128]{};
+        std::snprintf(buf, sizeof(buf), "Дом Джейсона (T%d->T%d: %d дер/%d мет)", t, t + 1, c.wood_scrap, c.metal_scrap);
+        out_label = buf;
+    } else {
+        out_label = "Крепость Key Lento (Tier 3)";
+    }
+    return true;
+}
+
+bool ViseGameAdapter::try_upgrade_safehouse_from_wheel(const EntityGuid& player_ped, HeroId hero, std::string& msg_out) {
+    if (!safehouse_) {
+        safehouse_ = std::make_shared<SafehouseBridgeState>();
+        safehouse_->engine.add_scavenged_materials(2, 1, 0, 0);
+    }
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    if (!native_get_entity_coords(player_ped, px, py, pz)) return false;
+
+    SafehouseFortificationEngine& eng = safehouse_->engine;
+    const int cur_t = static_cast<int>(eng.state().tier);
+    if (cur_t >= 3) {
+        msg_out = "Дом Джейсона уже укреплён до максимума (Tier 3)!";
+        return false;
+    }
+    const float dist = SafehouseFortificationEngine::distance_2d({px, py, pz}, eng.config().anchor);
+    if (dist > 32.0f) {
+        msg_out = "Подойдите ближе к Дому Джейсона (<= 32 м), чтобы строить укрепления базы!";
+        return false;
+    }
+
+    const SafehouseTier next = static_cast<SafehouseTier>(cur_t + 1);
+    const SafehouseCost cost = SafehouseFortificationEngine::upgrade_cost(next);
+    // Sync materials from player InventoryEngine if safehouse reserves are short!
+    const int need_w = std::max(0, cost.wood_scrap - eng.state().resources.wood_scrap);
+    const int need_m = std::max(0, cost.metal_scrap - eng.state().resources.metal_scrap);
+    if (need_w > 0 || need_m > 0) {
+        if (inventory_engine_.spend_hero_materials(hero, need_w, need_m)) {
+            eng.add_scavenged_materials(need_w, need_m, 0, 0);
+        }
+    }
+
+    // Use anchor position when within 32m so wheel upgrade works anywhere in the yard!
+    const SafehouseVec3 use_pos = (dist <= 7.5f) ? SafehouseVec3{px, py, pz} : eng.config().anchor;
+    std::vector<SafehouseCommand> cmds;
+    const bool ok = eng.try_upgrade_tier(next, use_pos, cmds);
+    for (const auto& cmd : cmds) {
+        if (cmd.kind == SafehouseCommandKind::ShowSubtitle) {
+            msg_out = cmd.text;
+            show_zombie_subtitle(cmd.text, 3400);
+        }
+    }
+    if (ok) {
+        play_ui_notification_sound();
+        if (msg_out.empty()) {
+            msg_out = "Дом Джейсона улучшен до Tier " + std::to_string(cur_t + 1) + "!";
+        }
+    } else if (msg_out.empty()) {
+        char buf[128]{};
+        std::snprintf(buf, sizeof(buf), "Не хватает ресурсов для Tier %d (нужно %d дер., %d мет., %d кан.)",
+                      cur_t + 1, cost.wood_scrap, cost.metal_scrap, cost.fuel_cans);
+        msg_out = buf;
+    }
+    return ok;
 }
 
 } // namespace zm
