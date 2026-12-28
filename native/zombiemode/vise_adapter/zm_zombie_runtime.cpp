@@ -2399,6 +2399,21 @@ void ViseGameAdapter::tick_zombie_outbreak(double dt_seconds) {
                         ma.return_count >= 1 && (ma.returns[0] & 0xFFULL) != 0;
                 }
 
+                // 5-second throttled diagnostic log ONLY when a zombie is within 3.0m so vise.log reveals exact hit telemetry!
+                if (live_d <= 3.0f) {
+                    const uint64_t now_diag = GetTickCount64();
+                    if (now_diag - last_bite_diag_ms_ >= 5000u) {
+                        last_bite_diag_ms_ = now_diag;
+                        write_adapter_log(
+                            "BiteDiag: z_dist=" + std::to_string(live_d) +
+                            " hp=" + std::to_string(cur_hero_hp) + "/" + std::to_string(prev_hero_hp_) +
+                            " has_dmg=" + std::to_string(damaged_by_z ? 1 : 0) +
+                            " last_dmg=" + std::to_string(last_dmg_match ? 1 : 0) +
+                            " melee=" + std::to_string(active_melee_strike ? 1 : 0) +
+                            " inf=" + std::to_string(zombie_engine_.hero_infection_pct(active_hero)));
+                    }
+                }
+
                 if (damaged_by_z || last_dmg_match || hp_hit_by_z || active_melee_strike) {
                     const char* via = damaged_by_z ? "HAS_DAMAGED"
                                     : last_dmg_match ? "LAST_DMG_ENT"

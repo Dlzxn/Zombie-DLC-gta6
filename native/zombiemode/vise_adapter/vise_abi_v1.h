@@ -363,6 +363,15 @@ inline constexpr uint64_t PLAYER_REMOVE_ALL_BLOCKING_SPHERES = 0xC450180DA3DD9F1
 inline constexpr uint64_t PLAYER_SET_GAMEPLAY_RESTRICTED     = 0x8157FC4FAB4EF884ULL; // (i32 playerIdx, b restricted) -> void
 inline constexpr uint64_t PED_SET_MAX_MOVE_BLEND_RATIO       = 0xBD882D146BFE0D2DULL; // (Ped(2), f32 ratio) -> void (Sprint Indoors!)
 
+// Verified GTA VI 1.0.2.1 Native World Interaction Prompts (VISE prompt_helpers.luau & natives.1.0.2.1.json!)
+inline constexpr uint64_t PLAYER_REGISTER_STANDALONE_INTERACTION   = 0x80354D9FD1E3C19FULL; // (i32 def, v3, Ent(2), v3, b, b, i32, b) -> i32 id
+inline constexpr uint64_t PLAYER_GRANT_INTERACTION                 = 0x1E2183CFA8476A5BULL; // (i32 id) -> void
+inline constexpr uint64_t PLAYER_GET_HAS_INTERACTION_COMPLETED     = 0xBBCAC00C33D6CC3CULL; // (i32 id) -> b
+inline constexpr uint64_t PLAYER_UNREGISTER_STANDALONE_INTERACTION = 0x00F6E2618E1D85F7ULL; // (i32 id) -> void
+inline constexpr uint64_t PLAYER_IS_INTERACTION_VALID              = 0xBF3072E0CFFAE89EULL; // (i32 id) -> b (PLAYER::IS_PLAYER_CONTROL_ON)
+inline constexpr uint64_t VISE_SET_INTERACTION_PROMPT_TEXT         = 0x5649534549505431ULL; // (i32 id, const char* utf8) -> void ("VISEIPT1")
+inline constexpr uint32_t INTERACTION_DEF_PRESS                    = 0x86466347u;           // Standard GTA VI press prompt definition (1.0.2.1)
+
 // Verified GTA VI 1.0.2.1 Zombie Visual natives & damagePack runtime table (RE Report #A)
 inline constexpr uint64_t PED_SET_OUTFIT_DIRT_LEVEL          = 0x93CA7214A2F6FBF2ULL; // (Ped(2), f32 0..1) -> void (NULL-safe!)
 inline constexpr uint64_t PED_SET_OUTFIT_WETNESS_LEVEL       = 0xF035151831499B64ULL; // (Ped(2), f32 0..1) -> void (NULL-safe!)

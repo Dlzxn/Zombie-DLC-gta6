@@ -300,6 +300,7 @@ void ViseGameAdapter::reset_survival_world_systems() {
     clear_active_gps_poi();
     cleanup_day1_wrecks_and_barricades();
     cleanup_bag_props();
+    cleanup_native_interaction_prompts();
     close_active_vehicle_trunk();
     reset_safehouse_systems();
     if (notif_soundbank_idx_ >= 0 && natives_capable_) {
@@ -1854,17 +1855,11 @@ void ViseGameAdapter::tick_survival_world_systems(const EntityGuid& player_ped, 
     // 6. TASK-01 Jason's House 3-Tier Fortification tick (30 props, generator, night dynamic lights!)
     tick_safehouse_systems(player_ped, dt_seconds);
 
-    // 7. v0.3.0 Native-style 3D World Prompts (projected directly onto objects/trunks/bags at 15 Hz — ZERO bottom bar!)
-    prompts_refresh_accum_sec_ += dt_seconds;
-    if (prompts_refresh_accum_sec_ >= 0.066) {
-        prompts_refresh_accum_sec_ = 0.0;
-        collect_world_key_prompts(player_ped, active_hero);
-    }
-    if (inventory_open_) {
-        poll_wheel_mouse_selection();
-        rebuild_wheel_sectors(active_hero);
-    }
-    interact_prompt_text_.clear(); // v0.3.0: No bottom prompt bar — all prompts are 3D on objects!
+    // 7. ADR-002 Native GTA VI World Prompts (built-in story-mode interaction engine — ZERO custom HUD!)
+    collect_world_key_prompts(player_ped, active_hero);
+    inventory_open_ = false; // ADR-002: Custom homemade wheel removed pending RE-2 native TAB-wheel integration
+    world_prompts_.clear();
+    interact_prompt_text_.clear();
 }
 
 namespace {
@@ -2021,90 +2016,208 @@ bool ViseGameAdapter::try_toggle_nearby_vehicle_trunk(const EntityGuid& player_p
     return true;
 }
 
-void ViseGameAdapter::collect_world_key_prompts(const EntityGuid& player_ped, HeroId /*active_hero*/) {
+void ViseGameAdapter::cleanup_native_interaction_prompts() {
+    auto rm = [&](NativePromptSlot& s) {
+        if (s.id != 0 && natives_capable_) {
+            vise_native_ctx_v1 chk{};
+            chk.arg_count = 1;
+            chk.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(s.id));
+            if (invoke_native_checked(vise_natives_1021::PLAYER_IS_INTERACTION_VALID, chk) &&
+                chk.return_count >= 1 && (chk.returns[0] & 0xFFULL) != 0) {
+                vise_native_ctx_v1 un{};
+                un.arg_count = 1;
+                un.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(s.id));
+                invoke_native_checked(vise_natives_1021::PLAYER_UNREGISTER_STANDALONE_INTERACTION, un);
+            }
+        }
+        s = {};
+    };
+    rm(native_prompt_bag_);
+    rm(native_prompt_wreck_);
+    rm(native_prompt_trunk_);
+    rm(native_prompt_safehouse_);
+    rm(native_prompt_sleep_);
+}
+
+void ViseGameAdapter::collect_world_key_prompts(const EntityGuid& player_ped, HeroId active_hero) {
+    // ADR-002 Native-Only UI: ZERO custom VISE keycaps!
+    // Uses GTA VI's OWN built-in world interaction prompts (PLAYER::_REGISTER_STANDALONE_INTERACTION)!
     world_prompts_.clear();
-    if (!natives_capable_ || !fsm_ || fsm_->state() != MenuState::InWorld || overlay_open_ || inventory_open_) return;
+    if (!natives_capable_ || !fsm_ || fsm_->state() != MenuState::InWorld || overlay_open_) {
+        cleanup_native_interaction_prompts();
+        return;
+    }
 
     float px = 0.0f, py = 0.0f, pz = 0.0f;
     if (!native_get_entity_coords(player_ped, px, py, pz)) return;
     const Vec3f ppos{px, py, pz};
     const bool in_veh = native_is_ped_in_any_vehicle(player_ped);
 
-    auto project_prompt = [&](float wx, float wy, float wz, const char* key_cap, const std::string& label, float dist, float ready_d) {
-        if (world_prompts_.size() >= 6u) return;
-        float sx = 0.0f, sy = 0.0f;
-        vise_native_ctx_v1 w2s{};
-        w2s.arg_count = 4;
-        w2s.args[0] = pack_xy_sw(wx, wy);
-        w2s.args[1] = f32_to_cell_sw(wz);
-        w2s.args[2] = reinterpret_cast<uint64_t>(&sx);
-        w2s.args[3] = reinterpret_cast<uint64_t>(&sy);
-        if (invoke_native_checked(vise_natives_1021::GRAPHICS_WORLD_TO_SCREEN, w2s) &&
-            w2s.return_count >= 1 && (w2s.returns[0] & 0xFFULL) != 0 &&
-            sx >= 0.04f && sx <= 0.96f && sy >= 0.05f && sy <= 0.92f) {
-            world_prompts_.push_back({sx, sy, key_cap, label, dist, dist <= ready_d});
+    auto remove_slot = [&](NativePromptSlot& s) {
+        if (s.id != 0) {
+            vise_native_ctx_v1 chk{};
+            chk.arg_count = 1;
+            chk.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(s.id));
+            if (invoke_native_checked(vise_natives_1021::PLAYER_IS_INTERACTION_VALID, chk) &&
+                chk.return_count >= 1 && (chk.returns[0] & 0xFFULL) != 0) {
+                vise_native_ctx_v1 un{};
+                un.arg_count = 1;
+                un.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(s.id));
+                invoke_native_checked(vise_natives_1021::PLAYER_UNREGISTER_STANDALONE_INTERACTION, un);
+            }
         }
+        s = {};
     };
 
-    auto get_veh_trunk_world = [&](EntityGuid veh, Vec3f& out_w) -> bool {
-        // RE Report #Q [PROVEN]: ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS (4 cells, returns Vec3 16B)
-        vise_native_ctx_v1 off{};
-        off.arg_count = 4;
-        off.args[0] = veh.lo; off.args[1] = veh.hi;
-        off.args[2] = pack_xy_sw(0.0f, -2.25f);
-        off.args[3] = f32_to_cell_sw(0.68f);
-        if (invoke_native_checked(vise_natives_1021::ENTITY_GET_OFFSET_IN_WORLD_COORDS, off) && off.return_count >= 2) {
-            uint32_t bx = static_cast<uint32_t>(off.returns[0] & 0xFFFFFFFFULL);
-            uint32_t by = static_cast<uint32_t>((off.returns[0] >> 32u) & 0xFFFFFFFFULL);
-            uint32_t bz = static_cast<uint32_t>(off.returns[1] & 0xFFFFFFFFULL);
-            std::memcpy(&out_w.x, &bx, sizeof(float));
-            std::memcpy(&out_w.y, &by, sizeof(float));
-            std::memcpy(&out_w.z, &bz, sizeof(float));
-            return std::isfinite(out_w.x) && std::isfinite(out_w.y) && std::isfinite(out_w.z);
+    auto sync_slot = [&](NativePromptSlot& s, bool active, bool use_ent, EntityGuid ent,
+                         Vec3f pos_or_off, const std::string& label) -> bool {
+        if (!active) {
+            if (s.id != 0) remove_slot(s);
+            return false;
         }
-        return false;
+        bool need_recreate = (s.id == 0);
+        if (!need_recreate) {
+            vise_native_ctx_v1 chk{};
+            chk.arg_count = 1;
+            chk.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(s.id));
+            const bool alive = invoke_native_checked(vise_natives_1021::PLAYER_IS_INTERACTION_VALID, chk) &&
+                               chk.return_count >= 1 && (chk.returns[0] & 0xFFULL) != 0;
+            if (!alive || s.use_entity != use_ent ||
+                (use_ent && s.attached_ent != ent) ||
+                (!use_ent && ZombieOutbreakEngine::distance_3d(s.world_pos, pos_or_off) > 0.75f)) {
+                remove_slot(s);
+                need_recreate = true;
+            }
+        }
+        if (need_recreate) {
+            // Exact VISE prompt_helpers.luau ABI (11 cells: i32 def, v3 pos, h ent, v3 off, b offFlag, b false, i32 0, b false -> i32 id)
+            vise_native_ctx_v1 reg{};
+            reg.arg_count = 11;
+            reg.args[0] = vise_natives_1021::INTERACTION_DEF_PRESS;
+            if (use_ent) {
+                const bool has_off = (std::fabs(pos_or_off.x) > 0.01f || std::fabs(pos_or_off.y) > 0.01f || std::fabs(pos_or_off.z) > 0.01f);
+                reg.args[1] = pack_xy_sw(0.0f, 0.0f);
+                reg.args[2] = f32_to_cell_sw(0.0f);
+                reg.args[3] = ent.lo;
+                reg.args[4] = ent.hi;
+                reg.args[5] = pack_xy_sw(pos_or_off.x, pos_or_off.y);
+                reg.args[6] = f32_to_cell_sw(pos_or_off.z);
+                reg.args[7] = has_off ? 1 : 0;
+            } else {
+                reg.args[1] = pack_xy_sw(pos_or_off.x, pos_or_off.y);
+                reg.args[2] = f32_to_cell_sw(pos_or_off.z);
+                reg.args[3] = 0;
+                reg.args[4] = 0;
+                reg.args[5] = pack_xy_sw(0.0f, 0.0f);
+                reg.args[6] = f32_to_cell_sw(0.0f);
+                reg.args[7] = 0;
+            }
+            reg.args[8] = 0;
+            reg.args[9] = 0;
+            reg.args[10] = 0;
+            if (!invoke_native_checked(vise_natives_1021::PLAYER_REGISTER_STANDALONE_INTERACTION, reg) ||
+                reg.return_count < 1) {
+                return false;
+            }
+            const int32_t new_id = static_cast<int32_t>(reg.returns[0] & 0xFFFFFFFFULL);
+            if (new_id == 0) return false;
+
+            // Set native prompt label via VISE::_SET_INTERACTION_PROMPT_TEXT ("" leaves native story-mode button icon only!)
+            vise_native_ctx_v1 st{};
+            st.arg_count = 2;
+            st.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(new_id));
+            st.args[1] = reinterpret_cast<uint64_t>(label.c_str());
+            invoke_native_checked(vise_natives_1021::VISE_SET_INTERACTION_PROMPT_TEXT, st);
+
+            vise_native_ctx_v1 gr{};
+            gr.arg_count = 1;
+            gr.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(new_id));
+            invoke_native_checked(vise_natives_1021::PLAYER_GRANT_INTERACTION, gr);
+
+            s.id = new_id;
+            s.use_entity = use_ent;
+            s.attached_ent = ent;
+            s.world_pos = pos_or_off;
+            s.text = label;
+            s.was_pressed = false;
+        } else if (s.text != label) {
+            vise_native_ctx_v1 st{};
+            st.arg_count = 2;
+            st.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(s.id));
+            st.args[1] = reinterpret_cast<uint64_t>(label.c_str());
+            invoke_native_checked(vise_natives_1021::VISE_SET_INTERACTION_PROMPT_TEXT, st);
+            s.text = label;
+        }
+
+        vise_native_ctx_v1 cp{};
+        cp.arg_count = 1;
+        cp.args[0] = static_cast<uint64_t>(static_cast<uint32_t>(s.id));
+        const bool now = invoke_native_checked(vise_natives_1021::PLAYER_GET_HAS_INTERACTION_COMPLETED, cp) &&
+                         cp.return_count >= 1 && (cp.returns[0] & 0xFFULL) != 0;
+        const bool fired = (now && !s.was_pressed);
+        s.was_pressed = now;
+        return fired;
     };
 
-    // 1. TASK-01 Jason's House Fortification Workbench 3D [E] Prompt (visible up to 14m!)
-    if (!in_veh) {
-        Vec3f sh_pos{};
-        std::string sh_lbl;
-        if (get_safehouse_prompt_anchor_3d(sh_pos, sh_lbl)) {
-            const float d = ZombieOutbreakEngine::distance_3d(ppos, sh_pos);
-            if (d <= 14.0f) {
-                project_prompt(sh_pos.x, sh_pos.y, sh_pos.z, "E", sh_lbl, d, 8.0f);
+    // 1. Native GTA VI story-mode prompt directly on nearest dropped 3D physical bag (button icon only, just like story mode!)
+    {
+        bool bag_ok = false;
+        bool bag_use_ent = false;
+        EntityGuid bag_ent{};
+        Vec3f bag_pos{};
+        std::string bag_lbl;
+        if (!in_veh) {
+            double best_d = 6.5;
+            const uint32_t near_bag = inventory_engine_.find_nearest_dropped_bag(px, py, pz, best_d, &best_d);
+            if (near_bag != 0) {
+                if (const auto* bc = inventory_engine_.find_container(near_bag)) {
+                    bag_ok = true;
+                    // ADR-002: Empty string leaves GTA VI's authentic built-in story-mode button icon ONLY!
+                    bag_lbl.clear();
+                    bag_pos = {static_cast<float>(bc->world_x), static_cast<float>(bc->world_y), static_cast<float>(bc->world_z) + 0.35f};
+                    for (const auto& bp : bag_props_) {
+                        if (bp.container_id == near_bag && !bp.attached_to_hero && bp.obj.valid() && native_does_entity_exist(bp.obj)) {
+                            bag_use_ent = true;
+                            bag_ent = bp.obj;
+                            bag_pos = {0.0f, 0.0f, 0.35f};
+                            break;
+                        }
+                    }
+                }
             }
+        }
+        if (sync_slot(native_prompt_bag_, bag_ok, bag_use_ent, bag_ent, bag_pos, bag_lbl)) {
+            remove_slot(native_prompt_bag_);
+            (void)try_pickup_nearest_bag(player_ped, active_hero);
         }
     }
 
-    // 2. Dropped 3D Physical Bags on the ground -> 3D [E] right on the bag!
-    if (!in_veh) {
-        for (const auto& c : inventory_engine_.containers()) {
-            if (c.location != ContainerLocation::DroppedInWorld || !c.is_bag()) continue;
-            const Vec3f bp{static_cast<float>(c.world_x), static_cast<float>(c.world_y), static_cast<float>(c.world_z)};
-            const float d = ZombieOutbreakEngine::distance_3d(ppos, bp);
-            if (d <= 7.0f) {
-                project_prompt(bp.x, bp.y, bp.z + 0.45f, "E", "Взять: " + c.name_ru, d, 2.8f);
+    // 2. Native GTA VI prompt on nearest unlooted Day-1 wreck
+    {
+        bool w_ok = false;
+        EntityGuid w_ent{};
+        std::string w_lbl;
+        if (!in_veh) {
+            float best_d = 6.5f;
+            for (const auto& w : owned_wrecks_) {
+                if (w.looted || !native_does_entity_exist(w.veh)) continue;
+                const float d = ZombieOutbreakEngine::distance_3d(ppos, w.pos);
+                if (d < best_d) {
+                    best_d = d;
+                    w_ok = true;
+                    w_ent = w.veh;
+                    w_lbl = w.is_emergency ? "Обыскать спецтранспорт" : "Обыскать";
+                }
             }
+        }
+        if (sync_slot(native_prompt_wreck_, w_ok, true, w_ent, {0.0f, -2.15f, 0.55f}, w_lbl)) {
+            remove_slot(native_prompt_wreck_);
+            handle_loot_nearby_wreck();
         }
     }
 
-    // 3. Unlooted Day-1 Wrecks -> 3D [E] right on the trunk!
-    if (!in_veh) {
-        for (const auto& w : owned_wrecks_) {
-            if (w.looted || !native_does_entity_exist(w.veh)) continue;
-            const float d = ZombieOutbreakEngine::distance_3d(ppos, w.pos);
-            if (d <= 7.5f) {
-                Vec3f tw = {w.pos.x, w.pos.y, w.pos.z + 1.0f};
-                (void)get_veh_trunk_world(w.veh, tw);
-                project_prompt(tw.x, tw.y, tw.z + 0.25f, "E", w.is_emergency ? "Обыскать спецтранспорт" : "Обыскать", d, 4.2f);
-            }
-        }
-    }
-
-    // 4. Dynamic Vehicle Trunk 3D Prompt: Closed -> [E] Открыть багажник; Opened -> [I] Багажник!
-    if (!in_veh) {
-        // Auto-clear opened trunk handle if player walked away > 14m or vehicle despawned
+    // 3. Native GTA VI prompt on nearest car trunk (open/close boot dynamically)
+    {
         if (opened_trunk_veh_.valid()) {
             float vx = 0.0f, vy = 0.0f, vz = 0.0f;
             if (!native_does_entity_exist(opened_trunk_veh_) ||
@@ -2114,62 +2227,79 @@ void ViseGameAdapter::collect_world_key_prompts(const EntityGuid& player_ped, He
                 opened_trunk_container_id_ = 0;
             }
         }
-
-        if (opened_trunk_veh_.valid()) {
-            Vec3f tw{};
-            if (get_veh_trunk_world(opened_trunk_veh_, tw)) {
-                const float d = ZombieOutbreakEngine::distance_3d(ppos, tw);
-                if (d <= 6.5f) {
-                    project_prompt(tw.x, tw.y, tw.z + 0.25f, "I", "Багажник", d, 3.8f);
-                }
-            }
-        } else {
-            uint64_t out_ptr = 0;
-            vise_native_ctx_v1 gnv{};
-            gnv.arg_count = 3;
-            gnv.args[0] = player_ped.lo; gnv.args[1] = player_ped.hi;
-            gnv.args[2] = reinterpret_cast<uint64_t>(&out_ptr);
-            if (invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) && out_ptr >= 0x10000ULL) {
-                uint64_t pairs[32]{};
-                const int cnt = seh_copy_nearby_vehicles_sw(out_ptr, pairs, 16);
-                EntityGuid best_v{};
-                Vec3f best_tw{};
-                float best_d = 6.0f;
-                for (int i = 0; i < cnt; ++i) {
-                    const EntityGuid cand{pairs[i * 2 + 0], pairs[i * 2 + 1]};
-                    if (!cand.valid() || !native_does_entity_exist(cand)) continue;
-                    // Skip unlooted Day-1 wrecks (already shown above)
-                    bool is_unlooted_wreck = false;
-                    for (const auto& w : owned_wrecks_) {
-                        if (!w.looted && w.veh == cand) { is_unlooted_wreck = true; break; }
+        bool t_ok = false;
+        EntityGuid t_ent{};
+        std::string t_lbl;
+        if (!in_veh) {
+            if (opened_trunk_veh_.valid()) {
+                t_ok = true;
+                t_ent = opened_trunk_veh_;
+                t_lbl = "Закрыть багажник";
+            } else {
+                uint64_t out_ptr = 0;
+                vise_native_ctx_v1 gnv{};
+                gnv.arg_count = 3;
+                gnv.args[0] = player_ped.lo; gnv.args[1] = player_ped.hi;
+                gnv.args[2] = reinterpret_cast<uint64_t>(&out_ptr);
+                if (invoke_native_checked(vise_natives_1021::PED_GET_PED_NEARBY_VEHICLES, gnv) && out_ptr >= 0x10000ULL) {
+                    uint64_t pairs[32]{};
+                    const int cnt = seh_copy_nearby_vehicles_sw(out_ptr, pairs, 16);
+                    float best_d = 5.5f;
+                    for (int i = 0; i < cnt; ++i) {
+                        const EntityGuid cand{pairs[i * 2 + 0], pairs[i * 2 + 1]};
+                        if (!cand.valid() || !native_does_entity_exist(cand)) continue;
+                        bool is_unlooted_wreck = false;
+                        for (const auto& w : owned_wrecks_) {
+                            if (!w.looted && w.veh == cand) { is_unlooted_wreck = true; break; }
+                        }
+                        if (is_unlooted_wreck) continue;
+                        vise_native_ctx_v1 hd{};
+                        hd.arg_count = 3;
+                        hd.args[0] = cand.lo; hd.args[1] = cand.hi; hd.args[2] = 5;
+                        if (!invoke_native_checked(vise_natives_1021::VEH_DOES_VEHICLE_HAVE_DOOR, hd) ||
+                            hd.return_count < 1 || (hd.returns[0] & 0xFFULL) == 0) {
+                            continue;
+                        }
+                        float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+                        if (!native_get_entity_coords(cand, vx, vy, vz)) continue;
+                        const float d = ZombieOutbreakEngine::distance_3d(ppos, {vx, vy, vz});
+                        if (d < best_d) {
+                            best_d = d;
+                            t_ok = true;
+                            t_ent = cand;
+                            t_lbl = "Багажник";
+                        }
                     }
-                    if (is_unlooted_wreck) continue;
-                    vise_native_ctx_v1 hd{};
-                    hd.arg_count = 3;
-                    hd.args[0] = cand.lo; hd.args[1] = cand.hi; hd.args[2] = 5;
-                    if (!invoke_native_checked(vise_natives_1021::VEH_DOES_VEHICLE_HAVE_DOOR, hd) ||
-                        hd.return_count < 1 || (hd.returns[0] & 0xFFULL) == 0) {
-                        continue;
-                    }
-                    Vec3f tw{};
-                    if (!get_veh_trunk_world(cand, tw)) continue;
-                    const float d = ZombieOutbreakEngine::distance_3d(ppos, tw);
-                    if (d < best_d) {
-                        best_d = d;
-                        best_v = cand;
-                        best_tw = tw;
-                    }
-                }
-                if (best_v.valid()) {
-                    project_prompt(best_tw.x, best_tw.y, best_tw.z + 0.20f, "E", "Открыть багажник", best_d, 3.6f);
                 }
             }
         }
+        if (sync_slot(native_prompt_trunk_, t_ok, true, t_ent, {0.0f, -2.15f, 0.55f}, t_lbl)) {
+            (void)try_toggle_nearby_vehicle_trunk(player_ped);
+        }
     }
 
-    // 5. Sleep inside Safehouse -> subtle 3D [N] prompt right beside player
-    if (can_sleep_now_ && !in_veh) {
-        project_prompt(px, py, pz + 0.85f, "N", "Поспать 8ч (сохранить)", 1.0f, 3.0f);
+    // 4. Native GTA VI prompt at Jason's House Fortification Yard
+    {
+        bool sh_ok = false;
+        Vec3f sh_pos{};
+        std::string sh_lbl;
+        if (!in_veh && get_safehouse_prompt_anchor_3d(sh_pos, sh_lbl) &&
+            ZombieOutbreakEngine::distance_3d(ppos, sh_pos) <= 12.0f) {
+            sh_ok = true;
+        }
+        if (sync_slot(native_prompt_safehouse_, sh_ok, false, {}, sh_pos, sh_lbl)) {
+            handle_safehouse_interact();
+            play_ui_notification_sound();
+        }
+    }
+
+    // 5. Native GTA VI prompt for sleeping inside Safehouse
+    {
+        const bool sl_ok = (!in_veh && can_sleep_now_);
+        if (sync_slot(native_prompt_sleep_, sl_ok, false, {}, {px, py, pz + 0.35f}, "Поспать (8 ч)")) {
+            remove_slot(native_prompt_sleep_);
+            handle_sleep_in_safehouse();
+        }
     }
 }
 

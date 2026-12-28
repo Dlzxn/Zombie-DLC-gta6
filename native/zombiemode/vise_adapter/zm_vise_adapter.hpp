@@ -463,10 +463,26 @@ private:
     int32_t prev_consume_hp_ = -1;
     int wreck_loot_counter_ = 0;
 
-    // RE #Q Dynamic Vehicle Trunk state (opened by [E] on trunk -> shows 3D [I] on trunk!)
+    // RE #Q Dynamic Vehicle Trunk state (opened by native interaction prompt on trunk!)
     EntityGuid opened_trunk_veh_{};
     uint32_t opened_trunk_container_id_ = 0;
     int32_t notif_soundbank_idx_ = -1;
+    uint64_t last_bite_diag_ms_ = 0;
+
+    // ADR-002 Native GTA VI World Interaction Prompts (PLAYER::_REGISTER_STANDALONE_INTERACTION — ZERO custom HUD!)
+    struct NativePromptSlot {
+        int32_t id = 0;
+        EntityGuid attached_ent{};
+        Vec3f world_pos{};
+        bool use_entity = false;
+        std::string text;
+        bool was_pressed = false;
+    };
+    NativePromptSlot native_prompt_bag_{};
+    NativePromptSlot native_prompt_wreck_{};
+    NativePromptSlot native_prompt_trunk_{};
+    NativePromptSlot native_prompt_safehouse_{};
+    NativePromptSlot native_prompt_sleep_{};
 
     // 3D World Key Prompts (refreshed at 15 Hz on script thread — ZERO bottom bars!)
     std::vector<HudRenderSnapshot::WorldKeyPrompt> world_prompts_;
@@ -585,6 +601,7 @@ private:
     bool try_pickup_nearest_bag(const EntityGuid& player_ped, HeroId active_hero);
     void close_active_vehicle_trunk();
     void collect_world_key_prompts(const EntityGuid& player_ped, HeroId active_hero);
+    void cleanup_native_interaction_prompts();
     void play_ui_notification_sound();
     void reset_safehouse_systems();
     void tick_safehouse_systems(const EntityGuid& player_ped, double dt_seconds);
